@@ -20,6 +20,7 @@ Dated milestones and the Git references that recover retired material. Historica
 | 23 November 2026 | Root: the council brief states its scope. When Sol reports late findings that its first two passes missed, its next brief is strict. Out-of-scope findings go to root, not into the PR. |
 | 23 November 2026 | Root: a hidden folder of a site, at any depth, belongs to the remote and is never synced. It goes only with a deleted parent or site. This replaces the rule of 1 November 2026 (#13). |
 | 1 December 2026 | Root added Gemini 4 Neon (Antigravity, `gemini-4-neon`, thought level high) to the council as its fourth member. |
+| 1 December 2026 | Root: the council shows its progress as the HTML table of the global council skill, so that the scores look the same in each session. |
 
 ## Recovery references
 
