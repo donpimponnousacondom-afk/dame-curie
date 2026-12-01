@@ -9472,8 +9472,13 @@ class DameCurieBot(commands.Bot):
                 turn.media_bytes if turn is not None else local_media_bytes
             )
             media_count = turn.media_count if turn is not None else len(local_media_keys)
-            if media_count >= 12 or remaining_media <= 0:
-                cause = "the media budget of this turn (12 items, 20 MiB) is full"
+            if media_count >= 12:
+                cause = f"this turn already holds {media_count} media items, the limit is 12"
+                logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
+                not_downloaded(attachment, cause)
+                continue
+            if remaining_media <= 0:
+                cause = "this turn already used its 20 MiB media budget"
                 logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
                 not_downloaded(attachment, cause)
                 continue

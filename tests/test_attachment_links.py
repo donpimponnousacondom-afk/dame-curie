@@ -223,3 +223,27 @@ def test_media_over_the_size_limit_is_in_her_prompt_with_the_limit():
         f"1. huge.png (image/png): {image.url} "
         f"({size} bytes, over the {10 * 1024 * 1024}-byte media limit)"
     )
+
+
+@pytest.mark.parametrize(
+    ("media_count", "media_bytes", "cause"),
+    [
+        (12, 0, "this turn already holds 12 media items, the limit is 12"),
+        (3, 20 * 1024 * 1024, "this turn already used its 20 MiB media budget"),
+        (
+            3,
+            20 * 1024 * 1024 - 1000,
+            "2048 bytes, over the 1000 bytes left in the media budget of this turn",
+        ),
+    ],
+)
+def test_the_turn_media_budget_names_the_limit_that_skipped_the_image(
+    media_count, media_bytes, cause, monkeypatch
+):
+    """Sol, PR #59 round 4: each turn budget limit gives its own exact cause."""
+    turn = SimpleNamespace(media_count=media_count, media_bytes=media_bytes)
+    monkeypatch.setattr("bot.current_foreground_turn", lambda: turn)
+    image = _File("cat.png", "image/png", 2048)
+    images, media = _extract(_bot(), image)
+    assert images == []
+    assert [(item["filename"], item["error"]) for item in media] == [("cat.png", cause)]
