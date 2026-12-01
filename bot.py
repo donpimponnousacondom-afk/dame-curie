@@ -4330,7 +4330,11 @@ class DameCurieBot(commands.Bot):
         media.extend(
             await self._extract_linked_media(
                 message,
-                skip_urls={str(item.get("url")) for item in media if item.get("url")},
+                skip_urls={
+                    str(item.get("url"))
+                    for item in media
+                    if item.get("url") and not item.get("error")
+                },
             )
         )
         return media
@@ -5007,7 +5011,9 @@ class DameCurieBot(commands.Bot):
                     await self._extract_linked_media(
                         message,
                         skip_urls={
-                            str(item.get("url")) for item in bg_media if item.get("url")
+                            str(item.get("url"))
+                            for item in bg_media
+                            if item.get("url") and not item.get("error")
                         },
                     )
                 )
@@ -9398,6 +9404,24 @@ class DameCurieBot(commands.Bot):
         wrapper_att_ids = {
             id(item) for item in list(getattr(message, "attachments", None) or [])
         }
+
+        def not_downloaded(attachment, cause: str) -> None:
+            # Root, 1 December 2026: she sees which media was not downloaded
+            # and why, with its link.
+            content_type = getattr(attachment, "content_type", None) or ""
+            item = self._media_item(
+                b64="",
+                mime_type=content_type.split(";")[0] or "type not given",
+                filename=attachment.filename,
+                is_image=False,
+                message_id=getattr(message, "id", None),
+                url=getattr(attachment, "url", "") or "",
+            )
+            item["error"] = cause
+            if id(attachment) not in wrapper_att_ids:
+                item["source"] = "forward"
+            media.append(item)
+
         for attachment in self._payload_attr_list(message, "attachments", 10):
             content_type = getattr(attachment, "content_type", None) or ""
             ext = (
@@ -9432,10 +9456,16 @@ class DameCurieBot(commands.Bot):
                 logger.warning(
                     f"Skipping attachment {attachment.filename}: exceeds absolute limit ({att_size} bytes)"
                 )
+                not_downloaded(
+                    attachment, f"{att_size} bytes, over the {absolute_max}-byte limit"
+                )
                 continue
             if att_size > max_size:
                 logger.warning(
                     f"Skipping attachment {attachment.filename}: too large ({att_size} bytes)"
+                )
+                not_downloaded(
+                    attachment, f"{att_size} bytes, over the {max_size}-byte media limit"
                 )
                 continue
             remaining_media = 20 * 1024 * 1024 - (
@@ -9443,8 +9473,17 @@ class DameCurieBot(commands.Bot):
             )
             media_count = turn.media_count if turn is not None else len(local_media_keys)
             if media_count >= 12 or remaining_media <= 0:
+                cause = "the media budget of this turn (12 items, 20 MiB) is full"
+                logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
+                not_downloaded(attachment, cause)
                 continue
             if att_size and att_size > remaining_media:
+                cause = (
+                    f"{att_size} bytes, over the {remaining_media} bytes left "
+                    "in the media budget of this turn"
+                )
+                logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
+                not_downloaded(attachment, cause)
                 continue
             try:
                 blob = await self._read_attachment_bytes(
@@ -9528,17 +9567,7 @@ class DameCurieBot(commands.Bot):
                 logger.error(
                     f"Failed to download attachment {attachment.filename}: {cause}"
                 )
-                # Root, 1 December 2026: she sees which media failed and why.
-                failed = self._media_item(
-                    b64="",
-                    mime_type=content_type.split(";")[0] or "type not given",
-                    filename=attachment.filename,
-                    is_image=False,
-                    message_id=getattr(message, "id", None),
-                    url=getattr(attachment, "url", "") or "",
-                )
-                failed["error"] = cause
-                media.append(failed)
+                not_downloaded(attachment, cause)
         if proc_img:
             for source in iter_message_payloads(message):
                 for item in await self._extract_sticker_emoji_media(source, max_size):
@@ -10896,8 +10925,8 @@ class DameCurieBot(commands.Bot):
                 for i, item in enumerate(failed, 1)
             ]
             parts.append(
-                "Attachments that the harness could not read. "
-                "They are not in your prompt:\n" + "\n".join(lines)
+                "Media attachments that the harness did not download:\n"
+                + "\n".join(lines)
             )
         text_items = [
             item
@@ -11331,7 +11360,9 @@ class DameCurieBot(commands.Bot):
                 await self._extract_linked_media(
                     message,
                     skip_urls={
-                        str(item.get("url")) for item in media if item.get("url")
+                        str(item.get("url"))
+                        for item in media
+                        if item.get("url") and not item.get("error")
                     },
                 )
             )
@@ -11363,7 +11394,7 @@ class DameCurieBot(commands.Bot):
                         skip_urls={
                             str(item.get("url"))
                             for item in media + parent_media
-                            if item.get("url")
+                            if item.get("url") and not item.get("error")
                         },
                     )
                 )

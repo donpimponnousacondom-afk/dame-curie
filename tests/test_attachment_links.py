@@ -207,7 +207,19 @@ def test_a_failed_media_download_is_in_her_prompt_with_its_cause():
         "Download a file to read or use it. "
         "Discord links expire after about 24 hours:\n"
         f"1. message.txt (text/plain, {PASTE_SIZE} bytes): {paste.url}\n"
-        "Attachments that the harness could not read. "
-        "They are not in your prompt:\n"
+        "Media attachments that the harness did not download:\n"
         f"1. cat.png (image/png): {image.url} (RuntimeError: 404 Not Found)"
+    )
+
+
+def test_media_over_the_size_limit_is_in_her_prompt_with_the_limit():
+    """Root, 1 December 2026: a skipped image is not dropped without a word."""
+    size = 11 * 1024 * 1024
+    image = _File("huge.png", "image/png", size)
+    images, media = _extract(_bot(), image)
+    assert images == []
+    assert DameCurieBot._format_media_summary(media, []) == (
+        "Media attachments that the harness did not download:\n"
+        f"1. huge.png (image/png): {image.url} "
+        f"({size} bytes, over the {10 * 1024 * 1024}-byte media limit)"
     )

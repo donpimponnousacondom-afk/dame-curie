@@ -1307,3 +1307,20 @@ def test_a_failed_extraction_is_in_her_prompt_and_sends_no_file_to_see_image(
     )
     assert file_url not in summary
     assert summary.endswith(f"fetch it with see_image (one URL at a time): {image_url}")
+
+
+def test_a_failed_download_does_not_stop_the_linked_media_retry(foreground_bot, measured_call):
+    """A failed attachment keeps its link out of skip_urls (Sol, PR #59 round 3)."""
+    bot, message = foreground_bot, Message()
+    url = "https://cdn.discordapp.com/attachments/1/3/cat.png"
+    failed = DameCurieBot._media_item(
+        b64="", mime_type="image/png", filename="cat.png", is_image=False,
+        message_id=message.id, url=url,
+    )
+    failed["error"] = "RuntimeError: 404 Not Found"
+    bot._extract_media = AsyncMock(return_value=([], [failed]))
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Answer", metrics=measured_call))
+    bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert url not in bot._extract_linked_media.call_args.kwargs["skip_urls"]
