@@ -9365,7 +9365,9 @@ class DameCurieBot(commands.Bot):
         # (process_audio / ENABLE_AUDIO_INPUT controls audio input to the model)
         images = []
         media = []
-        max_size = self._max_media_bytes()
+        # Read the media size setting only for media input, as before. File
+        # links do not depend on it (Sol, PR #59 round 5).
+        max_size = self._max_media_bytes() if proc_img or proc_aud else 0
         turn = current_foreground_turn()
         local_media_keys: set[str] = set()
         local_media_bytes = 0

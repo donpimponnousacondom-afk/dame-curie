@@ -247,3 +247,15 @@ def test_the_turn_media_budget_names_the_limit_that_skipped_the_image(
     images, media = _extract(_bot(), image)
     assert images == []
     assert [(item["filename"], item["error"]) for item in media] == [("cat.png", cause)]
+
+
+def test_file_links_do_not_read_the_media_size_setting_without_media_input():
+    """Sol, PR #59 round 5: an invalid size setting only matters for media."""
+    bot = _bot(process_images=False)
+    bot._control["max_image_size_mb"] = "10 MiB"
+    attachment = _File("message.txt", "text/plain", PASTE_SIZE)
+    images, media = _extract(bot, attachment)
+    assert images == []
+    assert [(item["filename"], item["is_file"]) for item in media] == [
+        ("message.txt", True)
+    ]
