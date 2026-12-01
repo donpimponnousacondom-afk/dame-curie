@@ -1258,3 +1258,25 @@ def test_foreground_delivered_image_or_caption_has_no_second_reply(
         assert message.channel.sent[0].kwargs["file"] is not None
 
     asyncio.run(scenario())
+
+
+def test_a_file_link_is_not_sent_to_see_image(foreground_bot, measured_call):
+    """Root, 1 December 2026: a file reaches her once, as a link to download."""
+    bot, message = foreground_bot, Message()
+    url = "https://cdn.discordapp.com/attachments/1/2/message.txt?ex=6b107b69"
+    message.attachments = [SimpleNamespace(filename="message.txt", url=url)]
+    link = DameCurieBot._media_item(
+        b64="", mime_type="text/plain", filename="message.txt", is_image=False,
+        is_file=True, size=64628, message_id=message.id, url=url,
+    )
+    bot._extract_media = AsyncMock(return_value=([], [link]))
+    bot._message_carries_media = lambda current: True
+    bot._payload_attr_list = DameCurieBot._payload_attr_list
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Answer", metrics=measured_call))
+    bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    summary = bot._build_messages.call_args.kwargs["media_summary"]
+    assert "see_image" not in summary
+    assert summary.count(url) == 1
+    assert f"1. message.txt (text/plain, 64628 bytes): {url}" in summary

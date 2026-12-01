@@ -21,6 +21,7 @@ Dated milestones and the Git references that recover retired material. Historica
 | 23 November 2026 | Root: a hidden folder of a site, at any depth, belongs to the remote and is never synced. It goes only with a deleted parent or site. This replaces the rule of 1 November 2026 (#13). |
 | 1 December 2026 | Root added Gemini 4 Neon (Antigravity, `gemini-4-neon`, thought level high) to the council as its fourth member. |
 | 1 December 2026 | Root: the council shows its progress as the HTML table of the global council skill, so that the scores look the same in each session. |
+| 1 December 2026 | Root: an attachment is an attachment. Each file that is not media reaches her as a link, and she downloads it. This replaces the pasted text attachment. |
 
 ## Recovery references
 
