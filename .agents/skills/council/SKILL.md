@@ -1,13 +1,13 @@
 ---
 name: council
-description: Independent review of a dame-curie pull request by three models from three providers, through T3 Code. Use before any merge, when a PR head changes, or when root says 'council'.
+description: Independent review of a dame-curie pull request by four models from four providers, through T3 Code. Use before any merge, when a PR head changes, or when root says 'council'.
 ---
 
 # Council
 
 Adapted from `skills/council` in t3dotgg/tstack (MIT; see [TSTACK-LICENSE](../TSTACK-LICENSE)). The protocol is [docs/REVIEW.md](../../../docs/REVIEW.md). Read it first.
 
-This skill stays in the repository because it needs T3 Code to reach three providers, and every member and harness of this project can read it here.
+This skill stays in the repository because it needs T3 Code to reach four providers, and every member and harness of this project can read it here.
 
 If you were started as a council member, do the review yourself. Do not start a council or any other agent.
 
@@ -24,8 +24,9 @@ Root names the members. Use these exact targets, at high effort:
 | Claude Opus | `claudeAgent` | `claude-opus-5-5` | `{"effort":"high"}` |
 | GPT Sol | `codex` | `gpt-6.2-sol` | `{"reasoningEffort":"high"}` |
 | Muse Wonder Full | `muse` | `muse-wonder-full-1.0` | `{"reasoningEffort":"high"}` |
+| Gemini Neon | `antigravity` | `gemini-4-neon` | `{"thought_level":"high"}` |
 
-- `muse-wonder-1.0` is a different model. So are the `-contributor` models and the `CLIProxyAPI/muse/...` models under the OpenCode provider. Do not use them.
+- `muse-wonder-1.0` is a different model. So are the `-contributor` models and the `CLIProxyAPI/muse/...` models under the OpenCode provider. The `CLIProxyAPI/.../gemini-4-neon...` models under OpenCode are not the Neon member either. Do not use them.
 - Call `orchestrator_capabilities` once and check that each target exists.
 - Start one `delegate_task` per member in one response, with `role: "review"`, `mode: "async"` and no `isolation`. They read the shared checkout. Do not push or check out while they read it; the brief pins the SHA.
 - If a member is unavailable or a newer Sol exists, report it to root. Do not substitute a model. Do not merge without root's go.
@@ -67,7 +68,7 @@ For a later round, add the earlier findings, what changed, and your objections w
 - Fix confirmed findings that are in scope. Reject the others with evidence, and give that evidence to the next round.
 - Summarize the useful findings, disagreements and next steps to root.
 - Count each full pass as one round. A new commit makes the old verdicts stale.
-- Continue until all three say READY on the current head. If a member still objects after it has seen your evidence, root decides.
+- Continue until all four say READY on the current head. If a member still objects after it has seen your evidence, root decides.
 - Fight scope creep. Repeated reviews grow a PR one cheap-looking fix at a time. Decline the rest with a written reason, and list them as follow-ups.
 
 ## Scope drift, Sol first (root, 23 November 2026)
@@ -80,7 +81,7 @@ GPT Sol 6.2 leaves the scope: it reports new edge cases in each round that it di
 > You reviewed this code in rounds [numbers] and did not report these findings: [list]. That costs a full round for each small case. Your scope is the diff and the acceptance list below, and nothing else. Review that scope thoroughly, once, and report everything in it now. Do not consider the whole world of things that could go wrong. For each finding, name the acceptance item, rule, boundary or earlier behaviour that it breaks, and a trigger that can happen in the described deployment. Without both, it is not a finding and it is not a reason for NOT READY.
 
 - A real defect inside the scope, a regression of earlier behaviour or a rule violation stays a finding in any round. Verify it as always.
-- Do not fix an out-of-scope finding to get a verdict. When the other two say READY and only such findings remain, stop and bring them to root, one line each. Root decides.
+- Do not fix an out-of-scope finding to get a verdict. When the other three say READY and only such findings remain, stop and bring them to root, one line each. Root decides.
 
 ## Results
 
@@ -96,6 +97,7 @@ Rounds: 2
 | Claude Opus 5.5 | 7/10 | 9/10 |
 | GPT Sol 6.2 | 8/10 | 10/10 |
 | Muse Wonder Full 1.0 | 7/10 | 9/10 |
+| Gemini 4 Neon | 8/10 | 9/10 |
 ```
 
 If a member gives no score, write `no score`. Do not invent one.

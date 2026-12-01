@@ -87,6 +87,7 @@ How to revert one change:
 | #54 | `git log --grep '(#54)'` (the squash commit does not exist before the merge) | Root, 23 November 2026. The council brief states its scope, and a Sol review that drifts gets a strict text. The publisher follow-ups of #52 and #53 are in `TODO.md`. No runtime change. | Out-of-scope findings that block a PR; real defects that the scope paragraph hides. |
 | #55 | `git log --grep '(#55)'` (the squash commit does not exist before the merge) | Root, 23 November 2026. A hidden folder, at any depth, belongs to the remote: the publisher never uploads, replaces, audits or deletes it. A deleted parent or site takes it along. Hidden files such as `.htaccess` are synced as before. The prompt tells her to keep persistent data there with her own scripts. It replaces the folder rule of #13. | Hidden folders that she expects to be uploaded; `.well-known` is not published. |
 | #56 | `git log --grep '(#56)'` (the squash commit does not exist before the merge) | Root, 23 November 2026. When the main loop of the publisher fails while a job runs, the cause and the stack are printed before the exit waits for that job. Before, a hung job hid them. | `main loop stopped` in the publisher journal. |
+| #57 | `git log --grep '(#57)'` (the squash commit does not exist before the merge) | Root, 1 December 2026. Gemini 4 Neon joins the council as its fourth member, at high thought level. A merge needs four READY verdicts. No runtime change. | A council round that waits for an unavailable Neon. |
 
 ### Known open items
 
