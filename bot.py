@@ -9395,7 +9395,6 @@ class DameCurieBot(commands.Bot):
             ".apng",
         }
         image_exts.add(".svg")
-        media_exts = set(MIME_MAP.keys()) | {".svg"}
         wrapper_att_ids = {
             id(item) for item in list(getattr(message, "attachments", None) or [])
         }
@@ -9406,13 +9405,8 @@ class DameCurieBot(commands.Bot):
                 if "." in attachment.filename
                 else ""
             )
-            is_archive = ext in _ARCHIVE_MEDIA_EXTS
-            is_media = not is_archive and (
-                ext in media_exts
-                or content_type.startswith(("image/", "video/", "audio/"))
-            )
             att_size = int(getattr(attachment, "size", 0) or 0)
-            if not is_media:
+            if not DameCurieBot._attachment_is_media(attachment):
                 # Root, 1 December 2026: a file that is not media reaches her
                 # as a link, also a long paste that Discord made a file. Her
                 # prompt never holds its contents; she downloads the exact file.
@@ -9561,6 +9555,18 @@ class DameCurieBot(commands.Bot):
             "-i",
             str(input_path),
         ]
+
+    @staticmethod
+    def _attachment_is_media(attachment) -> bool:
+        """An image, audio or video by extension or type. An archive never is."""
+        filename = str(getattr(attachment, "filename", "") or "")
+        ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext in _ARCHIVE_MEDIA_EXTS:
+            return False
+        content_type = getattr(attachment, "content_type", None) or ""
+        return ext in set(MIME_MAP) | {".svg"} or content_type.startswith(
+            ("image/", "video/", "audio/")
+        )
 
     @staticmethod
     def _media_item(
@@ -11264,6 +11270,7 @@ class DameCurieBot(commands.Bot):
                 7200,
             ),
         )
+        media_error = ""
         try:
             # MESSAGE_CREATE can precede Discord's unfurl by a few hundred
             # milliseconds. Refresh once before extracting so a direct ping
@@ -11348,7 +11355,8 @@ class DameCurieBot(commands.Bot):
                 if parent_id:
                     turn_context["message_ids"].add(parent_id)
         except Exception as e:
-            logger.warning(f"Media extraction failed: {e}")
+            media_error = f"{type(e).__name__}: {e}"
+            logger.warning(f"Media extraction failed: {media_error}")
             media = []
         accepted_media = []
         accepted_media_keys: set[str] = set()
@@ -11442,6 +11450,15 @@ class DameCurieBot(commands.Bot):
                 active_media.append(item)
                 active_media_keys.add(key)
         media_summary = self._format_media_summary(media, active_media)
+        if media_error:
+            # Root, 1 December 2026: she sees why the files, embeds and
+            # linked media of this message are missing from her prompt.
+            media_summary = (
+                media_summary
+                + "\nThe harness could not read the attachments, embeds and "
+                + f"linked media of this message ({media_error}). "
+                + "None of them is in your prompt."
+            ).strip()
         # If the message carries attachable media but nothing made it into the
         # turn (a failed/partial extraction, an embed that didn't download, a
         # forward snapshot), don't leave the model blind - hand it the raw
@@ -11451,11 +11468,9 @@ class DameCurieBot(commands.Bot):
             raw_urls = [
                 str(getattr(a, "url", "") or "").strip()
                 for a in self._payload_attr_list(message, "attachments", 5)
+                if DameCurieBot._attachment_is_media(a)
             ]
-            file_urls = {item.get("url") for item in media if item.get("is_file")}
-            raw_urls = [
-                u for u in raw_urls if u.startswith("http") and u not in file_urls
-            ]
+            raw_urls = [u for u in raw_urls if u.startswith("http")]
             if raw_urls:
                 media_summary = (
                     media_summary
