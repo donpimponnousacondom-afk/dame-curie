@@ -32,6 +32,33 @@ Root names the members. Use these exact targets, at high effort:
 - If a member is unavailable or a newer Sol exists, report it to root. Do not substitute a model. Do not merge without root's go.
 - Do not poll a running delegate. Each round is new delegates, never a message to an old one.
 
+## Progress
+
+Root follows the council in the chat and compares the scores between sessions. Show each step as an HTML table in the chat, not as prose.
+
+- Render it when a round starts, each time a member returns, when you have decided on the findings, and at the end. Render before you end the turn.
+- Load `html_preview` and `html_render` with ToolSearch if they are deferred. Pass the HTML to `html_preview`, then to `html_render` with the `contentHeight` that it returns (if it is over 2000, pass 2000: the frame grows to its content). A file, a server or a screenshot does not show it to root.
+- Use this template each time, so that all councils look the same. One row per member, one column per round, the newest round first, so that it stays visible. Keep the earlier rounds. Show only what has happened: no score or verdict before the member returned it.
+- A cell has a state and a short note, for example the main finding. States: `Reviewing`, `9/10 READY`, `7/10 NOT READY`, `no score, READY` or `no score, NOT READY`, `Waits for root`, `Unavailable`, `Not asked` (not asked in this round, or not waited for). Classes: `ok` for READY, `no` for NOT READY, Waits for root and Unavailable, `run` for Reviewing, `mut` for Not asked.
+- Under the table, list each finding with its decision: `open`, `fixed`, `rejected`, `follow-up` (real, but out of scope) or `root decides`. Give the reason for the last three. You can join the fixed findings of earlier rounds in one line.
+- Escape `&`, `<` and `>` in all text that you fill in. No scripts and no remote URLs.
+- After a step, write at most two sentences, and only what the table does not say. When you bring a decision to root, and at the end, also write the summary that "After each round" requires.
+- If these tools are not available or fail, write a Markdown table with the same rows and columns. Do not stop the council for it.
+
+```html
+<!doctype html><meta charset="utf-8"><style>body{margin:0;font:14px/1.5 var(--font-sans);color:var(--foreground)}p{margin:0 0 10px}.mut,small{color:var(--muted-foreground)}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;padding:8px 12px 8px 0;border-top:1px solid var(--border)}thead th{border-top:0;color:var(--muted-foreground)}small{display:block;font-size:12px}td b{white-space:nowrap}b.ok{color:var(--success)}b.no{color:var(--destructive)}b.run{color:var(--info)}ul{margin:4px 0 12px;padding-left:18px}</style>
+<p><b>[what is reviewed]</b> <span class="mut">head [short SHA], round [number], [returned] of [members] returned, CI [state, or leave out]</span></p>
+<div class="scroll"><table><thead><tr><th>Member</th><th>Round [newest]</th></tr></thead><tbody>
+<tr><th>Claude Opus 5.5</th><td><b class="ok">9/10 READY</b><small>[main finding or "no findings"]</small></td></tr>
+<tr><th>GPT Sol 6.2</th><td><b class="no">7/10 NOT READY</b><small>[main finding]</small></td></tr>
+<tr><th>Muse Wonder Full 1.0</th><td><b class="run">Reviewing</b></td></tr>
+<tr><th>Gemini 4 Neon</th><td><b class="run">Reviewing</b></td></tr>
+</tbody></table></div>
+<p class="mut" style="margin-top:14px">Findings</p>
+<ul><li><b>[decision]</b> [finding and consequence, member, file and line, reason]</li></ul>
+<p><b>Next:</b> [next step]</p>
+```
+
 ## Brief
 
 Give each member the same text (one exception: the strict text for Sol, below). Do not give it your verdict or another member's report.
