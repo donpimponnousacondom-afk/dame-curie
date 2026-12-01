@@ -182,3 +182,32 @@ def test_the_paste_of_1_december_fits_the_live_prompt_budget():
     budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
     assert DameCurieBot._apply_prompt_budget(budget_bot, messages) == messages
     assert "zombie" not in live_input
+
+
+def test_a_failed_media_download_is_in_her_prompt_with_its_cause():
+    """Root, 1 December 2026: she sees which media failed and why."""
+
+    class _Missing(_File):
+        async def read(self):
+            raise RuntimeError("404 Not Found")
+
+    bot = _bot()
+
+    async def _read(attachment, *, max_bytes):
+        return await attachment.read()
+
+    bot._read_attachment_bytes = _read
+    image = _Missing("cat.png", "image/png", 2048)
+    paste = _File("message.txt", "text/plain", PASTE_SIZE)
+    images, media = _extract(bot, image, paste)
+    assert images == []
+    summary = DameCurieBot._format_media_summary(media, [])
+    assert summary == (
+        "Attached files. Their contents are not in your prompt. "
+        "Download a file to read or use it. "
+        "Discord links expire after about 24 hours:\n"
+        f"1. message.txt (text/plain, {PASTE_SIZE} bytes): {paste.url}\n"
+        "Attachments that the harness could not read. "
+        "They are not in your prompt:\n"
+        f"1. cat.png (image/png): {image.url} (RuntimeError: 404 Not Found)"
+    )

@@ -9524,9 +9524,21 @@ class DameCurieBot(commands.Bot):
                     f"Extracted media attachment {filename} ({len(blob)} bytes, mime={mime})"
                 )
             except Exception as e:
+                cause = f"{type(e).__name__}: {e}"
                 logger.error(
-                    f"Failed to download attachment {attachment.filename}: {e}"
+                    f"Failed to download attachment {attachment.filename}: {cause}"
                 )
+                # Root, 1 December 2026: she sees which media failed and why.
+                failed = self._media_item(
+                    b64="",
+                    mime_type=content_type.split(";")[0] or "type not given",
+                    filename=attachment.filename,
+                    is_image=False,
+                    message_id=getattr(message, "id", None),
+                    url=getattr(attachment, "url", "") or "",
+                )
+                failed["error"] = cause
+                media.append(failed)
         if proc_img:
             for source in iter_message_payloads(message):
                 for item in await self._extract_sticker_emoji_media(source, max_size):
@@ -10875,6 +10887,17 @@ class DameCurieBot(commands.Bot):
                 "Attached files. Their contents are not in your prompt. "
                 "Download a file to read or use it. "
                 "Discord links expire after about 24 hours:\n" + "\n".join(lines)
+            )
+        failed = [item for item in current_media if item.get("error")]
+        if failed:
+            lines = [
+                f"{i}. {item['filename']} ({item['mime_type']}): "
+                f"{item.get('url') or 'Discord gave no link'} ({item['error']})"
+                for i, item in enumerate(failed, 1)
+            ]
+            parts.append(
+                "Attachments that the harness could not read. "
+                "They are not in your prompt:\n" + "\n".join(lines)
             )
         text_items = [
             item

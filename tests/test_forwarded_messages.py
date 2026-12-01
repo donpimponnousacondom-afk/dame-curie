@@ -223,11 +223,13 @@ def test_extract_media_reads_forwarded_attachments(
     msg = _forwarded_message(snapshot=_snapshot(attachments=[attachment]))
     images, media = asyncio.run(DameCurieBot._extract_media(bot, msg))
     assert bool(images) is accepted
-    assert bool(media) is accepted
     assert attachment.read_count == read_count
+    assert media[0]["filename"] == "cat.png"
     if accepted:
-        assert media[0]["filename"] == "cat.png"
         assert media[0]["source"] == "forward"
+    else:
+        # She sees the failed download and its cause (root, 1 December 2026).
+        assert media[0]["error"] == "ValueError: attachment exceeds its byte limit"
 
 
 @pytest.mark.parametrize(
