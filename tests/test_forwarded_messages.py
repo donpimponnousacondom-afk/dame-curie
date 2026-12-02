@@ -197,15 +197,6 @@ def _media_bot():
     [
         ("cat.png", "image/png", 4, b"\x89PNG", True, 1),
         ("cat.png", "image/png", 1, b"\x89PNGX", False, 1),
-        (
-            "notes.txt",
-            "text/plain",
-            1,
-            b"x" * (512 * 1024 + 1),
-            False,
-            1,
-        ),
-        ("bundle.zip", "image/png", 4, b"\x89PNG", False, 0),
     ],
 )
 def test_extract_media_reads_forwarded_attachments(
@@ -221,11 +212,6 @@ def test_extract_media_reads_forwarded_attachments(
             "bot.image_mime",
             lambda *_args: pytest.fail("oversized image reached MIME detection"),
         )
-    if filename == "notes.txt":
-        monkeypatch.setattr(
-            "bot._decode_readable_text",
-            lambda *_args: pytest.fail("oversized text reached decoding"),
-        )
     bot = _media_bot()
     bot._max_media_bytes = lambda: 4
     attachment = _Att()
@@ -237,11 +223,35 @@ def test_extract_media_reads_forwarded_attachments(
     msg = _forwarded_message(snapshot=_snapshot(attachments=[attachment]))
     images, media = asyncio.run(DameCurieBot._extract_media(bot, msg))
     assert bool(images) is accepted
-    assert bool(media) is accepted
     assert attachment.read_count == read_count
+    assert media[0]["filename"] == "cat.png"
     if accepted:
-        assert media[0]["filename"] == "cat.png"
         assert media[0]["source"] == "forward"
+    else:
+        # She sees the failed download and its cause (root, 1 December 2026).
+        assert media[0]["error"] == "ValueError: attachment exceeds its byte limit"
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type"),
+    [("notes.txt", "text/plain"), ("bundle.zip", "image/png")],
+)
+def test_a_forwarded_file_is_a_link_and_is_not_read(filename, content_type):
+    class _Att:
+        async def read(self):
+            pytest.fail("a forwarded file was downloaded")
+
+    attachment = _Att()
+    attachment.filename = filename
+    attachment.content_type = content_type
+    attachment.size = 512 * 1024 + 1
+    attachment.url = f"https://cdn.discordapp.com/{filename}"
+    msg = _forwarded_message(snapshot=_snapshot(attachments=[attachment]))
+    images, media = asyncio.run(DameCurieBot._extract_media(_media_bot(), msg))
+    assert images == []
+    assert [(m["filename"], m["is_file"], m["size"], m["url"], m["source"]) for m in media] == [
+        (filename, True, 512 * 1024 + 1, attachment.url, "forward")
+    ]
 
 
 def test_extract_media_fetches_snapshot_attachment_without_read(monkeypatch):

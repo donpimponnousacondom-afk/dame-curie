@@ -1258,3 +1258,69 @@ def test_foreground_delivered_image_or_caption_has_no_second_reply(
         assert message.channel.sent[0].kwargs["file"] is not None
 
     asyncio.run(scenario())
+
+
+def test_a_file_link_is_not_sent_to_see_image(foreground_bot, measured_call):
+    """Root, 1 December 2026: a file reaches her once, as a link to download."""
+    bot, message = foreground_bot, Message()
+    url = "https://cdn.discordapp.com/attachments/1/2/message.txt?ex=6b107b69"
+    message.attachments = [SimpleNamespace(filename="message.txt", url=url)]
+    link = DameCurieBot._media_item(
+        b64="", mime_type="text/plain", filename="message.txt", is_image=False,
+        is_file=True, size=64628, message_id=message.id, url=url,
+    )
+    bot._extract_media = AsyncMock(return_value=([], [link]))
+    bot._message_carries_media = lambda current: True
+    bot._payload_attr_list = DameCurieBot._payload_attr_list
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Answer", metrics=measured_call))
+    bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    summary = bot._build_messages.call_args.kwargs["media_summary"]
+    assert "see_image" not in summary
+    assert summary.count(url) == 1
+    assert f"1. message.txt (text/plain, 64628 bytes): {url}" in summary
+
+
+def test_a_failed_extraction_is_in_her_prompt_and_sends_no_file_to_see_image(
+    foreground_bot, measured_call
+):
+    """Root, 1 December 2026: she sees why the attachments are missing."""
+    bot, message = foreground_bot, Message()
+    file_url = "https://cdn.discordapp.com/attachments/1/2/report.pdf"
+    image_url = "https://cdn.discordapp.com/attachments/1/3/cat.png"
+    message.attachments = [
+        SimpleNamespace(filename="report.pdf", content_type="application/pdf", url=file_url),
+        SimpleNamespace(filename="cat.png", content_type="image/png", url=image_url),
+    ]
+    bot._extract_media = AsyncMock(side_effect=ValueError("synthetic parse failure"))
+    bot._message_carries_media = lambda current: True
+    bot._payload_attr_list = DameCurieBot._payload_attr_list
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Answer", metrics=measured_call))
+    bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    summary = bot._build_messages.call_args.kwargs["media_summary"]
+    assert summary.startswith(
+        "The harness could not read the attachments, embeds and linked media of this "
+        "message (ValueError: synthetic parse failure). None of them is in your prompt."
+    )
+    assert file_url not in summary
+    assert summary.endswith(f"fetch it with see_image (one URL at a time): {image_url}")
+
+
+def test_a_failed_download_does_not_stop_the_linked_media_retry(foreground_bot, measured_call):
+    """A failed attachment keeps its link out of skip_urls (Sol, PR #59 round 3)."""
+    bot, message = foreground_bot, Message()
+    url = "https://cdn.discordapp.com/attachments/1/3/cat.png"
+    failed = DameCurieBot._media_item(
+        b64="", mime_type="image/png", filename="cat.png", is_image=False,
+        message_id=message.id, url=url,
+    )
+    failed["error"] = "RuntimeError: 404 Not Found"
+    bot._extract_media = AsyncMock(return_value=([], [failed]))
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Answer", metrics=measured_call))
+    bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert url not in bot._extract_linked_media.call_args.kwargs["skip_urls"]

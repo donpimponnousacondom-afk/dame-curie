@@ -635,21 +635,6 @@ CHANNEL_MENTION_RE = re.compile(r"<#(\d+)>")
 ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
 TOOL_LINE_RE = re.compile(r"(?im)^\s*(?:TOOL|CALL)\s+([A-Za-z_]\w*)\s*[:\-]?\s*")
 TEXT_ATTACHMENT_MAX_BYTES = 512 * 1024
-TEXT_ATTACHMENT_MAX_CHARS = 50_000
-TEXT_MIME_TYPES = {
-    "application/json",
-    "application/javascript",
-    "application/typescript",
-    "application/xml",
-    "application/x-httpd-php",
-    "application/x-sh",
-    "application/x-shellscript",
-    "application/x-yaml",
-    "application/yaml",
-    "application/toml",
-    "application/sql",
-    "application/rtf",
-}
 
 
 async def _synthesize_local_tts_wav(text: str, output_path: str) -> str | None:
@@ -906,91 +891,6 @@ _ARCHIVE_MEDIA_EXTS = {
 }
 
 
-TEXT_ATTACHMENT_EXTS = {
-    ".1",
-    ".2",
-    ".3",
-    ".4",
-    ".5",
-    ".6",
-    ".7",
-    ".8",
-    ".9",
-    ".asm",
-    ".bat",
-    ".c",
-    ".cfg",
-    ".clj",
-    ".cmake",
-    ".cmd",
-    ".conf",
-    ".cpp",
-    ".cs",
-    ".css",
-    ".csv",
-    ".cxx",
-    ".diff",
-    ".dockerfile",
-    ".erl",
-    ".ex",
-    ".exs",
-    ".fish",
-    ".go",
-    ".h",
-    ".hpp",
-    ".hrl",
-    ".hs",
-    ".htm",
-    ".html",
-    ".inc",
-    ".ini",
-    ".java",
-    ".js",
-    ".json",
-    ".jsx",
-    ".kt",
-    ".kts",
-    ".less",
-    ".lisp",
-    ".log",
-    ".lua",
-    ".m",
-    ".make",
-    ".markdown",
-    ".md",
-    ".ml",
-    ".mli",
-    ".nasm",
-    ".patch",
-    ".php",
-    ".pl",
-    ".pm",
-    ".ps1",
-    ".py",
-    ".r",
-    ".rb",
-    ".rs",
-    ".sass",
-    ".scala",
-    ".scss",
-    ".sh",
-    ".s",
-    ".sql",
-    ".svelte",
-    ".swift",
-    ".toml",
-    ".ts",
-    ".tsx",
-    ".txt",
-    ".vim",
-    ".vue",
-    ".xml",
-    ".yaml",
-    ".yml",
-    ".zig",
-}
-
-
 def render_custom_emoji_aliases(text: str, emojis: dict[str, str]) -> str:
     if not text or not emojis:
         return text
@@ -1078,61 +978,6 @@ def _auto_format_discord(text: str) -> str:
     # normally with previews. The markdown early-return is kept as a hook for
     # future formatting logic.
     return text
-
-
-def _looks_like_text(blob: bytes) -> bool:
-    if not blob:
-        return True
-    sample = blob[:4096]
-    if b"\x00" in sample:
-        return False
-    control = sum(1 for b in sample if b < 32 and b not in (9, 10, 12, 13))
-    return control / max(1, len(sample)) < 0.05
-
-
-def _decoded_looks_readable(text: str) -> bool:
-    if not text:
-        return True
-    sample = text[:4096]
-    control = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\t\n\r\f")
-    replacement = sample.count("\ufffd")
-    return (control + replacement) / max(1, len(sample)) < 0.05
-
-
-def _decode_readable_text(blob: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-16", "latin-1"):
-        try:
-            text = blob.decode(encoding)
-            if _decoded_looks_readable(text):
-                if len(text) > TEXT_ATTACHMENT_MAX_CHARS:
-                    # Huge logs in prompts are context-window napalm. Keep enough
-                    # to be useful and make the truncation explicit.
-                    head = TEXT_ATTACHMENT_MAX_CHARS // 2
-                    tail = TEXT_ATTACHMENT_MAX_CHARS - head
-                    omitted = len(text) - TEXT_ATTACHMENT_MAX_CHARS
-                    return (
-                        text[:head]
-                        + f"\n\n[... truncated {omitted} chars from middle ...]\n\n"
-                        + text[-tail:]
-                    )
-                return text
-        except UnicodeError:
-            continue
-    return ""
-
-
-def _is_text_attachment(
-    filename: str, content_type: str, blob: bytes | None = None
-) -> bool:
-    mime = content_type.split(";", 1)[0].strip().lower()
-    ext = Path(filename).suffix.lower()
-    if mime.startswith("text/") or mime in TEXT_MIME_TYPES:
-        return True
-    if ext in TEXT_ATTACHMENT_EXTS:
-        return True
-    if blob is not None:
-        return _looks_like_text(blob)
-    return False
 
 
 # DEFAULT_CONTROL and parse_bool imported from control_defaults.py
@@ -4485,7 +4330,11 @@ class DameCurieBot(commands.Bot):
         media.extend(
             await self._extract_linked_media(
                 message,
-                skip_urls={str(item.get("url")) for item in media if item.get("url")},
+                skip_urls={
+                    str(item.get("url"))
+                    for item in media
+                    if item.get("url") and not item.get("error")
+                },
             )
         )
         return media
@@ -5162,7 +5011,9 @@ class DameCurieBot(commands.Bot):
                     await self._extract_linked_media(
                         message,
                         skip_urls={
-                            str(item.get("url")) for item in bg_media if item.get("url")
+                            str(item.get("url"))
+                            for item in bg_media
+                            if item.get("url") and not item.get("error")
                         },
                     )
                 )
@@ -9510,13 +9361,13 @@ class DameCurieBot(commands.Bot):
     async def _extract_media(self, message) -> tuple[list[str], list[dict]]:
         proc_img = DameCurieBot._image_input_enabled(self)
         proc_aud = _owner_audio_input_enabled(self)
-        # If neither images nor audio processing, skip all binary media collection.
+        # Without image and audio input, the loop collects only file links.
         # (process_audio / ENABLE_AUDIO_INPUT controls audio input to the model)
-        if not proc_img and not proc_aud:
-            return [], []
         images = []
         media = []
-        max_size = self._max_media_bytes()
+        # Read the media size setting only for media input, as before. File
+        # links do not depend on it (Sol, PR #59 round 5).
+        max_size = self._max_media_bytes() if proc_img or proc_aud else 0
         turn = current_foreground_turn()
         local_media_keys: set[str] = set()
         local_media_bytes = 0
@@ -9552,10 +9403,27 @@ class DameCurieBot(commands.Bot):
             ".apng",
         }
         image_exts.add(".svg")
-        media_exts = set(MIME_MAP.keys()) | {".svg"}
         wrapper_att_ids = {
             id(item) for item in list(getattr(message, "attachments", None) or [])
         }
+
+        def not_downloaded(attachment, cause: str) -> None:
+            # Root, 1 December 2026: she sees which media was not downloaded
+            # and why, with its link.
+            content_type = getattr(attachment, "content_type", None) or ""
+            item = self._media_item(
+                b64="",
+                mime_type=content_type.split(";")[0] or "type not given",
+                filename=attachment.filename,
+                is_image=False,
+                message_id=getattr(message, "id", None),
+                url=getattr(attachment, "url", "") or "",
+            )
+            item["error"] = cause
+            if id(attachment) not in wrapper_att_ids:
+                item["source"] = "forward"
+            media.append(item)
+
         for attachment in self._payload_attr_list(message, "attachments", 10):
             content_type = getattr(attachment, "content_type", None) or ""
             ext = (
@@ -9563,64 +9431,75 @@ class DameCurieBot(commands.Bot):
                 if "." in attachment.filename
                 else ""
             )
-            is_archive = ext in _ARCHIVE_MEDIA_EXTS
-            if is_archive and content_type.lower().startswith("image/"):
-                continue
-            is_media = not is_archive and (
-                ext in media_exts
-                or content_type.startswith(("image/", "video/", "audio/"))
-            )
-            is_known_text = _is_text_attachment(attachment.filename, content_type)
-            # Enforce absolute size limit for ALL attachments including text
-            absolute_max = 50 * 1024 * 1024  # 50MB hard cap
             att_size = int(getattr(attachment, "size", 0) or 0)
+            if not DameCurieBot._attachment_is_media(attachment):
+                # Root, 1 December 2026: a file that is not media reaches her
+                # as a link, also a long paste that Discord made a file. Her
+                # prompt never holds its contents; she downloads the exact file.
+                item = self._media_item(
+                    b64="",
+                    mime_type=content_type.split(";")[0] or "type not given",
+                    filename=attachment.filename,
+                    is_image=False,
+                    is_file=True,
+                    size=att_size,
+                    message_id=getattr(message, "id", None),
+                    url=getattr(attachment, "url", "") or "",
+                )
+                if id(attachment) not in wrapper_att_ids:
+                    item["source"] = "forward"
+                media.append(item)
+                continue
+            if not proc_img and not proc_aud:
+                continue
+            # Enforce absolute size limit for all media attachments
+            absolute_max = 50 * 1024 * 1024  # 50MB hard cap
             if att_size > absolute_max:
                 logger.warning(
                     f"Skipping attachment {attachment.filename}: exceeds absolute limit ({att_size} bytes)"
                 )
+                not_downloaded(
+                    attachment, f"{att_size} bytes, over the {absolute_max}-byte limit"
+                )
                 continue
-            if att_size > max_size and not is_known_text:
+            if att_size > max_size:
                 logger.warning(
                     f"Skipping attachment {attachment.filename}: too large ({att_size} bytes)"
                 )
-                continue
-            if is_known_text and att_size > TEXT_ATTACHMENT_MAX_BYTES:
-                logger.warning(
-                    f"Skipping text attachment {attachment.filename}: too large ({att_size} bytes)"
+                not_downloaded(
+                    attachment, f"{att_size} bytes, over the {max_size}-byte media limit"
                 )
                 continue
             remaining_media = 20 * 1024 * 1024 - (
                 turn.media_bytes if turn is not None else local_media_bytes
             )
             media_count = turn.media_count if turn is not None else len(local_media_keys)
-            if not is_known_text:
-                if media_count >= 12 or remaining_media <= 0:
-                    continue
-                if att_size and att_size > remaining_media:
-                    continue
+            if media_count >= 12:
+                cause = f"this turn already holds {media_count} media items, the limit is 12"
+                logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
+                not_downloaded(attachment, cause)
+                continue
+            if remaining_media <= 0:
+                cause = "this turn already used its 20 MiB media budget"
+                logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
+                not_downloaded(attachment, cause)
+                continue
+            if att_size and att_size > remaining_media:
+                cause = (
+                    f"{att_size} bytes, over the {remaining_media} bytes left "
+                    "in the media budget of this turn"
+                )
+                logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
+                not_downloaded(attachment, cause)
+                continue
             try:
-                read_limit = (
-                    max_size
-                    if is_media or not is_known_text
-                    else TEXT_ATTACHMENT_MAX_BYTES
-                )
-                if not is_known_text:
-                    read_limit = min(read_limit, remaining_media)
                 blob = await self._read_attachment_bytes(
-                    attachment, max_bytes=read_limit
+                    attachment, max_bytes=min(max_size, remaining_media)
                 )
-                is_text = is_known_text or (
-                    not is_media
-                    and _is_text_attachment(attachment.filename, content_type, blob)
-                )
-                if not is_media and not is_text:
-                    continue
                 mime = (
                     content_type.split(";")[0]
                     if content_type
-                    else MIME_MAP.get(
-                        ext, "text/plain" if is_text else "application/octet-stream"
-                    )
+                    else MIME_MAP.get(ext, "application/octet-stream")
                 )
                 if ext == ".svg":
                     mime = "image/svg+xml"
@@ -9668,21 +9547,12 @@ class DameCurieBot(commands.Bot):
                     # the complete provider-safe representation.
                     continue
                 is_image = ext in image_exts or mime.startswith("image/")
-                text = ""
-                b64 = ""
-                if is_text and not is_image:
-                    text = _decode_readable_text(blob)
-                    if not text and not is_media:
-                        continue
-                else:
-                    b64 = base64.b64encode(blob).decode("utf-8")
+                b64 = base64.b64encode(blob).decode("utf-8")
                 item = self._media_item(
                     b64=b64,
                     mime_type=mime,
                     filename=filename,
                     is_image=is_image,
-                    is_text=bool(text),
-                    text=text,
                     message_id=getattr(message, "id", None),
                     # Every piece of media carries its source URL when
                     # possible so the model can curl/pull/reuse it in
@@ -9696,14 +9566,15 @@ class DameCurieBot(commands.Bot):
                 if is_image:
                     images.append(b64)
                 media.append(item)
-                kind = "text" if text else "media"
                 logger.info(
-                    f"Extracted {kind} attachment {filename} ({len(blob)} bytes, mime={mime})"
+                    f"Extracted media attachment {filename} ({len(blob)} bytes, mime={mime})"
                 )
             except Exception as e:
+                cause = f"{type(e).__name__}: {e}"
                 logger.error(
-                    f"Failed to download attachment {attachment.filename}: {e}"
+                    f"Failed to download attachment {attachment.filename}: {cause}"
                 )
+                not_downloaded(attachment, cause)
         if proc_img:
             for source in iter_message_payloads(message):
                 for item in await self._extract_sticker_emoji_media(source, max_size):
@@ -9734,6 +9605,18 @@ class DameCurieBot(commands.Bot):
         ]
 
     @staticmethod
+    def _attachment_is_media(attachment) -> bool:
+        """An image, audio or video by extension or type. An archive never is."""
+        filename = str(getattr(attachment, "filename", "") or "")
+        ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext in _ARCHIVE_MEDIA_EXTS:
+            return False
+        content_type = getattr(attachment, "content_type", None) or ""
+        return ext in set(MIME_MAP) | {".svg"} or content_type.startswith(
+            ("image/", "video/", "audio/")
+        )
+
+    @staticmethod
     def _media_item(
         *,
         b64: str,
@@ -9745,6 +9628,8 @@ class DameCurieBot(commands.Bot):
         is_text: bool = False,
         text: str = "",
         source: str | None = None,
+        is_file: bool = False,
+        size: int = 0,
     ) -> dict:
         item = {
             "b64": b64,
@@ -9755,6 +9640,9 @@ class DameCurieBot(commands.Bot):
             "text": text,
             "message_id": message_id,
         }
+        if is_file:
+            item["is_file"] = True
+            item["size"] = size
         if source is not None:
             item["source"] = source
         if url is not None:
@@ -11024,26 +10912,43 @@ class DameCurieBot(commands.Bot):
                 "Audio/video available to inspect in the multimodal message payload. Use the actual attached media when answering:\n"
                 + "\n".join(lines)
             )
-        if current_other:
-            text_items = [
-                item
-                for item in current_other
-                if item.get("is_text") and item.get("text")
+        files = [item for item in current_other if item.get("is_file")]
+        if files:
+            lines = [
+                f"{i}. {item['filename']} ({item['mime_type']}, {item['size']} bytes): "
+                f"{item.get('url') or 'Discord gave no link'}"
+                for i, item in enumerate(files, 1)
             ]
-            for item in text_items:
-                filename = item.get("filename", "attachment")
-                mime = item.get("mime_type", "text/plain")
-                url = item.get("url") or ""
-                label = (
-                    "Embed text"
-                    if item.get("source") == "embed"
-                    else "Readable attachment"
-                )
-                url_note = f"\nSource URL: {url}" if url else ""
-                parts.append(
-                    f"{label}: {filename} ({mime}). Full contents follow:{url_note}\n"
-                    f"```text\n{item.get('text', '')}\n```"
-                )
+            parts.append(
+                "Attached files. Their contents are not in your prompt. "
+                "Download a file to read or use it. "
+                "Discord links expire after about 24 hours:\n" + "\n".join(lines)
+            )
+        failed = [item for item in current_media if item.get("error")]
+        if failed:
+            lines = [
+                f"{i}. {item['filename']} ({item['mime_type']}): "
+                f"{item.get('url') or 'Discord gave no link'} ({item['error']})"
+                for i, item in enumerate(failed, 1)
+            ]
+            parts.append(
+                "Media attachments that the harness did not download:\n"
+                + "\n".join(lines)
+            )
+        text_items = [
+            item
+            for item in current_other
+            if item.get("is_text") and item.get("text")
+        ]
+        for item in text_items:
+            filename = item.get("filename", "attachment")
+            mime = item.get("mime_type", "text/plain")
+            url = item.get("url") or ""
+            url_note = f"\nSource URL: {url}" if url else ""
+            parts.append(
+                f"Embed text: {filename} ({mime}). Full contents follow:{url_note}\n"
+                f"```text\n{item.get('text', '')}\n```"
+            )
         return "\n".join(parts)
 
     def _tick_media_context(self, channel_id: str):
@@ -11424,6 +11329,7 @@ class DameCurieBot(commands.Bot):
                 7200,
             ),
         )
+        media_error = ""
         try:
             # MESSAGE_CREATE can precede Discord's unfurl by a few hundred
             # milliseconds. Refresh once before extracting so a direct ping
@@ -11461,7 +11367,9 @@ class DameCurieBot(commands.Bot):
                 await self._extract_linked_media(
                     message,
                     skip_urls={
-                        str(item.get("url")) for item in media if item.get("url")
+                        str(item.get("url"))
+                        for item in media
+                        if item.get("url") and not item.get("error")
                     },
                 )
             )
@@ -11493,7 +11401,7 @@ class DameCurieBot(commands.Bot):
                         skip_urls={
                             str(item.get("url"))
                             for item in media + parent_media
-                            if item.get("url")
+                            if item.get("url") and not item.get("error")
                         },
                     )
                 )
@@ -11508,7 +11416,8 @@ class DameCurieBot(commands.Bot):
                 if parent_id:
                     turn_context["message_ids"].add(parent_id)
         except Exception as e:
-            logger.warning(f"Media extraction failed: {e}")
+            media_error = f"{type(e).__name__}: {e}"
+            logger.warning(f"Media extraction failed: {media_error}")
             media = []
         accepted_media = []
         accepted_media_keys: set[str] = set()
@@ -11602,6 +11511,15 @@ class DameCurieBot(commands.Bot):
                 active_media.append(item)
                 active_media_keys.add(key)
         media_summary = self._format_media_summary(media, active_media)
+        if media_error:
+            # Root, 1 December 2026: she sees why the files, embeds and
+            # linked media of this message are missing from her prompt.
+            media_summary = (
+                media_summary
+                + "\nThe harness could not read the attachments, embeds and "
+                + f"linked media of this message ({media_error}). "
+                + "None of them is in your prompt."
+            ).strip()
         # If the message carries attachable media but nothing made it into the
         # turn (a failed/partial extraction, an embed that didn't download, a
         # forward snapshot), don't leave the model blind - hand it the raw
@@ -11611,6 +11529,7 @@ class DameCurieBot(commands.Bot):
             raw_urls = [
                 str(getattr(a, "url", "") or "").strip()
                 for a in self._payload_attr_list(message, "attachments", 5)
+                if DameCurieBot._attachment_is_media(a)
             ]
             raw_urls = [u for u in raw_urls if u.startswith("http")]
             if raw_urls:

@@ -1,0 +1,261 @@
+"""A file that is not media reaches her as a link, never as pasted contents.
+
+Root, 1 December 2026: a long paste that Discord turns into `message.txt` and a
+dragged file take the same path. Her prompt never holds a file's contents.
+"""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from bot import DameCurieBot
+
+PASTE_SIZE = 64_628
+
+
+class _File:
+    """A Discord attachment that fails the test when the bot downloads it."""
+
+    def __init__(self, filename, content_type, size):
+        self.filename = filename
+        self.content_type = content_type
+        self.size = size
+        self.url = f"https://cdn.discordapp.com/attachments/1/2/{filename}?ex=6b107b69"
+
+    async def read(self):
+        pytest.fail(f"{self.filename} was downloaded into her prompt")
+
+
+def _bot(process_images=True, process_audio=False):
+    async def _no_stickers(_message, _max_size):
+        return []
+
+    bot = SimpleNamespace(
+        _control={"process_images": process_images, "process_audio": process_audio},
+        config=SimpleNamespace(
+            ENABLE_VIDEO_INPUT=True, ENABLE_AUDIO_INPUT=process_audio
+        ),
+        _payload_attr_list=DameCurieBot._payload_attr_list,
+        _media_item=DameCurieBot._media_item,
+        _extract_sticker_emoji_media=_no_stickers,
+        _recent_users={},
+    )
+    bot._max_media_bytes = DameCurieBot._max_media_bytes.__get__(bot)
+    return bot
+
+
+def _message(*attachments):
+    return SimpleNamespace(
+        id=55,
+        content="host this",
+        attachments=list(attachments),
+        embeds=[],
+        stickers=[],
+    )
+
+
+def _extract(bot, *attachments):
+    return asyncio.run(DameCurieBot._extract_media(bot, _message(*attachments)))
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type", "size", "mime"),
+    [
+        ("message.txt", "text/plain; charset=utf-8", PASTE_SIZE, "text/plain"),
+        ("index.html", "text/html; charset=utf-8", PASTE_SIZE, "text/html"),
+        ("notes.txt", "text/plain", 300, "text/plain"),
+        ("server.log", "text/plain", 2 * 1024 * 1024, "text/plain"),
+        ("game.zip", "application/zip", 4096, "application/zip"),
+        ("bundle.zip", "image/png", 4096, "image/png"),
+        ("report.pdf", "application/pdf", 90_000, "application/pdf"),
+        ("blob", None, 10, "type not given"),
+    ],
+)
+def test_every_file_that_is_not_media_is_a_link(filename, content_type, size, mime):
+    attachment = _File(filename, content_type, size)
+    images, media = _extract(_bot(), attachment)
+    assert images == []
+    assert media == [
+        {
+            "b64": "",
+            "mime_type": mime,
+            "filename": filename,
+            "is_image": False,
+            "is_text": False,
+            "text": "",
+            "message_id": 55,
+            "is_file": True,
+            "size": size,
+            "url": attachment.url,
+        }
+    ]
+
+
+def test_a_long_paste_and_a_dragged_file_give_her_the_same_line():
+    paste = _File("message.txt", "text/plain; charset=utf-8", PASTE_SIZE)
+    dragged = _File("index.html", "text/html; charset=utf-8", PASTE_SIZE)
+    _images, media = _extract(_bot(), paste, dragged)
+    summary = DameCurieBot._format_media_summary(media, [])
+    assert summary == (
+        "Attached files. Their contents are not in your prompt. "
+        "Download a file to read or use it. "
+        "Discord links expire after about 24 hours:\n"
+        f"1. message.txt (text/plain, {PASTE_SIZE} bytes): {paste.url}\n"
+        f"2. index.html (text/html, {PASTE_SIZE} bytes): {dragged.url}"
+    )
+
+
+def test_file_links_reach_her_without_image_and_audio_input():
+    attachment = _File("message.txt", "text/plain", PASTE_SIZE)
+    images, media = _extract(_bot(process_images=False), attachment)
+    assert images == []
+    assert [(item["filename"], item["is_file"]) for item in media] == [
+        ("message.txt", True)
+    ]
+
+
+def test_an_image_next_to_a_file_is_still_read_as_media():
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+
+    class _Image(_File):
+        async def read(self):
+            return png
+
+    bot = _bot()
+
+    async def _read(attachment, *, max_bytes):
+        return await attachment.read()
+
+    bot._read_attachment_bytes = _read
+    image = _Image("cat.png", "image/png", len(png))
+    paste = _File("message.txt", "text/plain", PASTE_SIZE)
+    images, media = _extract(bot, image, paste)
+    assert len(images) == 1
+    assert [
+        (item["filename"], item["is_image"], bool(item["b64"])) for item in media
+    ] == [
+        ("cat.png", True, True),
+        ("message.txt", False, False),
+    ]
+
+
+def test_embed_text_still_reaches_her_in_full():
+    embed = DameCurieBot._media_item(
+        b64="",
+        mime_type="text/plain",
+        filename="discord-embeds.txt",
+        is_image=False,
+        is_text=True,
+        text="Embed title\nEmbed body",
+        message_id=55,
+        source="embed",
+    )
+    summary = DameCurieBot._format_media_summary([embed], [])
+    assert summary == (
+        "Embed text: discord-embeds.txt (text/plain). Full contents follow:\n"
+        "```text\nEmbed title\nEmbed body\n```"
+    )
+
+
+def test_the_paste_of_1_december_fits_the_live_prompt_budget():
+    """At 21:11 the pasted copy plus her tool contract exceeded 72,000 characters."""
+    html = (b"<!DOCTYPE html>\n" + b"<p>zombie</p>\n" * PASTE_SIZE)[:PASTE_SIZE]
+
+    class _Paste(_File):
+        async def read(self):
+            return html
+
+    bot = _bot()
+
+    async def _read(attachment, *, max_bytes):
+        return await attachment.read()
+
+    bot._read_attachment_bytes = _read
+    paste = _Paste("message.txt", "text/plain; charset=utf-8", PASTE_SIZE)
+    _images, media = _extract(bot, paste)
+    live_input = "host this 1:1\n" + DameCurieBot._format_media_summary(media, [])
+    messages = [
+        {"role": "system", "content": "## Tool contract\n" + "t" * 25_000},
+        {"role": "user", "content": live_input},
+    ]
+    budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
+    assert DameCurieBot._apply_prompt_budget(budget_bot, messages) == messages
+    assert "zombie" not in live_input
+
+
+def test_a_failed_media_download_is_in_her_prompt_with_its_cause():
+    """Root, 1 December 2026: she sees which media failed and why."""
+
+    class _Missing(_File):
+        async def read(self):
+            raise RuntimeError("404 Not Found")
+
+    bot = _bot()
+
+    async def _read(attachment, *, max_bytes):
+        return await attachment.read()
+
+    bot._read_attachment_bytes = _read
+    image = _Missing("cat.png", "image/png", 2048)
+    paste = _File("message.txt", "text/plain", PASTE_SIZE)
+    images, media = _extract(bot, image, paste)
+    assert images == []
+    summary = DameCurieBot._format_media_summary(media, [])
+    assert summary == (
+        "Attached files. Their contents are not in your prompt. "
+        "Download a file to read or use it. "
+        "Discord links expire after about 24 hours:\n"
+        f"1. message.txt (text/plain, {PASTE_SIZE} bytes): {paste.url}\n"
+        "Media attachments that the harness did not download:\n"
+        f"1. cat.png (image/png): {image.url} (RuntimeError: 404 Not Found)"
+    )
+
+
+def test_media_over_the_size_limit_is_in_her_prompt_with_the_limit():
+    """Root, 1 December 2026: a skipped image is not dropped without a word."""
+    size = 11 * 1024 * 1024
+    image = _File("huge.png", "image/png", size)
+    images, media = _extract(_bot(), image)
+    assert images == []
+    assert DameCurieBot._format_media_summary(media, []) == (
+        "Media attachments that the harness did not download:\n"
+        f"1. huge.png (image/png): {image.url} "
+        f"({size} bytes, over the {10 * 1024 * 1024}-byte media limit)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("media_count", "media_bytes", "cause"),
+    [
+        (12, 0, "this turn already holds 12 media items, the limit is 12"),
+        (3, 20 * 1024 * 1024, "this turn already used its 20 MiB media budget"),
+        (
+            3,
+            20 * 1024 * 1024 - 1000,
+            "2048 bytes, over the 1000 bytes left in the media budget of this turn",
+        ),
+    ],
+)
+def test_the_turn_media_budget_names_the_limit_that_skipped_the_image(
+    media_count, media_bytes, cause, monkeypatch
+):
+    """Sol, PR #59 round 4: each turn budget limit gives its own exact cause."""
+    turn = SimpleNamespace(media_count=media_count, media_bytes=media_bytes)
+    monkeypatch.setattr("bot.current_foreground_turn", lambda: turn)
+    image = _File("cat.png", "image/png", 2048)
+    images, media = _extract(_bot(), image)
+    assert images == []
+    assert [(item["filename"], item["error"]) for item in media] == [("cat.png", cause)]
+
+
+def test_file_links_do_not_read_the_media_size_setting_without_media_input():
+    """Sol, PR #59 round 5: an invalid size setting only matters for media."""
+    bot = _bot(process_images=False)
+    bot._control["max_image_size_mb"] = "10 MiB"
+    attachment = _File("message.txt", "text/plain", PASTE_SIZE)
+    images, media = _extract(bot, attachment)
+    assert images == []
+    assert [(item["filename"], item["is_file"]) for item in media] == [
+        ("message.txt", True)
+    ]
