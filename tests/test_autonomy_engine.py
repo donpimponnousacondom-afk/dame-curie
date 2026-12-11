@@ -633,6 +633,7 @@ def test_research_tools_blocked_from_autonomy(tmp_path):
     engine = AutonomyEngine(_bot_with_user(tmp_path, control={"tools_enabled": True}))
     for name in AUTONOMY_RESEARCH_TOOLS:
         assert engine._autonomy_tool_allowed(name) is False
+    assert engine._autonomy_tool_allowed("parallel_search") is False
     assert engine._autonomy_tool_allowed("react") is True
     # R2-07: the gate is the shared actor policy under the tick's own synthetic
     # actor, so a privileged tool that actor cannot execute is not offered to

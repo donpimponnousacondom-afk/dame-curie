@@ -277,6 +277,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     ManagePluginTool,
     MoreToolsTool,
     NoResponseTool,
+    ParallelSearchTool,
     ReactTool,
     ReasoningLogTool,
     SearchMessagesTool,
@@ -1507,6 +1508,7 @@ class DameCurieBot(commands.Bot):
             "OPENAI_API_KEY", "OPENAI_COMPAT_API_KEY", "OPENAI_FALLBACK_API_KEY",
             "OPENAI_VISION_API_KEY", "EMBED_API_KEY", "AUTONOMY_API_KEY", "AUX_API_KEY",
             "CAPTCHA_SOLVER_API_KEY", "IMAGE_GEN_API_KEY", "NVIDIA_API_KEY",
+            "PARALLEL_API_KEY",
         )
         credentials = [getattr(self.config, name, "") or "" for name in credential_names]
         credentials.extend(os.getenv(name, "") for name in (
@@ -2184,6 +2186,8 @@ class DameCurieBot(commands.Bot):
         self.tools["spawn_background"] = SpawnBackgroundTool(self)
         if self.config.ENABLE_WEB_SEARCH:
             self.tools["web_search"] = WebSearchTool(self)
+        if self.config.PARALLEL_API_KEY:
+            self.tools["parallel_search"] = ParallelSearchTool(self)
         self.tools["no_response"] = NoResponseTool(self)
         self.tools["more_tools"] = MoreToolsTool(self)
         if self.config.ENABLE_SHELL:

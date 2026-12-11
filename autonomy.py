@@ -612,7 +612,7 @@ _DM_HISTORY_TIMEOUT = 20
 # drive turned every quiet interval into web_search + update_memory on random
 # engine trivia. Extra denials: AUTONOMY_DISABLED_TOOLS=shell,delete_channel
 # Runtime tools_enabled / disabled_tools controls still apply on top of this.
-AUTONOMY_RESEARCH_TOOLS = frozenset({"web_search", "fetch_url", "youtube"})
+AUTONOMY_RESEARCH_TOOLS = frozenset({"web_search", "parallel_search", "fetch_url", "youtube"})
 # Unattended ticks must not kick/ban/timeout/purge or reshape a server.
 AUTONOMY_DESTRUCTIVE_TOOLS = frozenset(
     {

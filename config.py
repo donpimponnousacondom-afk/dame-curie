@@ -416,6 +416,9 @@ class Config:
         "CAPTCHA_SOLVER_TIMEOUT", 180, min_value=10, max_value=600
     )
 
+    # The parallel_search tool exists only when this key is set.
+    PARALLEL_API_KEY = os.getenv("DAME_CURIE_PARALLEL_API_KEY", "").strip()
+
     NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
     # NVIDIA Riva ASR (Parakeet) for live VC transcription. Whisper is too
     # slow for this path; VC utterances go through Riva then the text model.
