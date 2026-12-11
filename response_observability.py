@@ -1,7 +1,7 @@
 """Per-call Discord presentation, delivered-message measurements, and build identity."""
 
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -52,13 +52,22 @@ DEFAULT_FOOTER_FORMAT = "TTFT {{TTFT}} | TPS {{TPS}}"
 FOOTER_TOKENS = frozenset({"TTFT", "TPS", "PROVIDER", "CONTEXT", "MODEL", "BOT"})
 
 
-def update_footer_control(path: Path, key: str, value: str | bool) -> None:
+def update_control_file(path: Path, change: Callable[[dict], None]) -> None:
+    """Apply `change` to the control file under its lock.
+
+    The file keeps only the keys that it holds and that `change` sets. A file
+    that is not a JSON object raises and stays as it is.
+    """
     with FileLock(path):
         control = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         if not isinstance(control, dict):
             raise TypeError("Control file must contain a JSON object")
-        control[key] = value
+        change(control)
         _atomic_json_write_sync(path, control)
+
+
+def update_footer_control(path: Path, key: str, value: str | bool) -> None:
+    update_control_file(path, lambda control: control.update({key: value}))
 
 
 def footer_template_error(template: str) -> str | None:

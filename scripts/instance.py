@@ -199,7 +199,9 @@ class Instance:
     def docker(self, *args: str) -> str:
         result = subprocess.run(["docker", *args], env=self.env, capture_output=True, text=True)
         if result.returncode or result.stderr.strip():
-            raise RuntimeError(f"Docker {args[0]} failed or wrote diagnostics; inspect the private engine directly")
+            raise RuntimeError(
+                f"Docker {args[0]} failed or wrote diagnostics (exit {result.returncode}): {result.stderr.strip()}"
+            )
         return result.stdout
 
     @property

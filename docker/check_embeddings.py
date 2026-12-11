@@ -41,6 +41,10 @@ class ConfigurationError(ValueError):
     """A bot.env value is wrong. The message names it and holds no credential."""
 
 
+class ResponseError(ValueError):
+    """The endpoint answered with an unusable vector. The message holds no credential or content."""
+
+
 class NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(
         self, req: Request, fp: object, code: int, msg: str, headers: object, newurl: str,
@@ -173,7 +177,7 @@ def check_embeddings(
     with build_opener(NoRedirectHandler()).open(request, timeout=180) as response:
         vectors = extract_vectors(json.load(response))
     if len(vectors) != 1:
-        raise ValueError(f"readiness requires exactly one {dimension}-dimensional vector")
+        raise ResponseError(f"readiness requires exactly one {dimension}-dimensional vector")
     vector = vectors[0]
     if (
         not isinstance(vector, list)
@@ -183,7 +187,7 @@ def check_embeddings(
         )
         or not any(vector)
     ):
-        raise ValueError(
+        raise ResponseError(
             f"readiness requires one finite nonzero {dimension}-dimensional vector"
         )
 
@@ -201,28 +205,28 @@ def main() -> None:
     api_key = first_setting(environment, API_KEY_KEYS)
     base_url = first_setting(environment, BASE_URL_KEYS)
     if not base_url or not model:
-        raise ValueError("embedding readiness requires an explicit non-blank endpoint and model")
+        raise ConfigurationError("an explicit non-blank endpoint and model are required")
     check_embeddings(base_url, model, dimension, api_key, dimensions_field)
 
 
 def cli() -> None:
     """Run the gate for Compose and report expected failures without echoing them.
 
-    Request and configuration errors can carry the endpoint URL or a credential
-    in their message, so only the exception type -- plus the HTTP status when
-    the endpoint answered -- reaches stderr, and the original exception is
+    This gate's own errors hold no credential, so their text reaches stderr.
+    Other errors can carry the endpoint URL or a credential in their message,
+    so only the exception type -- plus the HTTP status when the endpoint
+    answered -- reaches stderr, and the original exception is
     detached so its message cannot surface as traceback context either.
     Unexpected exceptions keep their traceback, and nothing is swallowed: the
     non-zero exit is what stops the Compose entrypoint from exec'ing the bot.
     """
     try:
         main()
-    except ConfigurationError as error:
+    except (ConfigurationError, ResponseError) as error:
         print(f"embedding readiness failed: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     except (OSError, ValueError, HTTPException) as error:
-        # HTTPError/URLError, HTTP protocol errors, timeouts, JSON decoding,
-        # and this gate's own configuration errors.
+        # HTTPError/URLError, HTTP protocol errors, timeouts and JSON decoding.
         status = getattr(error, "code", None)
         detail = f" (HTTP {status})" if isinstance(status, int) else ""
         reason = f"embedding readiness failed: {type(error).__name__}{detail}"

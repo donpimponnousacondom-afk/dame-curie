@@ -325,7 +325,6 @@ def embedding_status(
 # Recency decay (seconds). 14 days. Score multiplied by exp(-age/tau).
 RECENCY_TAU_SECONDS = 14 * 86400.0
 
-MAX_CHANNELS = 25
 MAX_MEMORY_CHARS = 1000
 MAX_LTM_LINES = 999
 DEFAULT_REM_EVENT_BUFFER_MAX = 500
@@ -2058,19 +2057,6 @@ class RAGMemoryManager:
                 "ORDER BY created_at ASC LIMIT ?)",
                 (channel_id, excess),
             )
-
-        # Prune channels if too many
-        chan_rows = self._db.execute(
-            "SELECT channel_id, COUNT(*) as c FROM vectors "
-            "WHERE kind IN ('message','bot_output') GROUP BY channel_id "
-            "ORDER BY MAX(created_at) DESC"
-        ).fetchall()
-        if len(chan_rows) > MAX_CHANNELS:
-            for row in chan_rows[MAX_CHANNELS:]:
-                self._db.execute(
-                    "DELETE FROM vectors WHERE kind IN ('message','bot_output') AND channel_id=?",
-                    (row["channel_id"],),
-                )
 
         # Embed the whole message in background. qwen3-embedding:0.6b's
         # 32k-token context absorbs any Discord message - no chunking.

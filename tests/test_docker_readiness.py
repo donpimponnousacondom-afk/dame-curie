@@ -183,7 +183,9 @@ def test_readiness_main_requires_an_explicit_external_endpoint(
         run_readiness()
     assert exit_info.value.code == 1
     transport.assert_not_called()
-    assert capsys.readouterr().err.strip() == "embedding readiness failed: ValueError"
+    assert capsys.readouterr().err.strip() == (
+        "embedding readiness failed: an explicit non-blank endpoint and model are required"
+    )
 
 
 def test_readiness_cli_never_echoes_a_rejected_credential(
@@ -263,6 +265,26 @@ def test_readiness_cli_names_a_dimensions_field_that_differs_from_embed_dim(
         "blank or the same whole number as DAME_CURIE_EMBED_DIM (1024)\n"
     )
     assert state["requests"] == []
+
+
+def test_readiness_cli_names_a_vector_of_the_wrong_length(embeddings_server, tmp_path, monkeypatch, capsys):
+    url, state = embeddings_server
+    state["vectors"] = [[0.25] * 768]
+    isolate_readiness(
+        monkeypatch,
+        tmp_path,
+        {
+            "ENABLE_RAG": "true",
+            "DAME_CURIE_EMBED_BASE_URL": url,
+            "DAME_CURIE_EMBED_MODEL": "synthetic-model",
+            "DAME_CURIE_EMBED_DIM": "1536",
+        },
+    )
+    with pytest.raises(SystemExit):
+        runpy.run_path(str(CHECKER))["cli"]()
+    assert capsys.readouterr().err == (
+        "embedding readiness failed: readiness requires one finite nonzero 1536-dimensional vector\n"
+    )
 
 
 @pytest.mark.parametrize("ready", [False, True])

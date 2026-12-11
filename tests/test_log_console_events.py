@@ -91,6 +91,26 @@ def test_generic_diagnostics_do_not_emit_auth_or_configuration_arrays(message):
     assert parser.record("ollama-1 | ordinary after structured data\n").message == "ordinary after structured data"
 
 
+@pytest.mark.parametrize("parser", [EventParser(), AppendParser()])
+def test_an_open_config_block_ends_at_the_next_record_of_its_service(parser):
+    opener = "bot-1 | 2026-09-12 10:22:48,999 - bot - INFO - headers={'a': [1,\n"
+    stamped = "bot-1 | 2026-09-12 10:22:49,000 - bot - INFO - ready\n"
+    docker = "bot-1 | 2026-09-12T10:22:49.123456789Z OPAQUE=synthetic-config-secret\n"
+    assert parser.parse(opener).message == "[REDACTED]"
+    assert parser.parse("bot-1 | OPAQUE=synthetic-config-secret\n").message == "[REDACTED]"
+    assert parser.parse(docker).message == "[REDACTED]"
+    assert parser.parse(stamped.replace("bot-1", "api-1")).message == "ready"
+    assert parser.parse("bot-1 | OPAQUE=synthetic-config-secret\n").message == "[REDACTED]"
+    assert parser.parse(stamped).message == "ready"
+    assert parser.parse("bot-1 | a plain line\n").message == "a plain line"
+
+
+@pytest.mark.parametrize("parser", [EventParser(), AppendParser()])
+def test_a_new_record_does_not_end_a_private_key(parser):
+    parser.parse("bot-1 | -----BEGIN PRIVATE KEY-----\n")
+    assert parser.parse("bot-1 | 2026-09-12 10:22:49,000 - bot - INFO - body\n").message == "[REDACTED]"
+
+
 def test_multiline_private_key_and_config_blocks_are_redacted_per_service():
     lines = [
         "bot-1 | " + "-----BEGIN PRIVATE KEY-----" + "\n", "bot-1 | synthetic-key-body\n",

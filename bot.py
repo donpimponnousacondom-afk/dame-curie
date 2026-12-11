@@ -21,7 +21,7 @@ import tempfile
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +43,7 @@ from response_observability import (
     record_delivery,
     send_command_response,
     send_measured,
+    update_control_file,
     update_footer_control,
 )
 
@@ -6272,8 +6273,7 @@ class DameCurieBot(commands.Bot):
             return
         gid = str(message.guild.id)
         arg = (args or "").strip()
-        mapping = dict(self._control.get("guild_solo_channel") or {})
-        current = str(mapping.get(gid) or "")
+        current = str((self._control.get("guild_solo_channel") or {}).get(gid) or "")
 
         if arg.lower() in {"status", "?"}:
             if not current:
@@ -6292,8 +6292,7 @@ class DameCurieBot(commands.Bot):
             if not current:
                 await message.channel.send("Wasn't locked.")
                 return
-            mapping.pop(gid, None)
-            await self._save_solo(mapping, gid, unblock_autonomy=True)
+            await self._save_solo(gid, None)
             await message.channel.send(
                 "Unlocked. I'll reply anywhere in this server I'm allowed to "
                 "again, and autonomy is back on here."
@@ -6319,8 +6318,7 @@ class DameCurieBot(commands.Bot):
                 )
                 return
 
-        mapping[gid] = target
-        await self._save_solo(mapping, gid, unblock_autonomy=False)
+        await self._save_solo(gid, target)
         where = "this channel" if target == str(message.channel.id) else f"<#{target}>"
         await message.channel.send(
             f"Locked to {where}. Every other channel in **{message.guild.name}** "
@@ -6328,35 +6326,42 @@ class DameCurieBot(commands.Bot):
             f"`{self.command_prefix}solo off` undoes it."
         )
 
-    async def _save_solo(self, mapping: dict, gid: str, *, unblock_autonomy: bool):
-        """Persist the solo map, and keep autonomy's server blacklist in step.
+    async def _update_control(self, change: Callable[[dict], None]) -> None:
+        """Write one change to bot_control.json, then load the file."""
+        path = Path(self.config.DATA_DIR) / "bot_control.json"
+        await asyncio.to_thread(update_control_file, path, change)
+        self._load_control(force=True)
+
+    async def _save_solo(self, gid: str, target: str | None) -> None:
+        """Lock a server to the channel `target`, or unlock it with None.
 
         'No autonomy' is half the point of the command, so locking a server
         also stops the autonomy engine picking it - otherwise Dame Curie would go
         quiet on people and still start conversations by himself.
         """
-        control = dict(self._control)
-        control["guild_solo_channel"] = mapping
-        blocked = [str(x) for x in (control.get("autonomy_blocked_servers", []) or [])]
-        owned = [str(x) for x in (control.get("guild_solo_autonomy_added", []) or [])]
-        if unblock_autonomy:
-            # Only give autonomy back if solo is what took it away. A server an
-            # admin blacklisted by hand stays blacklisted.
-            if gid in owned:
-                blocked = [x for x in blocked if x != gid]
-                owned = [x for x in owned if x != gid]
-        elif gid not in blocked:
-            blocked.append(gid)
-            if gid not in owned:
-                owned.append(gid)
-        control["autonomy_blocked_servers"] = blocked
-        control["guild_solo_autonomy_added"] = owned
-        self._control = control
-        await asyncio.to_thread(
-            _atomic_json_write_sync,
-            Path(self.config.DATA_DIR) / "bot_control.json",
-            control,
-        )
+
+        def change(control: dict) -> None:
+            mapping = dict(control.get("guild_solo_channel") or {})
+            blocked = [str(x) for x in control.get("autonomy_blocked_servers") or []]
+            owned = [str(x) for x in control.get("guild_solo_autonomy_added") or []]
+            if target is None:
+                mapping.pop(gid, None)
+                # Only give autonomy back if solo is what took it away. A server an
+                # admin blacklisted by hand stays blacklisted.
+                if gid in owned:
+                    blocked = [x for x in blocked if x != gid]
+                    owned = [x for x in owned if x != gid]
+            else:
+                mapping[gid] = target
+                if gid not in blocked:
+                    blocked.append(gid)
+                    if gid not in owned:
+                        owned.append(gid)
+            control["guild_solo_channel"] = mapping
+            control["autonomy_blocked_servers"] = blocked
+            control["guild_solo_autonomy_added"] = owned
+
+        await self._update_control(change)
 
     async def _handle_vc_command(self, message, args: str | None):
         if not getattr(self.config, "ENABLE_VC", True):
@@ -7312,13 +7317,21 @@ class DameCurieBot(commands.Bot):
     def _json_path(self, name):
         return Path(self.config.DATA_DIR) / name
 
-    def _try_load_str_set(self, name, *, require_list=True):
+    def _try_load_str_set(self, name):
+        """The ids in a JSON list file, or None when there is no file.
+
+        A bad file is an error, not an empty list: the next save would write
+        the empty list over it.
+        """
         path = self._json_path(name)
         if not path.exists():
             return None
-        data = _read_json(path)
-        if require_list and not isinstance(data, list):
-            return None
+        try:
+            data = _read_json(path)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"{name} is not usable: {error}") from error
+        if not isinstance(data, list):
+            raise RuntimeError(f"{name} is not usable: it is not a list")
         return _str_set(data)
 
     def _save_str_set(self, name, values, err, *, sort=False):
@@ -7350,15 +7363,11 @@ class DameCurieBot(commands.Bot):
             logger.error(f"Failed to load sites: {e}")
 
     def _load_auto_channels(self, quiet: bool = False):
-        try:
-            ids = self._try_load_str_set("auto_channels.json")
-            if ids is not None:
-                self._auto_channels = ids
-            if not quiet:
-                logger.info(f"Loaded {len(self._auto_channels)} auto-channels")
-        except Exception as e:
-            logger.error(f"Failed to load auto channels: {e}")
-            self._auto_channels = set()
+        ids = self._try_load_str_set("auto_channels.json")
+        if ids is not None:
+            self._auto_channels = ids
+        if not quiet:
+            logger.info(f"Loaded {len(self._auto_channels)} auto-channels")
 
     def _save_auto_channels(self):
         self._save_str_set(
@@ -7366,15 +7375,11 @@ class DameCurieBot(commands.Bot):
         )
 
     def _load_jailbreak(self, quiet: bool = False):
-        try:
-            ids = self._try_load_str_set("jailbreak_servers.json")
-            if ids is not None:
-                self._jailbreak_servers = ids
-            if not quiet:
-                logger.info(f"Loaded {len(self._jailbreak_servers)} jailbreak servers")
-        except Exception as e:
-            logger.error(f"Failed to load jailbreak servers: {e}")
-            self._jailbreak_servers = set()
+        ids = self._try_load_str_set("jailbreak_servers.json")
+        if ids is not None:
+            self._jailbreak_servers = ids
+        if not quiet:
+            logger.info(f"Loaded {len(self._jailbreak_servers)} jailbreak servers")
 
     def _save_jailbreak(self):
         self._save_str_set(
@@ -7390,22 +7395,17 @@ class DameCurieBot(commands.Bot):
         return bool(server_id) and server_id in self._jailbreak_servers
 
     def _load_progress_servers(self, quiet: bool = False):
-        try:
-            ids = self._try_load_str_set("progress_servers.json")
-            if ids is not None:
-                self._progress_servers = ids
-            off = self._try_load_str_set("progress_servers_off.json")
-            if off is not None:
-                self._progress_servers_off = off
-            if not quiet:
-                logger.info(
-                    f"Loaded {len(self._progress_servers)} progress-enabled servers, "
-                    f"{len(self._progress_servers_off)} explicit-off servers"
-                )
-        except Exception as e:
-            logger.error(f"Failed to load progress servers: {e}")
-            self._progress_servers = set()
-            self._progress_servers_off = set()
+        ids = self._try_load_str_set("progress_servers.json")
+        off = self._try_load_str_set("progress_servers_off.json")
+        if ids is not None:
+            self._progress_servers = ids
+        if off is not None:
+            self._progress_servers_off = off
+        if not quiet:
+            logger.info(
+                f"Loaded {len(self._progress_servers)} progress-enabled servers, "
+                f"{len(self._progress_servers_off)} explicit-off servers"
+            )
 
     def _save_progress_servers(self):
         try:
@@ -7455,17 +7455,11 @@ class DameCurieBot(commands.Bot):
             logger.info(f"Loaded {len(self._blacklist)} blacklist entries")
 
     def _load_shell_whitelist(self, quiet: bool = False):
-        try:
-            ids = self._try_load_str_set("shell_whitelist.json", require_list=False)
-            if ids is not None:
-                self._shell_whitelist = ids
-            if not quiet:
-                logger.info(
-                    f"Loaded {len(self._shell_whitelist)} whitelisted shell users"
-                )
-        except Exception as e:
-            logger.error(f"Failed to load shell whitelist: {e}")
-            self._shell_whitelist = set()
+        ids = self._try_load_str_set("shell_whitelist.json")
+        if ids is not None:
+            self._shell_whitelist = ids
+        if not quiet:
+            logger.info(f"Loaded {len(self._shell_whitelist)} whitelisted shell users")
 
     def _save_shell_whitelist(self):
         self._save_str_set(
@@ -7481,23 +7475,24 @@ class DameCurieBot(commands.Bot):
 
     def _load_admins(self, quiet: bool = False):
         admins = set(OWNER_IDS)
-        try:
-            path = self._json_path("admins.json")
-            if path.exists():
+        path = self._json_path("admins.json")
+        if path.exists():
+            try:
                 data = _read_json(path)
-                if isinstance(data, list):
-                    admins.update(_str_set(data))
-                elif isinstance(data, dict):
-                    for key in ("admins", "owners", "user_ids"):
-                        values = data.get(key)
-                        if isinstance(values, list):
-                            admins.update(_str_set(values))
-            self._admins = admins
-            if not quiet:
-                logger.info(f"Loaded {len(self._admins)} admin user(s)")
-        except Exception as e:
-            logger.error(f"Failed to load admins: {e}")
-            self._admins = set(OWNER_IDS)
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"admins.json is not usable: {error}") from error
+            if isinstance(data, list):
+                admins.update(_str_set(data))
+            elif isinstance(data, dict):
+                for key in ("admins", "owners", "user_ids"):
+                    values = data.get(key)
+                    if isinstance(values, list):
+                        admins.update(_str_set(values))
+            else:
+                raise RuntimeError("admins.json is not usable: it is not a list or an object")
+        self._admins = admins
+        if not quiet:
+            logger.info(f"Loaded {len(self._admins)} admin user(s)")
 
     def _is_admin(self, user_id) -> bool:
         """Check if user is admin. The verified owner has ultimate authority."""
@@ -8021,25 +8016,11 @@ class DameCurieBot(commands.Bot):
             )
             return
         if arg == "on":
-            control = dict(self._control)
-            control["autonomy_enabled"] = True
-            self._control = control
-            await asyncio.to_thread(
-                _atomic_json_write_sync,
-                Path(self.config.DATA_DIR) / "bot_control.json",
-                control,
-            )
+            await self._update_control(lambda control: control.update(autonomy_enabled=True))
             await message.channel.send("Autonomy enabled.")
             return
         if arg == "off":
-            control = dict(self._control)
-            control["autonomy_enabled"] = False
-            self._control = control
-            await asyncio.to_thread(
-                _atomic_json_write_sync,
-                Path(self.config.DATA_DIR) / "bot_control.json",
-                control,
-            )
+            await self._update_control(lambda control: control.update(autonomy_enabled=False))
             await message.channel.send("Autonomy disabled.")
             return
         if arg == "tick" or arg == "now":
@@ -8081,17 +8062,12 @@ class DameCurieBot(commands.Bot):
                 )
                 return
             try:
-                new_interval = max(30, _safe_int(parts[1], 1))
+                new_interval = max(30, int(parts[1]))
             except ValueError:
                 await message.channel.send("Invalid number.")
                 return
-            control = dict(self._control)
-            control["autonomy_interval_seconds"] = new_interval
-            self._control = control
-            await asyncio.to_thread(
-                _atomic_json_write_sync,
-                Path(self.config.DATA_DIR) / "bot_control.json",
-                control,
+            await self._update_control(
+                lambda control: control.update(autonomy_interval_seconds=new_interval)
             )
             await message.channel.send(f"Autonomy interval set to {new_interval}s.")
             return
@@ -8123,22 +8099,16 @@ class DameCurieBot(commands.Bot):
                 if kind in ("channel", "chan", "ch", "c")
                 else "autonomy_blocked_servers"
             )
-            control = dict(self._control)
-            bl = list(control.get(key, []) or [])
-            if sub == "blacklist":
-                if target not in bl:
-                    bl.append(target)
-                control[key] = bl
-                await message.channel.send(f"Added {target} to autonomy {key}.")
-            else:
-                bl = [x for x in bl if x != target]
-                control[key] = bl
-                await message.channel.send(f"Removed {target} from autonomy {key}.")
-            self._control = control
-            await asyncio.to_thread(
-                _atomic_json_write_sync,
-                Path(self.config.DATA_DIR) / "bot_control.json",
-                control,
+
+            def change(control: dict) -> None:
+                blocked = [x for x in control.get(key) or [] if x != target]
+                control[key] = [*blocked, target] if sub == "blacklist" else blocked
+
+            await self._update_control(change)
+            await message.channel.send(
+                f"Added {target} to autonomy {key}."
+                if sub == "blacklist"
+                else f"Removed {target} from autonomy {key}."
             )
             return
 
@@ -8303,20 +8273,28 @@ class DameCurieBot(commands.Bot):
                 provider.enable_audio_input = enabled
 
     async def _control_reload_loop(self):
+        # These raise on a bad file and keep the list in memory. Each has its
+        # own try: one bad file must not stop the reload of the others.
+        list_loaders = (
+            self._load_admins,
+            self._load_auto_channels,
+            self._load_jailbreak,
+            self._load_progress_servers,
+            self._load_sites,
+            self._load_blacklist,
+        )
         while True:
             await asyncio.sleep(5)
+            for load in list_loaders:
+                try:
+                    load(quiet=True)
+                except Exception as e:
+                    logger.error(f"Control reload loop error: {e}")
             try:
-                self._load_admins(quiet=True)
-                self._load_auto_channels(quiet=True)
-                self._load_jailbreak(quiet=True)
-                self._load_progress_servers(quiet=True)
-                self._load_sites(quiet=True)
                 self._load_control()
                 apply_provider_reload(self)
                 await close_retired_providers(self)
                 await self._load_rem_control()
-                # Last: it raises on a bad file and keeps the list in memory.
-                self._load_blacklist(quiet=True)
             except asyncio.CancelledError as _exc:
                 raise
             except Exception as e:
@@ -9069,8 +9047,7 @@ class DameCurieBot(commands.Bot):
 
         Channel memory is not deleted here. A quiet channel keeps its rows.
         `add_to_channel_memory` limits each channel to `max_messages` rows.
-        When a write makes more than `MAX_CHANNELS` channels, it deletes the
-        rows of the channels with the oldest last row. Until 2 November 2026
+        There is no limit on the number of channels. Until 2 November 2026
         this sweep deleted all message and reply rows of a channel with no
         user message for 12 hours.
         """

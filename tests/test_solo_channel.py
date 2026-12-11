@@ -7,8 +7,9 @@ per-guild map instead of the global allowed_channels list.
 """
 
 import asyncio
+import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -30,12 +31,17 @@ def bot(tmp_path):
     }
     b = SimpleNamespace(
         _control=control,
-        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
+        config=SimpleNamespace(DATA_DIR=str(tmp_path), DAME_CURIE_PROMPTS_DIR=""),
         _is_admin=lambda _uid: True,
+        _ai_concurrency=2,
+        _sync_audio_input_flags=Mock(),
+        _conversation_watch_enabled=lambda: True,
         command_prefix="!",
     )
     b._solo_channel_for = DameCurieBot._solo_channel_for.__get__(b)
     b._solo_blocks = DameCurieBot._solo_blocks.__get__(b)
+    b._load_control = DameCurieBot._load_control.__get__(b)
+    b._update_control = DameCurieBot._update_control.__get__(b)
     b._save_solo = DameCurieBot._save_solo.__get__(b)
     b._handle_solo_command = DameCurieBot._handle_solo_command.__get__(b)
     return b
@@ -114,6 +120,68 @@ def test_unlocking_gives_autonomy_back(bot):
     run(bot._handle_solo_command(m, None))
     run(bot._handle_solo_command(m, "off"))
     assert bot._control["autonomy_blocked_servers"] == []
+
+
+def test_unlocking_keeps_a_server_that_an_admin_blocked_by_hand(bot, tmp_path):
+    (tmp_path / "bot_control.json").write_text('{"autonomy_blocked_servers": ["1"]}')
+    m = _msg(channel_id="100")
+    run(bot._handle_solo_command(m, None))
+    run(bot._handle_solo_command(m, "off"))
+    assert bot._control["autonomy_blocked_servers"] == ["1"]
+
+
+def test_solo_changes_only_its_own_keys_in_the_file(bot, tmp_path):
+    """The file can be newer than the copy in memory, and it holds no defaults."""
+    path = tmp_path / "bot_control.json"
+    path.write_text('{"footer_format": "from the file", "base_personality": "kept"}')
+    bot._control["footer_format"] = "old, from memory"
+    run(bot._handle_solo_command(_msg(channel_id="100"), None))
+    assert json.loads(path.read_text()) == {
+        "footer_format": "from the file",
+        "base_personality": "kept",
+        "guild_solo_channel": {"1": "100"},
+        "autonomy_blocked_servers": ["1"],
+        "guild_solo_autonomy_added": ["1"],
+    }
+
+
+def test_solo_does_not_replace_a_corrupt_file(bot, tmp_path):
+    path = tmp_path / "bot_control.json"
+    path.write_text("{broken")
+    message = _msg(channel_id="100")
+    with pytest.raises(ValueError):
+        run(bot._handle_solo_command(message, None))
+    assert path.read_text() == "{broken"
+    message.channel.send.assert_not_awaited()
+
+
+def _autonomy(bot, args):
+    message = _msg()
+    run(DameCurieBot._handle_autonomy_command(bot, message, args))
+    return message
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("on", {"autonomy_enabled": True}),
+        ("off", {"autonomy_enabled": False}),
+        ("interval 90", {"autonomy_interval_seconds": 90}),
+        ("blacklist server 5", {"autonomy_blocked_servers": ["5"]}),
+        ("unblacklist channel 9", {"autonomy_blocked_channels": []}),
+    ],
+)
+def test_an_autonomy_command_changes_only_its_own_key_in_the_file(bot, tmp_path, args, expected):
+    path = tmp_path / "bot_control.json"
+    path.write_text('{"footer_format": "kept"}')
+    _autonomy(bot, args)
+    assert json.loads(path.read_text()) == {"footer_format": "kept", **expected}
+
+
+def test_a_bad_autonomy_interval_is_refused(bot, tmp_path):
+    message = _autonomy(bot, "interval banana")
+    assert _last(message) == "Invalid number."
+    assert not (tmp_path / "bot_control.json").exists()
 
 
 def _engine(control, channel_guild_id="1"):

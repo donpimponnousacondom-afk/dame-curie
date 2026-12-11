@@ -29,10 +29,10 @@ log "to move: ${#moved[@]} folders"
 
 sudo -n install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$work"
 cd "$work"
-(cd "$base" && sudo -n du -sh "${moved[@]}") > sizes-before.txt
+sudo -n env -C "$base" du -sh "${moved[@]}" > sizes-before.txt
 
 # 1. Files that are already compressed go into a plain tar; compressing them again gains nothing.
-(cd "$base" && sudo -n find "${moved[@]}" \( -type f -o -type l \) \( -name '*.zst' -o -name '*.gz' \)) | sort > precompressed.list
+sudo -n env -C "$base" find "${moved[@]}" \( -type f -o -type l \) \( -name '*.zst' -o -name '*.gz' \) | sort > precompressed.list
 while IFS= read -r f; do
   case "$f" in
     *.zst) sudo -n zstd -t -q --long=31 "$base/$f" ;;

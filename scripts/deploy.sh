@@ -1,7 +1,8 @@
 #!/bin/bash
 # Deploy dame-curie-app:<app-tag> to the live seat.
 # Run it in GNU Screen session dame_curie, window throne-ops. Build the image first with scripts/build_for_human.sh.
-# Steps: activity check, image check, backup, sync /opt/dame-curie, set APP_IMAGE, up, health lines.
+# Steps: activity check, image check, backup, sync /opt/dame-curie, set APP_IMAGE, up, health check.
+# The exit code is 0 only when the bot runs, did not restart and has the revision of the image.
 # /opt/dame-curie becomes an exact export of the image's source commit; /opt/dame-curie/.venv stays.
 # Release configuration edits are separate steps. Do them after the backup and before "up".
 # Usage: scripts/deploy.sh <app-tag>
@@ -10,6 +11,7 @@ set -uo pipefail
 tag=${1:?usage: $0 <app-tag>}
 account=dame-curie
 uid=$(id -u "$account") || exit 1
+source "$(dirname "$0")/seat_health.sh" || exit 1
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 1
 D=(sudo -n runuser -u "$account" -- env XDG_RUNTIME_DIR="/run/user/$uid" docker --host "unix:///run/user/$uid/docker.sock")
 I=(sudo -n -H -u "$account" -- /opt/dame-curie/.venv/bin/python -I -B /opt/dame-curie/scripts/instance.py "$account")
@@ -48,9 +50,10 @@ code=$?
 tail -3 <<<"$up"
 [[ $code == 0 ]] || { echo "STOP: instance.py up failed with exit $code; rollback: $repo/scripts/rollback.sh $backup" >&2; exit 1; }
 sleep 25
-"${D[@]}" inspect "$account-bot-1" \
-  --format 'rev={{index .Config.Labels "org.opencontainers.image.revision"}} started={{.State.StartedAt}} restarts={{.RestartCount}} status={{.State.Status}}'
+check_seat "$rev"
+healthy=$?
 started=$("${D[@]}" logs --since 40s "$account-bot-1" 2>&1) || { echo "STOP: cannot read the bot logs: $started" >&2; exit 1; }
 echo "errors and tracebacks since start: $(grep -cE 'Traceback|ERROR' <<<"$started")"
 grep -E 'Logged in|setup complete|smoke runtime|Smoke runtime' <<<"$started" | tail -3 | cut -c1-200
+[[ $healthy == 0 ]] || { echo "STOP: the deploy is not healthy; rollback: $repo/scripts/rollback.sh $backup" >&2; exit 1; }
 echo "=== done; rollback: $repo/scripts/rollback.sh $backup"
