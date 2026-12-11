@@ -14,6 +14,7 @@ from error_reporting import (
     configure_incident_store,
     incident_context,
 )
+from error_reporting import register_secrets
 
 
 @pytest.fixture(autouse=True)
@@ -155,3 +156,20 @@ def test_capture_and_logging_failures_are_nonrecursive_and_silent(tmp_path, monk
     assert len(attempts) == 2
     assert "synthetic-sensitive-storage-payload" not in store.last_error
     assert capsys.readouterr() == ("", "")
+
+
+def test_known_secrets_redact_every_capture_field_and_disk(tmp_path):
+    secret = "synthetic-configured-credential"
+    register_secrets([secret, "", secret + "-longer"])
+    store = IncidentStore(tmp_path / "history.json")
+    try:
+        raise RuntimeError(f"provider rejected {secret}")
+    except RuntimeError as exception:
+        exception.incident_details = f"provider diagnostic {secret}-longer END"
+        store.record(secret, f"summary {secret}", exception=exception, details=f"body {secret}", context={secret: secret})
+    report = store.get(0).format_report()
+    assert secret not in report
+    assert "[REDACTED]-longer" not in report
+    assert "[REDACTED]" in report
+    assert secret not in store.path.read_text()
+    assert "END" in report

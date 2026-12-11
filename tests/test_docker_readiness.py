@@ -7,6 +7,10 @@ from urllib.error import HTTPError
 from unittest.mock import Mock
 
 import pytest
+import subprocess
+import yaml
+import sys
+import os
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -259,3 +263,43 @@ def test_readiness_cli_names_a_dimensions_field_that_differs_from_embed_dim(
         "blank or the same whole number as DAME_CURIE_EMBED_DIM (1024)\n"
     )
     assert state["requests"] == []
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_compose_entrypoint_gates_application_exec(embeddings_server, tmp_path, ready):
+    url, state = embeddings_server
+    state["vectors"] = [[0.25] * (1024 if ready else 768)]
+    checker = tmp_path / "check_embeddings.py"
+    checker.write_text(CHECKER.read_text())
+    env_file = tmp_path / "bot.env"
+    env_file.write_text(f"ENABLE_RAG=true\nDAME_CURIE_EMBED_BASE_URL={url}\nDAME_CURIE_EMBED_MODEL=qwen3-embedding:0.6b\n")
+    entrypoint = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["bot"][
+        "entrypoint"
+    ]
+    entrypoint = [
+        value.replace("$$", "$").replace(
+            "/opt/dame-curie/check_embeddings.py", str(checker)
+        )
+        for value in entrypoint
+    ]
+    marker = tmp_path / "started"
+    result = subprocess.run(
+        [
+            *entrypoint,
+            sys.executable,
+            "-c",
+            "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()",
+            str(marker),
+        ],
+        env={
+            **os.environ,
+            "DAME_CURIE_ENV_FILE": str(env_file),
+            "ENABLE_RAG": "false",
+            "DAME_CURIE_EMBED_MODE": "local",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert (result.returncode == 0) is ready
+    assert marker.exists() is ready

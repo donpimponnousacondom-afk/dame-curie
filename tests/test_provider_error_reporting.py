@@ -624,3 +624,31 @@ def test_cancelled_non200_body_read_retains_status_without_unread_body(endpoint,
     assert "unread upstream body" not in incident.format_report()
     assert "CancelledError" not in incident.format_report()
     assert production_handler.get(1) is None
+
+
+@pytest.mark.parametrize("retry_attempts", [1, 4])
+def test_real_store_redacts_registered_key_and_common_credentials(private_store, caplog, retry_attempts):
+    key = "synthetic-private-provider-credential-12345"
+    body = (
+        f"upstream echoed {key}\nAuthorization: Bearer other-header-secret\n"
+        "Cookie: private-session-cookie\n"
+        "-----BEGIN PRIVATE KEY-----\nsynthetic-private-key-material\n-----END PRIVATE KEY-----\n"
+        + "full useful explanation " + "x" * 405 + " EXACT FINAL UPSTREAM DETAIL"
+    )
+    response = Response(body.encode(), 400)
+    provider = provider_for([response], api_key=key, retry_attempts=retry_attempts)
+    with pytest.raises(ProviderRequestError) as caught:
+        asyncio.run(provider.generate_response(MESSAGES))
+    assert len(provider._session.requests) == response.text_calls == 1
+    assert str(caught.value).startswith("Provider API error: 400: upstream echoed [REDACTED]")
+    assert str(caught.value).endswith("full useful explanation " + "x" * 405 + " EXACT FINAL UPSTREAM DETAIL")
+    incident = private_store.get(0)
+    assert incident.incident_id == caught.value.incident_id
+    assert private_store.get(1) is None
+    report = incident.format_report()
+    persisted = private_store.path.read_text()
+    for secret in (key, "other-header-secret", "private-session-cookie", "synthetic-private-key-material"):
+        assert secret not in report + persisted + str(caught.value) + repr(caught.value) + caplog.text
+    assert "[REDACTED]" in report
+    assert "x" * 405 + " EXACT FINAL UPSTREAM DETAIL" in report
+    assert body in caught.value.incident_details

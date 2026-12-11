@@ -419,10 +419,10 @@ class RunnerStubBot(StubBot):
     "discover, descendant, dispatch_delay, refuse_ending, long_steps",
     [
         (False, False, 0.0, False, 0),
-        (True, False, 0.0, False, 10),
-        (False, True, 0.0, True, 0),
-        (True, True, 0.0, True, 10),
-        (False, False, 0.2, False, 0),
+        (True, False, 0.0, False, 0),
+        (True, False, 0.0, True, 0),
+        (False, True, 0.0, True, 10),
+        (True, True, 0.2, False, 10),
     ],
 )
 def test_runner_delivers_final_reply_with_mention(
