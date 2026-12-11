@@ -99,3 +99,9 @@ def test_dispatch_respects_shell_actor_after_fetch(
 
 def test_ordinary_chat_still_travels_light():
     assert not DameCurieBot._ACTION_TOOL_HINT_RE.search("lol yeah exactly")
+
+
+def test_only_root_and_the_listed_users_are_admins() -> None:
+    bot = SimpleNamespace(_admins={"17"})
+    users = ("1482143139828596916", 1482143139828596916, "17", 17, 18, None, "")
+    assert [DameCurieBot._is_admin(bot, user) for user in users] == [True] * 4 + [False] * 3
