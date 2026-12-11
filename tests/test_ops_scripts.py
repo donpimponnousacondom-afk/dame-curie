@@ -16,6 +16,7 @@ printf '%s\\n' "$*" >> "$LOG"
 if [[ -n "$FAIL_ON" && "$*" == *"$FAIL_ON"* ]]; then exit 1; fi
 case "$*" in
   *"-printf"*) printf "$DATABASES" ;;
+  *"-type l"*) printf "$LINKS" ;;
   *"stat -c"*) echo 1005 1006 777 ;;
   *"s/^APP_IMAGE=//p"*) echo dame-curie-app:old ;;
   *"image inspect"*) echo oldrevision ;;
@@ -37,7 +38,7 @@ def rollback(tmp_path):
         (bin_dir / name).chmod(0o755)
     log = tmp_path / "log"
 
-    def run(*, fail_on="", databases="", seat="running 0 oldrevision now"):
+    def run(*, fail_on="", databases="", links="", seat="running 0 oldrevision now"):
         log.write_text("")
         result = subprocess.run(
             ["bash", str(SCRIPTS / "rollback.sh"), "/backup"],
@@ -46,6 +47,7 @@ def rollback(tmp_path):
                 "LOG": str(log),
                 "FAIL_ON": fail_on,
                 "DATABASES": databases,
+                "LINKS": links,
                 "SEAT": seat,
             },
             capture_output=True,
@@ -69,6 +71,10 @@ def _index(log, text):
             {"fail_on": "image inspect"},
             "'dame-curie-app:old' of the backup is not present",
         ),
+        (
+            {"links": "/backup/bot_control.json\\n"},
+            "does not follow links: /backup/bot_control.json",
+        ),
         ({"fail_on": "stat -c"}, "cannot read the owner and mode"),
         ({"fail_on": "cp -a"}, "cannot copy the current files"),
         (
@@ -90,9 +96,9 @@ def test_rollback_finds_a_known_problem_before_it_stops_the_bot(
     "fail_on",
     [
         "-exec cp",
-        "install -o 1005 -g 1006 -m 777 /backup/bot.env",
+        "install -T -o 1005 -g 1006 -m 777 /backup/bot.env",
         "rm -f",
-        "mv -f",
+        "mv -fT",
         UP,
     ],
 )
@@ -108,7 +114,7 @@ def test_rollback_restores_the_database_after_the_stop(rollback):
     result, log = rollback(databases="dame-curie-rag.before.db\\n")
     assert result.returncode == 0, result.stderr
     journal = "/backup/dame-curie-rag.before.db-wal /srv"
-    order = [STOP, "-exec cp -a -t", "before.db /srv", "rm -f", journal, "mv -f", UP]
+    order = [STOP, "-exec cp -a -t", "before.db /srv", "rm -f", journal, "mv -fT", UP]
     positions = [_index(log, text) for text in order]
     assert positions == sorted(positions)
     # The shell of the operator cannot read the data folder, so the pattern goes to find as it is.
@@ -119,7 +125,9 @@ def test_rollback_never_writes_through_a_live_file(rollback):
     """The bot can make bot_control.json a link, and cp as root follows a link."""
     _, log = rollback()
     assert not any(line.startswith("-n cp /backup/") for line in log)
-    live = [line for line in log if "install -o 1005 -g 1006 -m 777 /backup/" in line]
+    live = [
+        line for line in log if "install -T -o 1005 -g 1006 -m 777 /backup/" in line
+    ]
     assert len(live) == 5
 
 
