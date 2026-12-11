@@ -34,6 +34,12 @@ Root, 6 November 2026: she stays on 2.5 Sunburst as the only image model, becaus
 
 - [ ] The cause of the hang that began between 10 and 12 November 2026, and that root ended on 23 November, is unknown. When the watchdog fires, read the thread stacks in the journal before any change.
 
+## Decided by root on 11 December 2026
+
+- [ ] `send_message` fails when it cannot find its target. Today it posts in the current channel, so a private message can become public.
+- [ ] Moderation tools are admin only, in code. `send_file` of shell files stays open.
+- Global memory, later: one memory for DMs, groups, channels and servers. Root designs it. No change until then.
+
 ## Behaviour
 
 - [ ] Partial batch results. When one native call in a batch fails, mark the calls that succeeded, so she does not run a live call twice. Dame Curie asked for this on 1 November 2026.

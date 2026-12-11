@@ -133,6 +133,16 @@ The image does not create the persistent shell venv. The operator prepares it on
 
 Only shell-command subprocesses prepend `/home/dame-curie/.venv/bin` to their minimal PATH; the app interpreter and environment are unchanged. Preserve authored scripts and documents byte for byte. Use `/home/dame-curie` paths for attachments.
 
+## Blacklist
+
+A blacklisted place does not exist for her. `DameCurieBot.dispatch` drops each Discord event from it before any of her code runs: no memory, no fact extraction, no reply, no command. A request to a blacklisted channel gets "Unknown Channel", so history, search, gap recovery and posts stop too.
+
+- An entry is the id of a server, category, channel, thread, DM or user. A server, category or channel entry also closes what is inside it.
+- A user entry works as before: the bot ignores that user, unless the user is an admin.
+- `!blacklist <#channel or id>`, `!unblacklist <#channel or id>` and `!blacklist` (list), admin only. The answers stay out of her memory. A blacklisted place gets no answer, also not when you close it from inside. To open it again, send the command from another place.
+- The list is `data/blacklist.json`, a JSON list of id strings. The bot reads it at start and every 5 seconds. With a file that is not such a list, the bot does not start, and a running bot keeps its last list and logs the error.
+- The blacklist does not delete rows that are already in her memory. A server name stays visible in her server list.
+
 ## Logs and diagnostics
 
 - Follow logs in the Screen `logs` window: `$I logs --format screen [--no-keys]`. Append mode keeps Screen scrollback; `q` or Ctrl-C exits the viewer, not the bot; `--no-keys` is safer when pasting. Other formats: `console`, `auto`, `plain`, `jsonl`. Do not add `-I` to this invocation: the logs branch imports `log_filter` from the script directory. An oversized record switches evidence off until the viewer restarts; restart the viewer after a continuity notice. The viewer does not follow a recreated container by itself.
