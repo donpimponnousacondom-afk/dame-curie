@@ -17,12 +17,12 @@ data=/srv/dame-curie/data
 names=(compose.yaml instance.py deploy.env bot.env bot_control.json)
 targets=(/opt/dame-curie/compose.yaml /opt/dame-curie/scripts/instance.py /srv/dame-curie/deploy.env
   /srv/dame-curie/config/bot.env "$data/bot_control.json")
-stopped=0
+state=""
 restored=()
 fail() {
   echo "STOP: $1" >&2
-  if [[ $stopped == 1 ]]; then
-    echo "The bot is stopped. Restored: ${restored[*]:-nothing}. The state from before the rollback is in $keep." >&2
+  if [[ -n "$state" ]]; then
+    echo "$state Restored: ${restored[*]:-nothing}. The state from before the rollback is in $keep." >&2
     echo "Start the bot with: ${I[*]} up" >&2
   fi
   exit 1
@@ -37,11 +37,15 @@ revision=$("${D[@]}" image inspect "$image" --format '{{index .Config.Labels "or
   fail "the image '$image' of the backup is not present"
 keep=/var/backups/dame-curie-v2-recovery/rollback-$(date -u +%Y%m%dT%H%M%SZ)
 sudo -n install -d -m 0700 "$keep" || fail "cannot create $keep"
+modes=()
+for target in "${targets[@]}"; do
+  modes+=("$(sudo -n stat -c '%u %g %a' "$target")") || fail "cannot read the owner and mode of $target"
+done
 sudo -n cp -a "${targets[@]}" "$keep/" || fail "cannot copy the current files to $keep"
 
 stop=$("${I[@]}" stop 2>&1) || { tail -2 <<<"$stop"; fail "instance.py stop failed; nothing was restored; check whether the bot runs"; }
 tail -2 <<<"$stop"
-stopped=1
+state="The bot is stopped."
 # The bot writes these files. The copy from before the stop can be old.
 sudo -n cp -a "$data/bot_control.json" "$keep/" || fail "cannot copy bot_control.json to $keep"
 if [[ -n "$db" ]]; then
@@ -51,21 +55,27 @@ echo "current state kept in $keep"
 
 for i in "${!names[@]}"; do
   sudo -n test -f "$backup/${names[i]}" || continue
-  # cp writes into the existing file, so the owner and the mode of the live file stay.
-  sudo -n cp "$backup/${names[i]}" "${targets[i]}" || fail "cannot restore ${targets[i]}"
+  # install replaces the file. cp would follow a link that the bot can make in its data folder.
+  read -r owner group mode <<<"${modes[i]}"
+  sudo -n install -o "$owner" -g "$group" -m "$mode" "$backup/${names[i]}" "${targets[i]}" || fail "cannot restore ${targets[i]}"
   restored+=("${targets[i]}")
   echo "restored ${targets[i]}"
 done
 if [[ -n "$db" ]]; then
   sudo -n install -o "$account" -g "$account" -m 0600 "$backup/$db" "$data/rollback-new.db" || fail "cannot copy $db to $data"
   sudo -n rm -f "$data/dame-curie-rag.db-wal" "$data/dame-curie-rag.db-shm" || fail "cannot remove the old database journal"
+  # A rollback folder can hold the journal of its database, with rows that are not in the database file.
+  if sudo -n test -f "$backup/$db-wal"; then
+    sudo -n install -o "$account" -g "$account" -m 0600 "$backup/$db-wal" "$data/dame-curie-rag.db-wal" || fail "cannot restore the database journal"
+  fi
   sudo -n mv -f "$data/rollback-new.db" "$data/dame-curie-rag.db" || fail "cannot restore the database"
   restored+=("$data/dame-curie-rag.db")
   echo "restored $data/dame-curie-rag.db"
 fi
 sudo -n -u "$account" grep '^APP_IMAGE=' /srv/dame-curie/deploy.env
+state="The bot is stopped or does not run correctly."
 up=$("${I[@]}" up 2>&1) || { tail -3 <<<"$up"; fail "instance.py up failed"; }
 tail -3 <<<"$up"
 sleep 25
-check_seat "$revision" || exit 1
+check_seat "$revision" || fail "the health check failed"
 echo "=== rollback done; the state from before the rollback is in $keep"

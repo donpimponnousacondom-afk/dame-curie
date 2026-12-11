@@ -16,6 +16,7 @@ printf '%s\\n' "$*" >> "$LOG"
 if [[ -n "$FAIL_ON" && "$*" == *"$FAIL_ON"* ]]; then exit 1; fi
 case "$*" in
   *"-printf"*) printf "$DATABASES" ;;
+  *"stat -c"*) echo 1005 1006 777 ;;
   *"s/^APP_IMAGE=//p"*) echo dame-curie-app:old ;;
   *"image inspect"*) echo oldrevision ;;
   *" inspect dame-curie-bot-1"*) echo "$SEAT" ;;
@@ -68,6 +69,7 @@ def _index(log, text):
             {"fail_on": "image inspect"},
             "'dame-curie-app:old' of the backup is not present",
         ),
+        ({"fail_on": "stat -c"}, "cannot read the owner and mode"),
         ({"fail_on": "cp -a"}, "cannot copy the current files"),
         (
             {"databases": "dame-curie-rag.a.db\\ndame-curie-rag.b.db\\n"},
@@ -85,24 +87,40 @@ def test_rollback_finds_a_known_problem_before_it_stops_the_bot(
 
 
 @pytest.mark.parametrize(
-    "fail_on", ["-exec cp", "cp /backup/bot.env", "rm -f", "mv -f", UP]
+    "fail_on",
+    [
+        "-exec cp",
+        "install -o 1005 -g 1006 -m 777 /backup/bot.env",
+        "rm -f",
+        "mv -f",
+        UP,
+    ],
 )
 def test_a_failure_after_the_stop_says_that_the_bot_is_stopped(rollback, fail_on):
     result, log = rollback(fail_on=fail_on, databases="dame-curie-rag.db\\n")
     assert result.returncode == 1
     assert any(STOP in line for line in log)
-    assert "The bot is stopped." in result.stderr
+    assert "The bot is stopped" in result.stderr
     assert UP in result.stderr
 
 
 def test_rollback_restores_the_database_after_the_stop(rollback):
     result, log = rollback(databases="dame-curie-rag.before.db\\n")
     assert result.returncode == 0, result.stderr
-    order = [STOP, "-exec cp -a -t", "install -o dame-curie", "rm -f", "mv -f", UP]
+    journal = "/backup/dame-curie-rag.before.db-wal /srv"
+    order = [STOP, "-exec cp -a -t", "before.db /srv", "rm -f", journal, "mv -f", UP]
     positions = [_index(log, text) for text in order]
     assert positions == sorted(positions)
     # The shell of the operator cannot read the data folder, so the pattern goes to find as it is.
     assert "-name dame-curie-rag.db*" in log[positions[1]]
+
+
+def test_rollback_never_writes_through_a_live_file(rollback):
+    """The bot can make bot_control.json a link, and cp as root follows a link."""
+    _, log = rollback()
+    assert not any(line.startswith("-n cp /backup/") for line in log)
+    live = [line for line in log if "install -o 1005 -g 1006 -m 777 /backup/" in line]
+    assert len(live) == 5
 
 
 def test_rollback_without_a_database_leaves_the_live_database_alone(rollback):
@@ -123,3 +141,5 @@ def test_an_unhealthy_seat_is_a_failure(rollback, seat, cause):
     result, _ = rollback(seat=seat)
     assert result.returncode == 1
     assert cause in result.stderr
+    assert "does not run correctly" in result.stderr
+    assert UP in result.stderr
