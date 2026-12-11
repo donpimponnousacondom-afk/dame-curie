@@ -32,6 +32,8 @@ echo "=== $(date -u +%FT%TZ) rollback from $backup"
 sudo -n test -f "$backup/deploy.env" || fail "$backup/deploy.env is missing"
 db=$(sudo -n find "$backup" -maxdepth 1 -name 'dame-curie-rag*.db' -printf '%f\n') || fail "cannot list $backup"
 [[ "$db" != *$'\n'* ]] || fail "$backup holds more than one database: ${db//$'\n'/, }"
+links=$(sudo -n find "$backup" "${targets[@]}" -maxdepth 1 -type l) || fail "cannot read $backup or a live file"
+[[ -z "$links" ]] || fail "the rollback does not follow links: ${links//$'\n'/, }"
 image=$(sudo -n sed -n 's/^APP_IMAGE=//p' "$backup/deploy.env") || fail "cannot read APP_IMAGE in $backup/deploy.env"
 revision=$("${D[@]}" image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}') ||
   fail "the image '$image' of the backup is not present"
@@ -55,20 +57,20 @@ echo "current state kept in $keep"
 
 for i in "${!names[@]}"; do
   sudo -n test -f "$backup/${names[i]}" || continue
-  # install replaces the file. cp would follow a link that the bot can make in its data folder.
+  # The bot can make a link in its data folder. install -T and mv -T replace a link; they never follow it.
   read -r owner group mode <<<"${modes[i]}"
-  sudo -n install -o "$owner" -g "$group" -m "$mode" "$backup/${names[i]}" "${targets[i]}" || fail "cannot restore ${targets[i]}"
+  sudo -n install -T -o "$owner" -g "$group" -m "$mode" "$backup/${names[i]}" "${targets[i]}" || fail "cannot restore ${targets[i]}"
   restored+=("${targets[i]}")
   echo "restored ${targets[i]}"
 done
 if [[ -n "$db" ]]; then
-  sudo -n install -o "$account" -g "$account" -m 0600 "$backup/$db" "$data/rollback-new.db" || fail "cannot copy $db to $data"
+  sudo -n install -T -o "$account" -g "$account" -m 0600 "$backup/$db" "$data/rollback-new.db" || fail "cannot copy $db to $data"
   sudo -n rm -f "$data/dame-curie-rag.db-wal" "$data/dame-curie-rag.db-shm" || fail "cannot remove the old database journal"
   # A rollback folder can hold the journal of its database, with rows that are not in the database file.
   if sudo -n test -f "$backup/$db-wal"; then
-    sudo -n install -o "$account" -g "$account" -m 0600 "$backup/$db-wal" "$data/dame-curie-rag.db-wal" || fail "cannot restore the database journal"
+    sudo -n install -T -o "$account" -g "$account" -m 0600 "$backup/$db-wal" "$data/dame-curie-rag.db-wal" || fail "cannot restore the database journal"
   fi
-  sudo -n mv -f "$data/rollback-new.db" "$data/dame-curie-rag.db" || fail "cannot restore the database"
+  sudo -n mv -fT "$data/rollback-new.db" "$data/dame-curie-rag.db" || fail "cannot restore the database"
   restored+=("$data/dame-curie-rag.db")
   echo "restored $data/dame-curie-rag.db"
 fi
