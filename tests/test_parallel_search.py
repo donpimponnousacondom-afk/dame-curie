@@ -9,6 +9,7 @@ from aiohttp.test_utils import TestServer
 
 import bot_tools
 from bot_tools import ParallelSearchTool
+from tool_prompts import tool_system_prompt
 
 
 def _search(monkeypatch, answer, **arguments):
@@ -142,3 +143,14 @@ def test_a_timeout_and_a_bad_body_are_named(monkeypatch):
     assert bad_body.startswith(
         "Error: Parallel search failed: JSONDecodeError: Expecting value"
     )
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_the_prompt_names_parallel_search_first(background):
+    prompt = tool_system_prompt(
+        ["parallel_search", "web_search"], {}, native=True, background=background
+    )
+
+    assert "call parallel_search first, then fetch_url" in prompt
+    assert "Look things up with parallel_search / fetch_url" in prompt
+    assert "web_search first" not in prompt

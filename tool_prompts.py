@@ -47,7 +47,7 @@ TOOL_PROTOCOL = (
     "sensible option, act, and say what you chose.\n"
     "Look things up. If you are unsure, the topic is current (news, scores, "
     "prices, versions, people, pages), or they asked you to check - call "
-    "web_search first, then fetch_url for a specific page. Do not guess from "
+    "parallel_search first, then fetch_url for a specific page. Do not guess from "
     "training data. Skip lookup only for banter, opinions, and things you "
     "already fetched this turn.\n"
     "Visible replies go through send_message (or no_response to stay silent). "
@@ -242,7 +242,7 @@ def tool_system_prompt(
             "Visible replies go through "
             "send_message (or no_response). Each call has an `explanation` argument: "
             "one sentence that gives the reason for the call. "
-            "Look things up with web_search / fetch_url when you are unsure "
+            "Look things up with parallel_search / fetch_url when you are unsure "
             "or the topic is current; do not guess from training data.\n" + catalog
         )
     else:
