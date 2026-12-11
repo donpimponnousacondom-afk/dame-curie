@@ -248,6 +248,31 @@ def test_she_cannot_read_or_post_in_a_blacklisted_place(discord_bot):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("entry", [RSS, CATEGORY, SERVER])
+def test_an_archived_thread_of_a_blacklisted_place_is_unknown(discord_bot, entry):
+    """The library forgets an archived thread, so only Discord's answer names its parent."""
+    archived = 998
+    answer = {
+        "id": str(archived),
+        "type": 11,
+        "parent_id": str(RSS),
+        "guild_id": str(SERVER),
+    }
+
+    async def run():
+        bot = discord_bot(entry)
+        bot.delivered.return_value = answer
+        with pytest.raises(discord.NotFound, match="Unknown Channel"):
+            await bot.fetch_channel(archived)
+        bot.delivered.assert_awaited_once()
+
+        bot = discord_bot(RSS)
+        bot.delivered.return_value = {**answer, "parent_id": str(CHAT)}
+        assert await bot.http.get_channel(archived) == bot.delivered.return_value
+
+    asyncio.run(run())
+
+
 class _CommandBot(SimpleNamespace):
     command_prefix = "!"
     _handle = DameCurieBot._handle_blacklist_command
@@ -255,7 +280,9 @@ class _CommandBot(SimpleNamespace):
     _load_blacklist = DameCurieBot._load_blacklist
     _save_blacklist = DameCurieBot._save_blacklist
     _save_str_set = DameCurieBot._save_str_set
-    _try_load_str_set = DameCurieBot._try_load_str_set
+
+    def _in_blacklisted_place(self, message):
+        return str(message.channel.id) in self._blacklist
 
     def get_guild(self, entry):
         return "Red Room" if entry == 10**17 else None
@@ -267,10 +294,12 @@ class _CommandBot(SimpleNamespace):
         return f"user {entry}"
 
 
-def _run_command(tmp_path, *commands_, start=()):
-    bot = _CommandBot(_blacklist=set(start), _json_path=lambda name: tmp_path / name)
+def _run_command(tmp_path, *commands_, channel_id=1):
+    bot = _CommandBot(_blacklist=set(), _json_path=lambda name: tmp_path / name)
     sent = AsyncMock()
-    message = SimpleNamespace(channel=SimpleNamespace(send=sent), guild=None)
+    message = SimpleNamespace(
+        channel=SimpleNamespace(id=channel_id, send=sent), guild=None
+    )
 
     async def run():
         for cmd, args in commands_:
@@ -324,9 +353,39 @@ def test_the_command_refuses_a_value_that_is_not_an_id(tmp_path, args):
     assert answers[0].startswith("usage: `!blacklist")
 
 
-def test_an_unreadable_list_never_opens_a_closed_place(tmp_path):
-    (tmp_path / "blacklist.json").write_text("{broken")
+def test_a_command_is_saved_before_its_answer(tmp_path):
+    """An answer that Discord refuses must not lose the entry."""
+    entry = str(10**17)
+    bot = _CommandBot(_blacklist=set(), _json_path=lambda name: tmp_path / name)
+    refused = AsyncMock(side_effect=RuntimeError("missing permissions"))
+    message = SimpleNamespace(channel=SimpleNamespace(id=1, send=refused), guild=None)
+    for cmd, expected in (("blacklist", [entry]), ("unblacklist", [])):
+        with pytest.raises(RuntimeError, match="missing permissions"):
+            asyncio.run(bot._handle(message, cmd, entry))
+        assert json.loads((tmp_path / "blacklist.json").read_text()) == expected
+
+
+def test_a_channel_that_closes_itself_gets_no_answer(tmp_path):
+    channel = 10**17 + 1
+    bot, answers = _run_command(
+        tmp_path, ("blacklist", str(channel)), channel_id=channel
+    )
+    assert bot._blacklist == {str(channel)}
+    assert answers == []
+
+
+@pytest.mark.parametrize(
+    "content", ["{broken", "{}", "null", '"111"', '["rss-channel"]']
+)
+def test_a_bad_list_never_opens_a_closed_place(tmp_path, content):
+    (tmp_path / "blacklist.json").write_text(content)
     bot = _CommandBot(_blacklist={"111"}, _json_path=lambda name: tmp_path / name)
-    with pytest.raises(json.JSONDecodeError):
+    with pytest.raises(RuntimeError, match=r"blacklist\.json is not usable"):
         bot._load_blacklist(quiet=True)
     assert bot._blacklist == {"111"}
+
+
+def test_a_start_without_a_list_is_open(tmp_path):
+    bot = _CommandBot(_blacklist=set(), _json_path=lambda name: tmp_path / name)
+    bot._load_blacklist()
+    assert bot._blacklist == set()

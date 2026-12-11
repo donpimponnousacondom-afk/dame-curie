@@ -4675,15 +4675,23 @@ class DameCurieBot(commands.Bot):
         """
         send = self.http.request
 
-        async def request(route: discord.http.Route, **kwargs: Any) -> Any:
-            if route.channel_id is not None and self._in_blacklisted_place(
-                SimpleNamespace(channel_id=int(route.channel_id), guild_id=route.guild_id)
+        def refuse(channel_id: Any, guild_id: Any) -> None:
+            if self._in_blacklisted_place(
+                SimpleNamespace(channel_id=int(channel_id or 0), guild_id=guild_id)
             ):
                 raise discord.NotFound(
                     SimpleNamespace(status=404, reason="Not Found"),
                     {"code": 10003, "message": "Unknown Channel"},
                 )
-            return await send(route, **kwargs)
+
+        async def request(route: discord.http.Route, **kwargs: Any) -> Any:
+            if route.channel_id is not None:
+                refuse(route.channel_id, route.guild_id)
+            data = await send(route, **kwargs)
+            if (route.method, route.path) == ("GET", "/channels/{channel_id}"):
+                # An archived thread is not in the cache. The answer names its parent.
+                refuse(data.get("parent_id"), data.get("guild_id"))
+            return data
 
         self.http.request = request
 
@@ -6179,15 +6187,14 @@ class DameCurieBot(commands.Bot):
                 "user, server, category, channel or thread: a 17-20 digit Discord snowflake)"
             )
             return
-        label = await self._blacklist_label(entry, message.guild)
         if cmd == "blacklist":
-            # Answer first: after the entry, this channel can be closed.
-            await say(f"Blacklisted {label}")
             self._blacklist.add(entry)
         else:
             self._blacklist.discard(entry)
-            await say(f"Unblacklisted {label}")
         self._save_blacklist()
+        if not self._in_blacklisted_place(message):  # a closed place gets no answer
+            label = await self._blacklist_label(entry, message.guild)
+            await say(f"{cmd.capitalize()}ed {label}")
 
     async def _blacklist_label(self, entry: str, guild: discord.Guild | None) -> str:
         """The name and id of a blacklist entry."""
@@ -7427,11 +7434,19 @@ class DameCurieBot(commands.Bot):
         return bool(self.config.PROGRESS_MESSAGES)
 
     def _load_blacklist(self, quiet: bool = False):
-        # A failed read is an error, not an empty list: an empty list would
-        # open each place that root closed.
-        ids = self._try_load_str_set("blacklist.json")
-        if ids is not None:
-            self._blacklist = ids
+        # A bad file is an error, not an empty list: an empty list would open
+        # each place that root closed.
+        path = self._json_path("blacklist.json")
+        if path.exists():
+            try:
+                entries = _read_json(path)
+                if not isinstance(entries, list) or not all(
+                    str(entry).isdigit() for entry in entries
+                ):
+                    raise ValueError("it is not a list of ids")
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"blacklist.json is not usable: {error}") from error
+            self._blacklist = _str_set(entries)
         if not quiet:
             logger.info(f"Loaded {len(self._blacklist)} blacklist entries")
 

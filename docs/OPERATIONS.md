@@ -139,8 +139,8 @@ A blacklisted place does not exist for her. `DameCurieBot.dispatch` drops each D
 
 - An entry is the id of a server, category, channel, thread, DM or user. A server, category or channel entry also closes what is inside it.
 - A user entry works as before: the bot ignores that user, unless the user is an admin.
-- `!blacklist <#channel or id>`, `!unblacklist <#channel or id>` and `!blacklist` (list), admin only. The answers stay out of her memory. A command inside a blacklisted place does nothing; send it from another place.
-- The list is `data/blacklist.json`, a JSON list of id strings. The bot reads it at start and every 5 seconds. The bot does not start with an unreadable list.
+- `!blacklist <#channel or id>`, `!unblacklist <#channel or id>` and `!blacklist` (list), admin only. The answers stay out of her memory. A blacklisted place gets no answer, also not when you close it from inside. To open it again, send the command from another place.
+- The list is `data/blacklist.json`, a JSON list of id strings. The bot reads it at start and every 5 seconds. With a file that is not such a list, the bot does not start, and a running bot keeps its last list and logs the error.
 - The blacklist does not delete rows that are already in her memory. A server name stays visible in her server list.
 
 ## Logs and diagnostics
