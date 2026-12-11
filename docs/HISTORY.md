@@ -22,6 +22,8 @@ Dated milestones and the Git references that recover retired material. Historica
 | 1 December 2026 | Root added Gemini 4 Neon (Antigravity, `gemini-4-neon`, thought level high) to the council as its fourth member. |
 | 1 December 2026 | Root: the council shows its progress as the HTML table of the global council skill, so that the scores look the same in each session. |
 | 1 December 2026 | Root: an attachment is an attachment. Each file that is not media reaches her as a link, and she downloads it. This replaces the pasted text attachment. |
+| 11 December 2026 | Root: the blacklist takes servers, categories, channels and threads. Nothing from such a place reaches her code. It replaces the hardcoded channel name `crazyshit`. |
+| 11 December 2026 | Root: her memory has no boundaries between DMs, groups, channels and servers. She decides what she shares where. Root accepts the risk in this experimental version. Do not add memory scopes or privacy limits. |
 
 ## Recovery references
 

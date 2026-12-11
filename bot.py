@@ -328,6 +328,7 @@ from error_reporting import (  # noqa: E402
     incident_context,
 )
 from operator_commands import (  # noqa: E402
+    PRIVATE_ERROR_REPORT_MARKER,
     handle_error_command,
     handle_forward_command,
     ignore_operator_message,
@@ -1474,6 +1475,7 @@ class DameCurieBot(commands.Bot):
             captcha_handler=self._handle_captcha,
             mobile_status=True,
         )
+        self._close_blacklisted_routes()
         self._running_build = capture_running_build(Path(__file__).resolve().parent)
         self._delivery_measurements = DeliveryMeasurements()
         self.config = Config()
@@ -4624,6 +4626,67 @@ class DameCurieBot(commands.Bot):
                 event.set()
         return True
 
+    def dispatch(self, event_name: str, /, *args: Any, **kwargs: Any) -> None:
+        """Drop each event of a blacklisted place before any of her code runs.
+
+        Root, 11 December 2026: a blacklisted server, category, channel or
+        thread does not exist for her. Nothing reads, stores or answers it.
+        """
+        if any(self._in_blacklisted_place(arg) for arg in args):
+            return
+        super().dispatch(event_name, *args, **kwargs)
+
+    def _in_blacklisted_place(self, subject: Any) -> bool:
+        """True when a Discord object belongs to a place on the blacklist."""
+        return bool(self._blacklist) and not self._blacklist.isdisjoint(
+            self._place_ids(subject)
+        )
+
+    def _place_ids(self, subject: Any) -> set[str]:
+        """The server, category, channel and thread ids of a Discord object."""
+        subject = getattr(subject, "message", None) or subject  # a reaction
+        place = subject
+        if not isinstance(
+            subject,
+            (discord.Guild, discord.Thread, discord.abc.GuildChannel, discord.abc.PrivateChannel),
+        ):
+            place = getattr(subject, "channel", None) or self._connection.get_channel(
+                getattr(subject, "channel_id", None)
+            )
+        parent = getattr(place, "parent", None)
+        guild = getattr(place, "guild", None) or getattr(subject, "guild", None)
+        # The category of a thread is the category of its parent channel.
+        owner = parent if isinstance(place, discord.Thread) else place
+        ids = {
+            getattr(owner, "category_id", None),
+            *(getattr(item, "id", None) for item in (place, parent, guild)),
+            *(
+                getattr(subject, name, None)
+                for name in ("guild_id", "channel_id", "thread_id", "parent_id")
+            ),
+        }
+        return {str(value) for value in ids if value}
+
+    def _close_blacklisted_routes(self) -> None:
+        """Answer her requests to a blacklisted channel with "Unknown Channel".
+
+        `dispatch` stops what Discord sends. This stops what she asks for:
+        history, search, gap recovery and posts.
+        """
+        send = self.http.request
+
+        async def request(route: discord.http.Route, **kwargs: Any) -> Any:
+            if route.channel_id is not None and self._in_blacklisted_place(
+                SimpleNamespace(channel_id=int(route.channel_id), guild_id=route.guild_id)
+            ):
+                raise discord.NotFound(
+                    SimpleNamespace(status=404, reason="Not Found"),
+                    {"code": 10003, "message": "Unknown Channel"},
+                )
+            return await send(route, **kwargs)
+
+        self.http.request = request
+
     async def on_message_edit(self, before, after):
         """Keep transcript/visual context current without answering the edit."""
         if ignore_operator_message(self, before) or ignore_operator_message(self, after):
@@ -4728,10 +4791,6 @@ class DameCurieBot(commands.Bot):
             await DameCurieBot._record_own_message(self, message)
             return
         if not message.author.bot:
-            channel_name = getattr(message.channel, "name", "DM")
-            if channel_name == "crazyshit":
-                return
-
             logger.info(
                 "MSG from user_id=%s channel_id=%s guild_id=%s chars=%d",
                 message.author.id,
@@ -5953,7 +6012,7 @@ class DameCurieBot(commands.Bot):
                     f"`{self.command_prefix}wake` - clear active sleep window (admin)\n"
                     f"`{self.command_prefix}admin [@user|user_id|clear]` - add/remove/list admins (admin)\n"
                     f"`{self.command_prefix}shell [@user|clear]` - shell whitelist (admin)\n"
-                    f"`{self.command_prefix}blacklist [@user|clear]` / `{self.command_prefix}unblacklist @user` - blacklist controls (admin)\n",
+                    f"`{self.command_prefix}blacklist [@user|#channel|id|clear]` / `{self.command_prefix}unblacklist @user|#channel|id` - ignore a user, server, category, channel or thread (admin)\n",
                     allowed_mentions=discord.AllowedMentions.none(), unmeasured=False,
                 )
             elif cmd == "vc":
@@ -6076,52 +6135,8 @@ class DameCurieBot(commands.Bot):
                         f"Usage: `{self.command_prefix}plugin <list|enable|disable|reload> [plugin_name] [--global]`"
                     )
             elif cmd in ("blacklist", "unblacklist"):
-                if not self._is_admin(message.author.id):
-                    return
-                if cmd == "blacklist":
-                    if args is None:
-                        if not self._blacklist:
-                            await message.channel.send("Blacklisted users: none")
-                        else:
-                            labels = [
-                                await self._user_label(
-                                    uid, guild=getattr(message, "guild", None)
-                                )
-                                for uid in sorted(self._blacklist)
-                            ]
-                            await message.channel.send(
-                                "Blacklisted users: " + ", ".join(labels)
-                            )
-                    elif args.lower() == "clear":
-                        self._blacklist.clear()
-                        self._save_blacklist()
-                        await message.channel.send("Blacklist cleared.")
-                    else:
-                        uid = args.strip().strip("<@!>")
-                        if not uid.isdigit() or not (17 <= len(uid) <= 20):
-                            await message.channel.send(
-                                f"usage: `{self.command_prefix}blacklist <user_id>` (a 17-20 digit Discord snowflake) or `{self.command_prefix}blacklist clear`"
-                            )
-                            return
-                        self._blacklist.add(uid)
-                        self._save_blacklist()
-                        label = await self._user_label(
-                            uid, guild=getattr(message, "guild", None)
-                        )
-                        await message.channel.send(f"Blacklisted {label}")
-                elif args:
-                    uid = args.strip().strip("<@!>")
-                    if not uid.isdigit() or not (17 <= len(uid) <= 20):
-                        await message.channel.send(
-                            f"usage: `{self.command_prefix}unblacklist <user_id>` (a 17-20 digit Discord snowflake)"
-                        )
-                        return
-                    self._blacklist.discard(uid)
-                    self._save_blacklist()
-                    label = await self._user_label(
-                        uid, guild=getattr(message, "guild", None)
-                    )
-                    await message.channel.send(f"Unblacklisted {label}")
+                if self._is_admin(message.author.id):
+                    await self._handle_blacklist_command(message, cmd, args)
         except discord.Forbidden as _exc:
             logger.warning("Command Discord operation forbidden: %s", _exc)
             with contextlib.suppress(discord.HTTPException):
@@ -6135,6 +6150,49 @@ class DameCurieBot(commands.Bot):
             )
             with contextlib.suppress(discord.Forbidden):
                 await send_public_error(self, message.channel)
+
+    async def _handle_blacklist_command(
+        self, message: discord.Message, cmd: str, args: str | None
+    ) -> None:
+        """Edit the blacklist of users, servers, categories, channels and threads."""
+
+        async def say(text: str) -> None:
+            # The marker keeps the answer out of her memory.
+            await message.channel.send(text + PRIVATE_ERROR_REPORT_MARKER)
+
+        if cmd == "blacklist" and args is None:
+            labels = [
+                await self._blacklist_label(entry, message.guild)
+                for entry in sorted(self._blacklist)
+            ]
+            await say("Blacklisted: " + (", ".join(labels) or "none"))
+            return
+        if cmd == "blacklist" and args.lower() == "clear":
+            self._blacklist.clear()
+            self._save_blacklist()
+            await say("Blacklist cleared.")
+            return
+        entry = (args or "").strip().strip("<#@!>")
+        if not entry.isdigit() or not 17 <= len(entry) <= 20:
+            await say(
+                f"usage: `{self.command_prefix}{cmd} <@user, #channel or id>` (the id of a "
+                "user, server, category, channel or thread: a 17-20 digit Discord snowflake)"
+            )
+            return
+        label = await self._blacklist_label(entry, message.guild)
+        if cmd == "blacklist":
+            # Answer first: after the entry, this channel can be closed.
+            await say(f"Blacklisted {label}")
+            self._blacklist.add(entry)
+        else:
+            self._blacklist.discard(entry)
+            await say(f"Unblacklisted {label}")
+        self._save_blacklist()
+
+    async def _blacklist_label(self, entry: str, guild: discord.Guild | None) -> str:
+        """The name and id of a blacklist entry."""
+        place = self.get_guild(int(entry)) or self.get_channel(int(entry))
+        return f"{place} ({entry})" if place else await self._user_label(entry, guild=guild)
 
     async def _handle_reasoning_command(self, message, args):
         action = (args or "").strip().lower()
@@ -7369,15 +7427,13 @@ class DameCurieBot(commands.Bot):
         return bool(self.config.PROGRESS_MESSAGES)
 
     def _load_blacklist(self, quiet: bool = False):
-        try:
-            ids = self._try_load_str_set("blacklist.json")
-            if ids is not None:
-                self._blacklist = ids
-            if not quiet:
-                logger.info(f"Loaded {len(self._blacklist)} blacklisted users")
-        except Exception as e:
-            logger.error(f"Failed to load blacklist: {e}")
-            self._blacklist = set()
+        # A failed read is an error, not an empty list: an empty list would
+        # open each place that root closed.
+        ids = self._try_load_str_set("blacklist.json")
+        if ids is not None:
+            self._blacklist = ids
+        if not quiet:
+            logger.info(f"Loaded {len(self._blacklist)} blacklist entries")
 
     def _load_shell_whitelist(self, quiet: bool = False):
         try:
@@ -8235,12 +8291,13 @@ class DameCurieBot(commands.Bot):
                 self._load_auto_channels(quiet=True)
                 self._load_jailbreak(quiet=True)
                 self._load_progress_servers(quiet=True)
-                self._load_blacklist(quiet=True)
                 self._load_sites(quiet=True)
                 self._load_control()
                 apply_provider_reload(self)
                 await close_retired_providers(self)
                 await self._load_rem_control()
+                # Last: it raises on a bad file and keeps the list in memory.
+                self._load_blacklist(quiet=True)
             except asyncio.CancelledError as _exc:
                 raise
             except Exception as e:

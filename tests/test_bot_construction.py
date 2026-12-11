@@ -67,6 +67,7 @@ async def construct():
     assert instance.rem_store.data_dir == data
     assert instance.autonomy_engine.store.data_dir == data
     assert instance.user is None
+    assert '_close_blacklisted_routes' in instance.http.request.__qualname__
     assert instance.command_prefix == os.environ['COMMAND_PREFIX']
     assert instance.ai_provider._session is None
     assert not instance.ai_provider.available
