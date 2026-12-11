@@ -113,6 +113,10 @@ class EvidenceRedactor:
             text = redact_sensitive_text(text)
         return text
 
+    def end_config_block(self, service: str | None) -> None:
+        """End a hidden configuration block when its service starts a new log record."""
+        self.config_depth.pop(service, None)
+
     def message(self, text: str, *, service: str | None) -> str:
         structured = None
         if text.startswith(("{", "[")):

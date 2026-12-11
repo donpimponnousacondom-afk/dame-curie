@@ -120,7 +120,7 @@ def test_inventory_rejects_foreign_checkout():
 def test_docker_rejects_stderr_even_with_exit_zero(tmp_path, monkeypatch):
     app = instance(tmp_path)
     monkeypatch.setattr(ops.subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 0, "{}", "permission denied")))
-    with pytest.raises(RuntimeError, match="diagnostics"):
+    with pytest.raises(RuntimeError, match=r"diagnostics \(exit 0\): permission denied"):
         app.docker("info")
 
 

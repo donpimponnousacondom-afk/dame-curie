@@ -1,6 +1,8 @@
 import argparse
+import errno
 import faulthandler
 import sys
+import traceback
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -42,8 +44,15 @@ def main() -> int:
     except PublisherError as error:
         print(f"publisher: {error}", file=sys.stderr)
         result = 1
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        print("publisher: configuration or filesystem operation failed", file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        # No message text: it can hold a path or a value from the configuration.
+        cause = type(error).__name__
+        if isinstance(error, OSError):
+            cause += f" {errno.errorcode.get(error.errno, 'UNKNOWN')}"
+        package = Path(__file__).parent
+        frames = [f for f in traceback.extract_tb(error.__traceback__) if Path(f.filename).parent == package]
+        place = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}"
+        print(f"publisher: configuration or filesystem operation failed: {cause} at {place}", file=sys.stderr)
         result = 1
     return result
 

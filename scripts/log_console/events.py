@@ -101,6 +101,10 @@ class EventParser:
             body = docker["body"]
             envelope = next((found for recognize in self.envelopes if (found := recognize(body))), None)
         envelope = envelope or Envelope(body)
+        if envelope.source_timestamp is not None:
+            # The producer's own timestamp starts a new record. Docker stamps each
+            # line, so its timestamp does not show where a record starts.
+            self.redactor.end_config_block(service)
         recognized, message, details, parse_error = self.content(envelope, service)
         scope = recognized.scope if recognized else "service"
         if metadata_scope(envelope, service).scope in LIVE_COLLAPSED_SCOPES:

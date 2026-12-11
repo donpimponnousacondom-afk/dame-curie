@@ -286,7 +286,7 @@ sudo journalctl -u dame-curie-publisher.service -f -n 50
 | `main loop stopped: <error>; the exit waits for the running job: <job>` | The main loop failed while a job ran. The stack follows. If the job hangs, the watchdog ends the process. |
 | `systemd notification failed: <errno>` | The publisher could not report to systemd. It stops, and systemd restarts it. |
 | `Fatal Python error: Aborted` with thread stacks | The watchdog stopped a hung publisher, or an operator sent SIGABRT. The stacks name the line that hung. |
-| `publisher: configuration or filesystem operation failed` | Startup failure before the watcher began. |
+| `publisher: configuration or filesystem operation failed: <type> <errno> at <file>:<line>` | A failure outside a site transfer, mostly at startup. The text gives the error type and the code location, never a path or a value. |
 
 ## PHP, Perl and CGI
 

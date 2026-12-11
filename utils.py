@@ -1159,26 +1159,22 @@ def _with_file_lock(path: Path | str, func, timeout: float = 30.0):
 
 
 def _load_json_safe(path: Path, default):
-    """Load JSON, tolerating missing/corrupt files.
+    """Load a JSON object. A missing or empty file gives `default()`.
 
-    Fail closed: a transient read error must NOT overwrite the on-disk file
-    with {}. Doing so wiped state/goals/watermarks in production (a corrupt
-    read of autonomy_goals.json silently deleted every user goal). The file is
-    left intact so a human can recover it; the caller runs off in-memory
-    defaults for this cycle.
+    A file that is present and not usable raises with its name and cause. An
+    empty result would let the next save replace the file: a corrupt read of
+    autonomy_goals.json deleted every user goal that way.
     """
     try:
         if not path.exists():
-            return default() if callable(default) else default
+            return default()
         raw = path.read_text(encoding="utf-8").strip()
-        if not raw:
-            return default() if callable(default) else default
-        return json.loads(raw)
-    except (json.JSONDecodeError, OSError, ValueError) as e:
-        logger.warning(
-            f"Corrupt/unreadable {path.name}, using defaults (file left intact): {e}"
-        )
-        return default() if callable(default) else default
+        data = json.loads(raw) if raw else default()
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"{path.name} is not usable: {error}") from error
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path.name} is not usable: it is not a JSON object")
+    return data
 
 
 def _utcnow_iso() -> str:

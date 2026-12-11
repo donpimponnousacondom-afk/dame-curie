@@ -152,4 +152,16 @@ class PublisherConfigTests(unittest.TestCase):
             with patch("scripts.publisher.__main__.run", side_effect=OSError("SYNTHETIC PRIVATE PAYLOAD")):
                 self.assertEqual(main(), 1)
         self.assertNotIn("SYNTHETIC PRIVATE PAYLOAD", output.getvalue())
-        self.assertEqual(output.getvalue(), "publisher: configuration or filesystem operation failed\n")
+        self.assertRegex(
+            output.getvalue(),
+            r"\Apublisher: configuration or filesystem operation failed: OSError UNKNOWN at __main__\.py:\d+\n\Z",
+        )
+
+    def test_cli_failure_names_the_error_and_where_it_happened(self):
+        output = io.StringIO()
+        argv = ["publisher", "--config", str(self.path), "--once"]
+        with patch("sys.argv", argv), contextlib.redirect_stderr(output):
+            with patch("scripts.publisher.state.os.open", side_effect=PermissionError(13, "private", "/private/path")):
+                self.assertEqual(main(), 1)
+        self.assertRegex(output.getvalue(), r"failed: PermissionError EACCES at \w+\.py:\d+\n\Z")
+        self.assertNotIn("private", output.getvalue())
