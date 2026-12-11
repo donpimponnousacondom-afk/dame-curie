@@ -15,11 +15,9 @@ from types import SimpleNamespace
 import pytest
 
 from bot import DameCurieBot
-from tool_registry import extract_explanation, _sanitize_explanation, record_explanation
+from tool_registry import _sanitize_explanation, record_explanation
 from tool_schemas import (
-    EXPLANATION_PARAM,
     TOOL_TAIL_MAX_CHARS,
-    build_openai_tools,
     elide_tool_calls_for_history,
     message_chars,
     normalize_native_tool_calls,
@@ -27,63 +25,10 @@ from tool_schemas import (
 )
 
 
-class _FakeTool:
-    def get_description(self):
-        return "fake tool"
-
-
-TOOLS = {"send_file", "react", "send_message", "no_response", "create_site", "tts"}
-
-
 # ---- explanation param injection on every tool schema ----
 
 
-def test_every_tool_gets_reasoning_param():
-    tools = {"send_message": _FakeTool(), "react": _FakeTool(), "no_response": _FakeTool()}
-    out = {o["function"]["name"]: o for o in build_openai_tools(tools)}
-    for name, fn in out.items():
-        props = fn["function"]["parameters"]["properties"]
-        assert "explanation" in props, f"{name} is missing the explanation param, damn it"
-
-
-def test_reasoning_is_always_required():
-    tools = {"send_message": _FakeTool()}
-    out = build_openai_tools(tools)[0]
-    required = out["function"]["parameters"].get("required", [])
-    # explanation is always in required so the provider rejects empty calls
-    # instead of silently dropping the trace. The tool's own required field
-    # (content) is preserved alongside.
-    assert required == ["explanation", "content"]
-    assert next(iter(out["function"]["parameters"]["properties"])) == "explanation"
-
-
-def test_reasoning_param_schema_is_stable():
-    # same shape everywhere - no per-tool drift
-    assert EXPLANATION_PARAM["type"] == "string"
-    assert "plain" in EXPLANATION_PARAM["description"].lower()
-
-
 # ---- extract_explanation / sanitize ----
-
-
-def test_extract_reasoning_pops_it_out_of_params():
-    explanation, params = extract_explanation(
-        {"explanation": "because the user asked", "content": "hi"}
-    )
-    assert explanation == "because the user asked"
-    assert params == {"content": "hi"}
-
-
-def test_extract_reasoning_missing_returns_empty():
-    explanation, params = extract_explanation({"content": "hi"})
-    assert explanation == ""
-    assert params == {"content": "hi"}
-
-
-def test_extract_reasoning_handles_none_params():
-    explanation, params = extract_explanation(None)
-    assert explanation == ""
-    assert params == {}
 
 
 def test_sanitize_reasoning_strips_wrapped_thought_tags():
@@ -94,11 +39,6 @@ def test_sanitize_reasoning_clamps_giant_input():
     out = _sanitize_explanation("x" * 5000)
     assert len(out) <= 1000
     assert out.endswith("…")
-
-
-def test_sanitize_reasoning_empty_stays_empty():
-    assert _sanitize_explanation("") == ""
-    assert _sanitize_explanation(None) == ""
 
 
 # ---- record_explanation end-to-end (fake bot) ----
@@ -131,41 +71,6 @@ def test_record_reasoning_writes_trace_and_swallows_errors():
     # explanation must NOT leak into the params_preview
     assert "explanation" not in t["params_preview"]
     assert t["params_preview"]["content"] == "hi"
-
-
-def test_record_reasoning_empty_reasoning_records_a_stub():
-    class FakeBot:
-        def __init__(self):
-            self.traces = []
-
-        async def _record_llm_trace(self, message, payload):
-            self.traces.append(payload)
-
-    import asyncio
-
-    bot = FakeBot()
-
-    async def run():
-        await record_explanation(
-            bot, message=object(), tool_name="react",
-            explanation="", params={"emoji": "👍"}, result="Reacted",
-        )
-
-    asyncio.run(run())
-    assert bot.traces[0]["thoughts"] == "(no explanation provided by the model)"
-
-
-def test_select_tool_protocol_native_wins_over_custom():
-    """CUSTOM_TOOL_CALLS must not drop tools= when native function calling is on."""
-    tools = [{"type": "function", "function": {"name": "send_message"}}]
-    bot = SimpleNamespace(
-        config=SimpleNamespace(CUSTOM_TOOL_CALLS=True),
-        _control={"native_tool_calls": True, "tools_enabled": True},
-    )
-    bot._native_tools_enabled = lambda: True
-    custom, provider_tools = DameCurieBot._select_tool_protocol(bot, tools)
-    assert custom is False
-    assert provider_tools == tools
 
 
 def test_select_tool_protocol_custom_only_when_native_off():

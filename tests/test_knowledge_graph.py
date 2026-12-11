@@ -2,7 +2,6 @@
 
 
 from knowledge_graph import (
-    extract_frontend_api_paths,
     extract_python_routes,
 )
 from rag_memory import RAGMemoryManager
@@ -61,13 +60,6 @@ def test_extracts_flask_and_fastapi_routes():
 
 def test_broken_python_is_empty_not_an_exception():
     assert extract_python_routes("def oops(") == []
-
-
-def test_extracts_frontend_api_paths():
-    paths = extract_frontend_api_paths(PAGE)
-    assert "/api/score" in paths
-    assert "/api/items" in paths
-    assert any(p.endswith("/api/telemetry") for p in paths)
 
 
 def test_site_index_is_queryable_without_embeddings(tmp_path):

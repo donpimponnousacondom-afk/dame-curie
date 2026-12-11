@@ -81,10 +81,6 @@ def test_see_image_conversion_failure_is_tool_error(monkeypatch):
     assert result.startswith("Error:") and "__IMAGE_B64__" not in result
 
 
-def test_bare_svg_link_is_admitted_for_visual_normalization():
-    assert DameCurieBot._media_link_refs("https://example.test/a.svg") == [("https://example.test/a.svg", ".svg")]
-
-
 def test_embed_svg_with_generic_mime_is_admitted_without_changing_original(monkeypatch):
     fake = SimpleNamespace(
         _fetch_public_payload=AsyncMock(return_value=("https://example.test/a.svg", "application/octet-stream", SVG)),

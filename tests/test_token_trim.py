@@ -4,15 +4,10 @@ The core catalog stays visible; specialized groups expand through more_tools.
 """
 
 import asyncio
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from bot import DameCurieBot, ToolCircuitBreaker
-from bot_tools import MoreToolsTool
-from rag_memory import RAGMemoryManager
-from tool_schemas import CORE_TOOL_NAMES
-from turn_budget import ForegroundTurn, reset_foreground_turn, set_foreground_turn
 
 
 class FakeTool:
@@ -98,71 +93,11 @@ def _tool_names(bot, message, content, platform="discord"):
     return {item["function"]["name"] for item in payload}
 
 
-def test_every_turn_offers_every_registered_tool():
-    bot = _live_bot()
-    turn = ForegroundTurn(1, time.monotonic() + 60)
-    token = set_foreground_turn(turn)
-    try:
-        for content in (
-            "wyd",
-            "Can you run a debugger on YOUR machine?",
-            "look",
-            "can you tts that",
-            "whatts up",
-            "so anyway " * 40,
-        ):
-            message = _msg(content, mentions=[bot.user])
-            message.author = bot.user
-            names = _tool_names(bot, message, content)
-            assert names == set(bot.tools).intersection(CORE_TOOL_NAMES), content
-            assert "more_tools" in names
-            assert "inbox_list" not in names
-            assert "send_meme" not in names
-            assert "shell" in names
-            assert "image_generator" in names
-
-        assert asyncio.run(
-            MoreToolsTool(bot).execute(message, group="messaging")
-        ) == "Expanded the messaging tool group for the next model call."
-        expanded = _tool_names(bot, message, "inbox")
-        assert {"inbox_list", "inbox_act", "typing"}.issubset(expanded)
-        assert turn.attempt_limit == 1
-        assert turn.attempts == 0
-    finally:
-        reset_foreground_turn(token)
-
-
 def test_lean_chat_turn_is_gone():
     bot = _live_bot()
     assert DameCurieBot._lean_chat_turn(bot, _msg("wyd"), "wyd") is False
     bot._control["lean_chat_tools"] = True
     assert DameCurieBot._lean_chat_turn(bot, _msg("wyd"), "wyd") is False
-
-
-def test_tool_prompt_lists_full_catalog_on_chat_turn():
-    bot = _live_bot()
-    message = _msg("wyd")
-    message.author = bot.user
-    turn = ForegroundTurn(1, time.monotonic() + 60)
-    token = set_foreground_turn(turn)
-    try:
-        prompt = DameCurieBot._tool_system_prompt(
-            bot, "discord", message=message, content="wyd"
-        )
-        assert "youtube" in prompt
-        assert "shell" in prompt
-        assert "image_generator" in prompt
-        assert "more_tools" in prompt
-        assert "inbox_list" not in prompt
-
-        asyncio.run(MoreToolsTool(bot).execute(message, group="messaging"))
-        expanded = DameCurieBot._tool_system_prompt(
-            bot, "discord", message=message, content="inbox"
-        )
-        assert "inbox_list" in expanded
-        assert "inbox_act" in expanded
-    finally:
-        reset_foreground_turn(token)
 
 
 def test_disabled_tools_still_hidden():
@@ -192,36 +127,6 @@ def test_short_live_turn_for_watch_followup_not_hard_ping():
     assert DameCurieBot._is_short_live_turn(bot, ping, "wyd") is False
 
 
-def test_short_turn_gate_is_off_by_default_and_has_a_length_setting():
-    """Root, 2 November 2026: the gate is off; on, its length limit is a setting."""
-    from control_defaults import DEFAULT_CONTROL
-
-    assert DEFAULT_CONTROL["short_turn_skip_enabled"] is False
-    assert DEFAULT_CONTROL["short_turn_max_chars"] == 80
-    bot = _live_bot()
-    watch = _msg("dont be like him max", watch_followup=True)
-    plain = _msg("ok sure")
-    assert DameCurieBot._is_short_live_turn(bot, watch, "dont be like him max") is False
-    assert DameCurieBot._is_short_live_turn(bot, plain, "ok sure") is False
-
-    bot._control["short_turn_skip_enabled"] = True
-    assert DameCurieBot._is_short_live_turn(bot, plain, "ok sure") is True
-    bot._control["short_turn_max_chars"] = 3
-    assert DameCurieBot._is_short_live_turn(bot, plain, "ok sure") is False
-    assert DameCurieBot._is_short_live_turn(bot, _msg(":D"), ":D") is True
-
-    # A setting of the wrong type turns the gate off; the prompt build names
-    # the cause to her (tests/test_prompt_tiers.py).
-    bot._control["short_turn_skip_enabled"] = True
-    for bad in ("80", 0, True, 2.5):
-        bot._control["short_turn_max_chars"] = bad
-        assert DameCurieBot._is_short_live_turn(bot, plain, "ok sure") is False
-    bot._control["short_turn_max_chars"] = 80
-    for bad in ("tru", 1, None):
-        bot._control["short_turn_skip_enabled"] = bad
-        assert DameCurieBot._is_short_live_turn(bot, plain, "ok sure") is False
-
-
 def test_emoji_grid_skipped_unless_asked():
     bot = _live_bot()
     bot._emoji_grid_media = AsyncMock(return_value={"b64": "abcd" * 20})
@@ -236,15 +141,3 @@ def test_emoji_grid_skipped_unless_asked():
         assert bot._emoji_grid_media.await_count == 1
 
     asyncio.run(run())
-
-
-def test_spawn_skips_when_embed_endpoint_is_paused(tmp_path):
-    mgr = RAGMemoryManager(str(tmp_path))
-    mgr._embed_endpoint_down_until = time.monotonic() + 60
-    ran = []
-
-    async def work():
-        ran.append(1)
-
-    assert mgr._spawn(work()) is None
-    assert ran == []

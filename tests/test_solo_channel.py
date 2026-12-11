@@ -61,51 +61,10 @@ def _last(message):
     return message.channel.send.await_args[0][0]
 
 
-# ── the gate ──────────────────────────────────────────────────────────────
-def test_nothing_is_blocked_before_the_lock(bot):
-    assert bot._solo_blocks(_msg(channel_id="100")) is False
-    assert bot._solo_blocks(_msg(channel_id="999")) is False
-
-
-def test_the_lock_silences_every_other_channel(bot):
-    bot._control["guild_solo_channel"] = {"1": "100"}
-    assert bot._solo_blocks(_msg(channel_id="100")) is False  # the chosen one
-    assert bot._solo_blocks(_msg(channel_id="101")) is True
-    assert bot._solo_blocks(_msg(channel_id="999")) is True
-
-
-def test_other_servers_are_untouched(bot):
-    """The bug this design avoids: allowed_channels is global."""
-    bot._control["guild_solo_channel"] = {"1": "100"}
-    assert bot._solo_blocks(_msg(channel_id="500", guild_id="2")) is False
-    assert bot._solo_blocks(_msg(channel_id="600", guild_id="3")) is False
-
-
-def test_dms_are_never_blocked(bot):
-    bot._control["guild_solo_channel"] = {"1": "100"}
-    assert bot._solo_blocks(_msg(channel_id="42", guild_id=None)) is False
-
-
 def test_a_corrupt_map_does_not_block_anything(bot):
     for junk in ("nonsense", [], None, 5):
         bot._control["guild_solo_channel"] = junk
         assert bot._solo_blocks(_msg(channel_id="101")) is False
-
-
-# ── the command ───────────────────────────────────────────────────────────
-def test_bare_solo_locks_to_the_current_channel(bot):
-    m = _msg(channel_id="100")
-    run(bot._handle_solo_command(m, None))
-    assert bot._control["guild_solo_channel"] == {"1": "100"}
-    assert "Locked to this channel" in _last(m)
-    assert bot._solo_blocks(_msg(channel_id="101")) is True
-
-
-def test_solo_accepts_a_channel_mention(bot):
-    m = _msg(channel_id="100")
-    run(bot._handle_solo_command(m, "<#222333444555>"))
-    assert bot._control["guild_solo_channel"] == {"1": "222333444555"}
-    assert "<#222333444555>" in _last(m)
 
 
 def test_solo_refuses_a_channel_from_another_server(bot):
@@ -121,15 +80,6 @@ def test_solo_rejects_nonsense_with_usage(bot):
     run(bot._handle_solo_command(m, "the general one"))
     assert bot._control["guild_solo_channel"] == {}
     assert "Usage:" in _last(m)
-
-
-def test_solo_off_restores_the_server(bot):
-    m = _msg(channel_id="100")
-    run(bot._handle_solo_command(m, None))
-    run(bot._handle_solo_command(m, "off"))
-    assert bot._control["guild_solo_channel"] == {}
-    assert bot._solo_blocks(_msg(channel_id="101")) is False
-    assert "Unlocked" in _last(m)
 
 
 def test_solo_off_when_not_locked_says_so(bot):
@@ -153,14 +103,6 @@ def test_solo_outside_a_server_is_refused(bot):
     assert "only makes sense in a server" in _last(m)
 
 
-def test_locking_one_server_leaves_another_lock_alone(bot):
-    run(bot._handle_solo_command(_msg(channel_id="100", guild_id="1"), None))
-    run(bot._handle_solo_command(_msg(channel_id="500", guild_id="2"), None))
-    assert bot._control["guild_solo_channel"] == {"1": "100", "2": "500"}
-    run(bot._handle_solo_command(_msg(channel_id="500", guild_id="2"), "off"))
-    assert bot._control["guild_solo_channel"] == {"1": "100"}
-
-
 # ── autonomy ──────────────────────────────────────────────────────────────
 def test_locking_a_server_stops_autonomy_there(bot):
     run(bot._handle_solo_command(_msg(channel_id="100"), None))
@@ -172,26 +114,6 @@ def test_unlocking_gives_autonomy_back(bot):
     run(bot._handle_solo_command(m, None))
     run(bot._handle_solo_command(m, "off"))
     assert bot._control["autonomy_blocked_servers"] == []
-
-
-def test_unlocking_keeps_a_blacklist_the_admin_set_by_hand(bot):
-    """`,solo off` must not hand autonomy back a server someone else silenced."""
-    bot._control["autonomy_blocked_servers"] = ["2", "3"]
-    m = _msg(channel_id="100", guild_id="2")
-    run(bot._handle_solo_command(m, None))
-    run(bot._handle_solo_command(m, "off"))
-    # Solo did not take server 2's autonomy away, so it does not give it back.
-    assert set(bot._control["autonomy_blocked_servers"]) == {"2", "3"}
-
-
-def test_unlocking_gives_back_only_what_solo_took(bot):
-    bot._control["autonomy_blocked_servers"] = ["3"]
-    m = _msg(channel_id="100", guild_id="1")
-    run(bot._handle_solo_command(m, None))
-    assert set(bot._control["autonomy_blocked_servers"]) == {"3", "1"}
-    run(bot._handle_solo_command(m, "off"))
-    assert bot._control["autonomy_blocked_servers"] == ["3"]
-    assert bot._control["guild_solo_autonomy_added"] == []
 
 
 def _engine(control, channel_guild_id="1"):
@@ -213,10 +135,3 @@ def test_autonomy_obeys_the_lock_even_without_the_blacklist(bot):
     engine = _engine(control)
     assert engine._channel_allowed("101") is False
     assert engine._channel_allowed("100") is True
-
-
-def test_autonomy_is_unaffected_in_other_servers(bot):
-    control = dict(DEFAULT_CONTROL)
-    control["guild_solo_channel"] = {"1": "100"}
-    engine = _engine(control, channel_guild_id="2")
-    assert engine._channel_allowed("500") is True

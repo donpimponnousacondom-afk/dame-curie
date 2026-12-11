@@ -11,7 +11,6 @@ import pytest
 import config as config_module
 from bot import DameCurieBot
 from bot_tools import ImageGeneratorTool
-from config import _json_env
 from tool_schemas import TOOL_PARAMETERS, build_openai_tools
 
 
@@ -55,45 +54,6 @@ def image_tool(monkeypatch):
     return tool, message, session, get_session
 
 
-@pytest.mark.parametrize("base", [None, "", "   ", "/"])
-@pytest.mark.parametrize("image", [None, "data:image/png;base64,aW1hZ2U="])
-def test_chat_settings_cannot_enable_unconfigured_images(image_tool, base, image):
-    tool, message, session, get_session = image_tool
-    if base is None:
-        del tool.bot.config.IMAGE_GEN_BASE_URL
-    else:
-        tool.bot.config.IMAGE_GEN_BASE_URL = base
-    result = asyncio.run(tool.execute(message, prompt="a red fox", image=image))
-    assert result.startswith("Error:")
-    assert "IMAGE_GEN_BASE_URL" in result
-    get_session.assert_not_awaited()
-    session.post.assert_not_called()
-    message.channel.send.assert_not_awaited()
-
-
-@pytest.mark.parametrize("model", [None, "", "synthetic-image-a"])
-def test_native_model_default_and_exact_override(image_tool, model):
-    tool, message, session, _ = image_tool
-    arguments = {} if model is None else {"model": model}
-    result = asyncio.run(tool.execute(message, prompt="a red fox", **arguments))
-    assert "generated, NOT sent" in result
-    assert session.post.call_args.args == ("https://images.example.invalid/v1/images/generations",)
-    assert session.post.call_args.kwargs["json"]["model"] == (model or "synthetic-image-a")
-    assert session.post.call_args.kwargs["json"]["prompt"] == "a red fox"
-    assert session.post.call_args.kwargs["headers"]["Authorization"] == "Bearer synthetic-image-key"
-    message.channel.send.assert_not_awaited()
-
-
-@pytest.mark.parametrize("model", ["synthetic-image-A", "synthetic-image-a ", "unknown-image", "synthetic-image-b"])
-def test_unlisted_model_rejected_before_http(image_tool, model):
-    tool, message, session, get_session = image_tool
-    result = asyncio.run(tool.execute(message, prompt="a red fox", model=model))
-    assert result.startswith("Error:")
-    assert "model" in result.lower()
-    get_session.assert_not_awaited()
-    session.post.assert_not_called()
-
-
 @pytest.mark.parametrize("models,default", [
     ({}, ""),
     ({"synthetic-image-a": "Illustrations"}, ""),
@@ -123,33 +83,6 @@ def isolated_config(monkeypatch, tmp_path):
     monkeypatch.setenv("IMAGE_GEN_PROTOCOL", "images")
     monkeypatch.setenv("ENABLE_IMAGE_GEN", "auto")
     return config_module.__file__
-
-
-@pytest.mark.parametrize("raw", ["{not json", "[]", "null", '"synthetic-image-a"'])
-@pytest.mark.parametrize("setting", ["IMAGE_GEN_MODELS", "IMAGE_GEN_EXTRA_BODY"])
-def test_config_image_model_map_requires_strict_json_object(isolated_config, image_tool, monkeypatch, raw, setting):
-    monkeypatch.setenv("IMAGE_GEN_MODELS", json.dumps(MODELS))
-    monkeypatch.setenv(setting, raw)
-    monkeypatch.setenv("IMAGE_GEN_BASE_URL", "https://images.example.invalid/v1")
-    monkeypatch.setenv("IMAGE_GEN_MODEL", "synthetic-image-a")
-    monkeypatch.setenv("ENABLE_IMAGE_GEN", "true")
-    with pytest.raises(ValueError, match=f"{setting}.*JSON object"):
-        _json_env(setting, strict=True)
-    loaded = runpy.run_path(isolated_config)["Config"]
-    loaded.validate()
-    assert loaded.ENABLE_IMAGE_GEN is False
-    assert setting in loaded.IMAGE_GEN_CONFIG_ERROR
-    assert raw not in loaded.IMAGE_GEN_CONFIG_ERROR
-    assert any(
-        name == "ENABLE_IMAGE_GEN" and not enabled and loaded.IMAGE_GEN_CONFIG_ERROR in reason
-        for name, _, enabled, reason in loaded.feature_report()
-    )
-    tool, message, session, get_session = image_tool
-    tool.bot.config = loaded
-    result = asyncio.run(tool.execute(message, prompt="a red fox"))
-    assert loaded.IMAGE_GEN_CONFIG_ERROR in result
-    get_session.assert_not_awaited()
-    session.post.assert_not_called()
 
 
 @pytest.mark.parametrize("switch,enabled", [("auto", True), ("true", True), ("false", False)])

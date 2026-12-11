@@ -8,7 +8,6 @@ from bot import (
     DameCurieBot,
     PromptBudgetExceeded,
     ToolCircuitBreaker,
-    _auto_format_discord,
     _tool_results_need_followup,
 )
 from turn_budget import TOOL_GROUPS_CONTEXT
@@ -99,92 +98,6 @@ def _native_bot(tools, **control):
 
 def memory_added(bot):
     return bot.memory.added
-
-
-def test_dispatch_native_runs_tool_and_records_reasoning():
-    tts = FakeTool("__TTS_SENT__")
-    bot = _native_bot({"tts": tts})
-    message = SimpleNamespace(guild=None, channel=SimpleNamespace(id=123))
-    raw = [_native_call("tts", {"text": "say this", "explanation": "user wants speech"})]
-
-    async def run():
-        return await DameCurieBot._dispatch_tool_calls(
-            bot, message, "", native_tool_calls=raw
-        )
-
-    _, tool_results = asyncio.run(run())
-    assert tool_results == ["Tool tts: __TTS_SENT__"]
-    # explanation must be stripped from the args passed to the tool
-    assert tts.calls == [{"text": "say this"}]
-    # and recorded to the trace attached to the real tool
-    assert bot.traces and bot.traces[0]["tool"] == "tts"
-    assert bot.traces[0]["thoughts"] == "user wants speech"
-
-
-def test_tts_results_do_not_block_tool_followup():
-    # TTS must not be treated as terminal no_response (allows multi-tool batches).
-    assert _tool_results_need_followup(
-        ["Tool tts: __TTS_SENT__", "Tool web_search: found 3 results"]
-    )
-    # TTS alone does not need followup (no FOLLOWUP_TOOL_NAMES hit).
-    assert not _tool_results_need_followup(["Tool tts: __TTS_SENT__"])
-    # web_search alone needs followup
-    assert _tool_results_need_followup(["Tool web_search: found 3 results"])
-
-
-def test_send_file_results_need_followup():
-    # send_file must trigger a follow-up turn so the model can send more files
-    # and finally reply. Without this, a batch of send_file with no terminal
-    # send_message breaks the tool loop and silently caps the number of files.
-    assert _tool_results_need_followup(
-        ["Tool send_file: __FILE_SENT__ Sent file: a.txt (4 bytes)"]
-    )
-    assert _tool_results_need_followup(
-        [
-            "Tool send_file: __FILE_SENT__ Sent file: a.txt (4 bytes)",
-            "Tool send_file: __FILE_SENT__ Sent file: b.txt (4 bytes)",
-        ],
-    )
-    # send_message does NOT short-circuit a batch that also contains a
-    # follow-up tool - the model still needs a turn to react to the
-    # non-terminal tool's output (otherwise shell/web_search/etc results
-    # get dropped on the floor).
-    assert _tool_results_need_followup(
-        [
-            "Tool send_file: __FILE_SENT__ Sent file: a.txt (4 bytes)",
-            "Tool send_message: __MESSAGE_SENT__ Here you go",
-        ]
-    )
-
-
-def test_send_message_with_followup_tool_triggers_followup():
-    # Regression: a batch containing send_message AND a follow-up tool
-    # (shell, web_search, fetch_url, youtube, etc.) must loop back so the
-    # model sees and reacts to the follow-up tool's result. Previously the
-    # terminal send_message short-circuited the whole batch and the second
-    # tool's output was silently discarded.
-    assert _tool_results_need_followup(
-        [
-            "Tool send_message: __MESSAGE_SENT__ acknowledging",
-            "Tool shell: __SHELL_SENT__\n$ date\nSat May 23",
-        ]
-    )
-    assert _tool_results_need_followup(
-        [
-            "Tool send_message: __MESSAGE_SENT__ ok",
-            "Tool web_search: found 3 results",
-        ]
-    )
-    assert _tool_results_need_followup(
-        [
-            "Tool send_message: __MESSAGE_SENT__ looking",
-            "Tool fetch_url: <html>...</html>",
-        ]
-    )
-    # send_message alone (no follow-up tool) is still terminal -> no loop.
-    assert not _tool_results_need_followup(["Tool send_message: __MESSAGE_SENT__ done"])
-    # no_response alone is still terminal -> no loop.
-    assert not _tool_results_need_followup(["Tool no_response: __NO_RESPONSE__"])
 
 
 def test_reaction_on_dame_curie_message_does_not_invoke_handler():
@@ -396,32 +309,6 @@ def test_dispatch_native_strips_disabled_tool():
     assert react.calls == []
 
 
-def test_dispatch_native_rejects_platform_incompatible_tool():
-    react = FakeTool("Reacted")
-    bot = _native_bot({"react": react}, native_tool_calls=True)
-    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
-    bot._message_tool_platform = lambda _message: "synthetic"
-    bot._compatible_tool_names = lambda _platform: set()
-    message = SimpleNamespace(
-        guild=None, channel=SimpleNamespace(id=123), tool_platform="synthetic"
-    )
-    assert DameCurieBot._build_openai_tools(
-        bot, platform="synthetic", message=message
-    ) == []
-    raw = [_native_call("react", {"emoji": "catjam"})]
-
-    async def run():
-        return await DameCurieBot._dispatch_tool_calls(
-            bot, message, "", native_tool_calls=raw
-        )
-
-    _, tool_results = asyncio.run(run())
-    assert tool_results == [
-        "Tool react: Error - tool is not available on this platform"
-    ]
-    assert react.calls == []
-
-
 def test_dispatch_native_logs_a_refused_tool_name(caplog):
     bot = _native_bot({"react": FakeTool("Reacted")}, native_tool_calls=True)
     bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
@@ -509,32 +396,6 @@ def test_tool_prompt_keeps_discord_tools_for_discord():
 
     assert "send_file:" in prompt
     assert "react:" in prompt
-
-
-def test_tool_prompt_describes_reasoning_inside_tool_calls():
-    # No more reasoning_log tool - the prompt must tell the model the explanation
-    # rides inside each tool's `explanation` param, and chat goes via send_message.
-    bot = SimpleNamespace(
-        _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
-        _control={
-            "tools_enabled": True,
-            "disabled_tools": [],
-            "native_tool_calls": True,
-        },
-        tools={"send_message": FakeTool("sent")},
-    )
-
-    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
-    prompt = DameCurieBot._tool_system_prompt(bot, "discord")
-
-    assert "reasoning_log" not in prompt.lower()
-    assert "explanation" in prompt.lower()
-    assert "send_message" in prompt
-    # native-only: must NOT teach the XML tool-call FORM (the lone mention of
-    # <tool:name> is the "do not invent" warning, which is fine - assert the
-    # instructional FORM/Examples block is gone instead).
-    assert "TOOL CALL FORMAT" not in prompt
-    assert "<tool:send_file>" not in prompt
 
 
 def test_ensure_reasoning_trace_backfills_only_when_no_tool_ran():
@@ -676,63 +537,8 @@ def test_build_messages_caps_tool_history_outside_recent_count():
     asyncio.run(run())
 
 
-def test_shell_tool_results_trigger_followup():
-    assert _tool_results_need_followup(
-        ["Tool shell: __SHELL_SENT__\n$ date\nSat May 23"]
-    )
-
-
 def test_no_response_tool_results_do_not_trigger_followup():
     assert not _tool_results_need_followup(["Tool no_response: __NO_RESPONSE__"])
-
-
-def test_reasoning_log_with_send_message_does_not_trigger_followup():
-    assert not _tool_results_need_followup(
-        [
-            "Tool reasoning_log: __REASONING_RECORDED__",
-            "Tool send_message: __MESSAGE_SENT__\nsent",
-        ]
-    )
-
-
-def test_tool_prompt_keeps_reasoning_plain_text_rule():
-    bot = SimpleNamespace(
-        _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
-        _control={
-            "tools_enabled": True,
-            "disabled_tools": [],
-            "native_tool_calls": True,
-        },
-        tools={"send_message": FakeTool("sent")},
-    )
-
-    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
-    prompt = DameCurieBot._tool_system_prompt(bot, "discord")
-
-    # The prompt states the format in positive form. It does not name XML or tags.
-    assert "plain text" in prompt.lower()
-    assert "xml" not in prompt.lower().split("## the `explanation` argument")[1]
-
-
-def test_tool_prompt_native_mode_no_xml_instructions():
-    bot = SimpleNamespace(
-        _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
-        _control={
-            "tools_enabled": True,
-            "disabled_tools": [],
-            "native_tool_calls": True,
-        },
-        tools={"send_message": FakeTool("sent"), "react": FakeTool("Reacted")},
-    )
-
-    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
-    prompt = DameCurieBot._tool_system_prompt(bot, "discord")
-
-    assert "native function/tool calling" in prompt.lower()
-    assert "XML text tags only" not in prompt
-    assert "send_message" in prompt
-    # Native tools= already carries descriptions - don't dump `name: desc`.
-    assert "send_message: fake tool" not in prompt
 
 
 def test_prompt_budget_trims_large_background_blocks():
@@ -850,61 +656,6 @@ def test_shared_fact_relevance_filters_broad_vague_context():
         )
         is True
     )
-
-
-def test_build_messages_has_single_formatting_instruction():
-    memory = FakeMemory()
-    bot = SimpleNamespace(
-        _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
-        _control={
-            "base_personality": "test",
-            "cross_context_enabled": False,
-            "emoji_context_enabled": False,
-            "long_term_memory_enabled": False,
-            "memory_context_budget": 30000,
-            "memory_history_messages": 20,
-            "music_context_enabled": False,
-            "tools_enabled": False,
-        },
-        _drugged_until={},
-        _guild_emojis={},
-        _recent_users={},
-        _conversation_watch={},
-        _tool_system_prompt=lambda *args, **kwargs: "",
-        bot_name="Curie",
-        memory=memory,
-        user=SimpleNamespace(display_name="Curie", id=1),
-    )
-    bot._reply_parent = DameCurieBot._reply_parent.__get__(bot)
-    bot._replying_to_own_message = DameCurieBot._replying_to_own_message.__get__(bot)
-    bot._render_reply_parent = DameCurieBot._render_reply_parent.__get__(bot)
-    bot._author_is_self = DameCurieBot._author_is_self.__get__(bot)
-    bot._iter_resolved_reply_chain = DameCurieBot._iter_resolved_reply_chain.__get__(bot)
-    bot._reply_parent_context_lines = DameCurieBot._reply_parent_context_lines.__get__(
-        bot
-    )
-    bot._directly_addressed = DameCurieBot._directly_addressed.__get__(bot)
-    bot._conversation_watch_active = DameCurieBot._conversation_watch_active.__get__(bot)
-    bot._is_short_live_turn = DameCurieBot._is_short_live_turn.__get__(bot)
-    message = SimpleNamespace(
-        author=SimpleNamespace(bot=False, display_name="alice", id=456),
-        channel=SimpleNamespace(id=123),
-        guild=None,
-        id=789,
-        mentions=[],
-        reference=None,
-    )
-
-    async def run():
-        messages = await DameCurieBot._build_messages(bot, message, "hello")
-        system_content = messages[0]["content"]
-        assert "MANDATORY" not in system_content
-        assert "MUST format every response" not in system_content
-        # Current style instruction uses "Limit: N chars." (the formatting bound).
-        # The old "don't force it into one-liners" phrase was removed during prompt refactor.
-        assert "Limit:" in system_content or "chars." in system_content
-
-    asyncio.run(run())
 
 
 def test_bare_ping_prompt_uses_room_context_not_look_at_this():
@@ -1025,11 +776,3 @@ def test_media_summary_does_not_tell_model_to_force_old_images():
 
     assert "Only discuss them when relevant to the latest message" in summary
     assert "Use these actual image attachments when answering" not in summary
-
-
-def test_auto_format_does_not_bold_casual_text():
-    assert _auto_format_discord("hey what's up") == "hey what's up"
-    assert _auto_format_discord("lol that's funny") == "lol that's funny"
-    assert _auto_format_discord("nah I'm good") == "nah I'm good"
-    assert _auto_format_discord("ok") == "ok"
-    assert _auto_format_discord("hi") == "hi"

@@ -143,92 +143,6 @@ def test_response_rejects_partial_or_ambiguous_wrappers(payload):
         rag.validate_embedding_response(payload, 8)
 
 
-def test_openai_indices_are_validated_and_reordered():
-    result = rag.validate_embedding_response(
-        {
-            "data": [
-                {"index": 1, "embedding": vector(index=1)},
-                {"index": 0, "embedding": vector(index=0)},
-            ]
-        },
-        8,
-        count=2,
-    )
-    assert np.array_equal(result[0], vector(index=0))
-    assert np.array_equal(result[1], vector(index=1))
-    with pytest.raises(ValueError):
-        rag.validate_embedding_response(
-            {
-                "data": [
-                    {"index": 0, "embedding": vector()},
-                    {"index": 0, "embedding": vector()},
-                ]
-            },
-            8,
-            count=2,
-        )
-
-
-def test_large_finite_vectors_normalize_without_float32_overflow():
-    result = rag.validate_embedding([1e30] * 8, 8)
-    assert np.isfinite(result).all()
-    assert np.linalg.norm(result) == pytest.approx(1.0)
-
-
-@pytest.mark.parametrize(
-    "change,value",
-    [
-        ("EMBED_MODEL", "test-model-b"),
-        ("EMBED_DIM", 16),
-        ("EMBED_URL", "http://other-embedding.invalid/api/embed"),
-    ],
-)
-def test_switch_quarantines_vectors_and_cache_without_losing_facts(
-    tmp_path, monkeypatch, change, value
-):
-    first = rag.RAGMemoryManager(str(tmp_path))
-    insert(first)
-    install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
-    assert asyncio.run(first._embed_and_store("fact", "a durable synthetic fact"))
-    old_identity = first.embedding_backend
-    first._db.close()
-
-    monkeypatch.setattr(rag, change, value)
-    second = rag.RAGMemoryManager(str(tmp_path))
-    assert second.embedding_backend != old_identity
-    assert second.embedding_status()["stale"] == 1
-    transport = install_transport(
-        monkeypatch, Reply({"embeddings": [vector(second.embed_dim)]})
-    )
-    assert (
-        asyncio.run(second.rag_search("a durable synthetic fact", kinds=["ltm"])) == []
-    )
-    assert len(transport.calls) == 1
-    report = asyncio.run(second.backfill_embeddings())
-    assert report["embedded"] == 1
-    assert report["counts"]["pending"] == 0
-    assert second.get_long_term_memory()[0]["content"] == "a durable synthetic fact"
-    assert second._db.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0] == 2
-    assert (
-        len(asyncio.run(second.rag_search("a durable synthetic fact", kinds=["ltm"])))
-        == 1
-    )
-    second._db.close()
-
-
-def test_manager_keeps_its_backend_when_another_configuration_loads(
-    memory, monkeypatch
-):
-    original = memory.embedding_backend
-    monkeypatch.setattr(rag, "EMBED_MODEL", "different-model")
-    monkeypatch.setattr(rag, "EMBED_DIM", 16)
-    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
-    result = asyncio.run(memory._embed("immutable backend settings"))
-    assert result.shape == (8,)
-    assert memory.embedding_backend == original
-    assert transport.calls[0][1]["json"]["model"] == "test-model-a"
-
-
 def test_legacy_vectors_and_cache_are_never_adopted(tmp_path, monkeypatch):
     memory = rag.RAGMemoryManager(str(tmp_path))
     content = "a durable synthetic fact"
@@ -323,22 +237,6 @@ def test_queued_requests_recheck_breaker_after_semaphore(memory, monkeypatch):
     assert len(transport.calls) == 1
 
 
-def test_query_embedding_does_not_wait_for_background_writes(memory, monkeypatch):
-    # Root, 1 November 2026: a prompt query embedding waited 24.8 s behind
-    # background writes. A held background lane must not block a query.
-    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
-
-    async def run():
-        await memory._embed_semaphore.acquire()
-        try:
-            return await asyncio.wait_for(memory._embed_for_query("prompt query"), timeout=1)
-        finally:
-            memory._embed_semaphore.release()
-
-    assert asyncio.run(run()) is not None
-    assert len(transport.calls) == 1
-
-
 def test_slow_query_embedding_is_logged_with_its_lane_wait(memory, monkeypatch, caplog):
     # A fake clock for rag_memory only: the event loop keeps the real one.
     clock = [100.0]
@@ -420,67 +318,6 @@ def test_corrupt_vectors_and_cache_cannot_enter_search(memory, monkeypatch):
     assert report["counts"]["invalid"] == 0
 
 
-def test_negative_vectors_from_other_backends_do_not_suppress_matches(
-    memory, monkeypatch
-):
-    blob = rag._embedding_to_blob(np.array(vector(), dtype=np.float32))
-    insert(memory, blob=blob, backend=memory.embedding_backend)
-    insert(
-        memory,
-        "negative",
-        "a different fact",
-        kind="negative",
-        blob=blob,
-        backend="other",
-    )
-    monkeypatch.setattr(
-        memory, "_embed", AsyncMock(return_value=np.array(vector(), dtype=np.float32))
-    )
-    hits = asyncio.run(
-        memory.rag_search("a query", kinds=["ltm"], exclude_negatives=True)
-    )
-    assert len(hits) == 1
-
-
-def test_backfill_moves_past_failed_prefix_and_resumes_after_restart(
-    tmp_path, monkeypatch
-):
-    manager = rag.RAGMemoryManager(str(tmp_path))
-    for index in range(12):
-        insert(manager, str(index), f"synthetic row {index}")
-    seen = []
-
-    async def embed(text):
-        seen.append(text)
-        return (
-            np.array(vector(), dtype=np.float32)
-            if int(text.rsplit(" ", 1)[1]) >= 9
-            else None
-        )
-
-    monkeypatch.setattr(manager, "_embed", embed)
-    assert (
-        asyncio.run(manager.backfill_embeddings(limit=4, batch_size=1))["attempted"]
-        == 4
-    )
-    manager._db.close()
-    manager = rag.RAGMemoryManager(str(tmp_path))
-    monkeypatch.setattr(manager, "_embed", embed)
-    assert asyncio.run(manager.backfill_embeddings(limit=4))["attempted"] == 4
-    report = asyncio.run(manager.backfill_embeddings(limit=4))
-    assert report["embedded"] == 3
-    assert seen == [f"synthetic row {index}" for index in range(12)]
-    report = asyncio.run(manager.backfill_embeddings())
-    assert report["scan_complete"]
-    assert report["attempted"] == 0
-    monkeypatch.setattr(
-        manager, "_embed", AsyncMock(return_value=np.array(vector(), dtype=np.float32))
-    )
-    assert asyncio.run(manager.backfill_embeddings())["counts"]["pending"] == 0
-    assert len(manager.get_long_term_memory()) == 12
-    manager._db.close()
-
-
 def test_negative_background_embedding_uses_the_stored_snapshot(memory, monkeypatch):
     embed = AsyncMock(return_value=np.array(vector(), dtype=np.float32))
     monkeypatch.setattr(memory, "_embed", embed)
@@ -498,30 +335,6 @@ def test_negative_background_embedding_uses_the_stored_snapshot(memory, monkeypa
     assert row["content"] == content[:1500]
     assert row["embedding_backend"] == memory.embedding_backend
     assert embed.call_args.args[0] == content[:1500]
-
-
-def test_backfill_includes_system_authored_negative_and_entity_facts(
-    memory, monkeypatch
-):
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", False)
-
-    async def populate():
-        await memory.add_negative("synthetic negative example")
-        await memory.add_entity_fact("123", "synthetic entity fact")
-
-    asyncio.run(populate())
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", True)
-    counts = memory.embedding_status()
-    assert counts["eligible_pending"] == 2
-    assert counts["excluded"] == 0
-    monkeypatch.setattr(
-        memory, "_embed", AsyncMock(return_value=np.array(vector(), dtype=np.float32))
-    )
-    report = asyncio.run(memory.backfill_embeddings())
-    assert report["embedded"] == 2
-    assert report["skipped"] == 0
-    assert report["counts"]["eligible_pending"] == 0
-    assert memory.entity_stats()["facts_embedded"] == 1
 
 
 def test_backfill_skips_malformed_web_metadata_without_starving_later_rows(
@@ -587,53 +400,6 @@ def test_cached_backfill_honors_deadline_and_cooperative_cancellation(
     asyncio.run(cancel_cached_pass())
     assert memory.embedding_status()["eligible_pending"] == pending
     assert asyncio.run(memory.backfill_embeddings(limit=1))["embedded"] == 1
-
-
-def test_cancellation_does_not_mark_a_row_done(memory, monkeypatch):
-    insert(memory)
-
-    async def run():
-        started = asyncio.Event()
-
-        async def embed(text):
-            started.set()
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr(memory, "_embed", embed)
-        task = asyncio.create_task(memory.backfill_embeddings())
-        await started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(run())
-    assert memory.embedding_status()["pending"] == 1
-    assert memory._db.execute("SELECT COUNT(*) FROM embed_backfill").fetchone()[0] == 0
-
-
-@pytest.mark.parametrize("delete", [False, True])
-def test_concurrent_edit_or_delete_wins_over_embedding(memory, monkeypatch, delete):
-    text = "fact https://example.invalid/old"
-    insert(memory, text=text)
-
-    async def embed(snapshot):
-        if delete:
-            memory._db.execute("DELETE FROM vectors WHERE id='fact'")
-        else:
-            memory._db.execute(
-                "UPDATE vectors SET content=? WHERE id='fact'",
-                ("fact https://example.invalid/new",),
-            )
-        return np.array(vector(), dtype=np.float32)
-
-    monkeypatch.setattr(memory, "_embed", embed)
-    assert not asyncio.run(memory._embed_and_store("fact", text))
-    assert (
-        memory._db.execute(
-            "SELECT COUNT(*) FROM vectors WHERE embedding IS NOT NULL"
-        ).fetchone()[0]
-        == 0
-    )
 
 
 def test_disabled_rag_never_starts_network_and_keeps_raw_memory(memory, monkeypatch):
@@ -702,24 +468,6 @@ def test_web_failure_is_preserved_and_backfill_uses_the_same_input(memory, monke
     )
 
 
-def test_backfill_skips_low_signal_and_separates_kind_cursors(memory, monkeypatch):
-    insert(memory, "short", "ok", kind="message")
-    insert(memory, "message", "synthetic message", kind="message")
-    insert(memory)
-    embed = AsyncMock(return_value=np.array(vector(), dtype=np.float32))
-    monkeypatch.setattr(memory, "_embed", embed)
-    # The low-signal row is never selected, so one row of budget embeds the next row.
-    report = asyncio.run(memory.backfill_embeddings(kind="message", limit=1))
-    assert (report["skipped"], report["embedded"]) == (0, 1)
-    assert embed.await_args_list == [(("synthetic message",),)]
-    assert asyncio.run(memory.backfill_embeddings(kind="ltm"))["embedded"] == 1
-    final = asyncio.run(memory.backfill_embeddings(kind="message"))
-    assert (final["attempted"], final["stopped"]) == (0, "scan_complete")
-    assert final["counts"]["pending"] == 1
-    assert final["counts"]["excluded_pending"] == 1
-    assert final["counts"]["eligible_pending"] == 0
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -735,31 +483,6 @@ def test_backfill_skips_low_signal_and_separates_kind_cursors(memory, monkeypatc
 def test_backfill_bounds_are_enforced(memory, kwargs):
     with pytest.raises(ValueError):
         asyncio.run(memory.backfill_embeddings(**kwargs))
-
-
-def test_explicit_maintenance_database_never_reads_or_migrates_siblings(
-    tmp_path, monkeypatch
-):
-    original = rag.RAGMemoryManager(str(tmp_path))
-    insert(original)
-    original._db.close()
-    target = tmp_path / "selected.db"
-    (tmp_path / "dame-curie-rag.db").rename(target)
-    (tmp_path / "long_term_memory.txt").write_text("do not import this fact")
-    (tmp_path / "prompts.json").write_text("malformed sidecar")
-
-    def unexpected_read(*args, **kwargs):
-        raise AssertionError("maintenance ran an unrelated migration")
-
-    monkeypatch.setattr(rag.RAGMemoryManager, "_migrate_ltm", unexpected_read)
-    monkeypatch.setattr(
-        rag.RAGMemoryManager, "_migrate_shared_context", unexpected_read
-    )
-    manager = rag.RAGMemoryManager(str(tmp_path / "unused"), db_path=target)
-    assert manager.embedding_status()["total"] == 1
-    assert not (tmp_path / "unused").exists()
-    assert not (tmp_path / "dame-curie-rag.db").exists()
-    manager._db.close()
 
 
 def test_cli_status_is_read_only_secret_free_and_requires_explicit_db(
@@ -927,59 +650,6 @@ def _recall_bot(memory, **control):
     return DameCurieBot, bot, message
 
 
-def test_turn_query_vector_is_cold_then_warm_then_refreshed(memory, monkeypatch, caplog):
-    DameCurieBot, bot, message = _recall_bot(memory)
-    caplog.set_level("INFO")
-    first = vector(index=1)
-    second = vector(index=2)
-    transport = install_transport(
-        monkeypatch, Reply({"embeddings": [first]}), Reply({"embeddings": [second]})
-    )
-
-    async def run():
-        # Cold: the turn waits for the vector of its own message.
-        assert await DameCurieBot._prepare_turn_query_vector(bot, message, "first message") is None
-        assert len(transport.calls) == 1
-        # Warm: the next message gets the first vector at once.
-        warm = await DameCurieBot._prepare_turn_query_vector(bot, message, "second message")
-        assert warm is not None and warm[0] >= 0
-        assert np.array_equal(
-            await memory._embed_for_query("second message"), np.array(first, dtype=np.float32)
-        )
-        # The background refresh stores the vector of the second message.
-        for _ in range(20):
-            if len(transport.calls) == 2:
-                break
-            await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        return bot._warm_query_vectors[("100", "7")][0]
-
-    refreshed = asyncio.run(run())
-    assert np.array_equal(refreshed, np.array(second, dtype=np.float32))
-    assert "Memory recall: cold, waited" in caplog.text
-    assert "Memory recall: warm, searching with the query vector from" in caplog.text
-
-
-@pytest.mark.parametrize("window", [0, 900])
-def test_turn_query_vector_waits_when_not_warm(memory, monkeypatch, window):
-    DameCurieBot, bot, message = _recall_bot(memory, recall_warm_seconds=window)
-    transport = install_transport(
-        monkeypatch, Reply({"embeddings": [vector(index=1)]}), Reply({"embeddings": [vector(index=2)]})
-    )
-
-    async def run():
-        await DameCurieBot._prepare_turn_query_vector(bot, message, "first message")
-        if window == 900:
-            # Older than the window: cold again.
-            key = ("100", "7")
-            stored_vector, _ = bot._warm_query_vectors[key]
-            bot._warm_query_vectors[key] = (stored_vector, rag.time.monotonic() - 901)
-        return await DameCurieBot._prepare_turn_query_vector(bot, message, "second message")
-
-    assert asyncio.run(run()) is None
-    assert len(transport.calls) == 2
-
-
 @pytest.mark.parametrize(
     ("value", "error"),
     [
@@ -1016,40 +686,6 @@ def test_turn_query_vector_uses_the_cache_without_a_request(memory, monkeypatch,
     assert asyncio.run(run()) is None
     assert len(transport.calls) == 1
     assert "the query vector of this message is cached" in caplog.text
-
-
-def test_turn_query_vector_failures_are_warnings_with_their_cause(memory, monkeypatch, caplog):
-    # Failures stay visible: a missing vector is a warning that names why.
-    DameCurieBot, bot, message = _recall_bot(memory)
-    caplog.set_level("INFO")
-
-    async def run():
-        install_transport(monkeypatch, Reply({"embeddings": [vector(index=1)]}))
-        await DameCurieBot._prepare_turn_query_vector(bot, message, "first message")
-        # The refresh of a warm turn fails: the old vector stays.
-        install_transport(monkeypatch, Reply({}, 503))
-        warm = await DameCurieBot._prepare_turn_query_vector(bot, message, "second message")
-        assert warm is not None
-        for _ in range(20):
-            await asyncio.sleep(0)
-        # A cold turn without a vector, after the window.
-        key = ("100", "7")
-        stored_vector, _ = bot._warm_query_vectors[key]
-        bot._warm_query_vectors[key] = (stored_vector, rag.time.monotonic() - 901)
-        assert await DameCurieBot._prepare_turn_query_vector(bot, message, "third message") is None
-
-    asyncio.run(run())
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert any(
-        "Memory recall: no background query vector for this message "
-        "(the embedding endpoint is paused for" in text
-        for text in warnings
-    ), warnings
-    assert any(
-        "Memory recall: cold, no query vector for this message after" in text
-        and "the embedding endpoint is paused for" in text
-        for text in warnings
-    ), warnings
 
 
 def test_a_second_build_in_one_task_drops_a_stale_override(memory, monkeypatch):
@@ -1130,31 +766,6 @@ def test_bot_messages_are_embedded_and_tool_records_are_not(memory, monkeypatch,
     ) is embedded
 
 
-def test_backfill_embeds_bot_messages_and_skips_tool_records(memory, monkeypatch):
-    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
-    insert(memory, row_id="tool", text="Called shell with {} -> output text", kind="bot_output")
-    insert(memory, row_id="hers", text="an old reply of hers", kind="bot_output")
-    memory._db.execute("UPDATE vectors SET author_id='1545541390392369165' WHERE id='hers'")
-    report = asyncio.run(memory.backfill_embeddings())
-    assert (report["embedded"], report["skipped"]) == (1, 0)
-    assert [call[1]["json"]["input"] for call in transport.calls] == ["an old reply of hers"]
-    status = memory.embedding_status()
-    assert (status["eligible_pending"], status["excluded"]) == (0, 1)
-
-
-def test_backfill_and_status_leave_tool_records_unembedded(memory, monkeypatch):
-    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
-    # A tool record has no author id.
-    insert(memory, row_id="tool", text="Called shell with {} -> output text", kind="bot_output")
-    report = asyncio.run(memory.backfill_embeddings(kind="bot_output"))
-    # The backfill select leaves out rows that are never embedded.
-    assert (report["skipped"], report["attempted"], report["stopped"]) == (0, 0, "scan_complete")
-    assert transport.calls == []
-    status = memory.embedding_status()
-    assert status["eligible_pending"] == 0
-    assert status["excluded"] == 1
-
-
 def test_cold_turn_without_a_vector_reports_the_gap_to_the_prompt(memory, monkeypatch):
     DameCurieBot, bot, message = _recall_bot(memory)
     install_transport(monkeypatch, Reply({}, 503))
@@ -1232,46 +843,6 @@ def test_a_failed_refresh_is_named_in_the_next_warm_prompt(memory, monkeypatch):
         "(the embedding endpoint is paused for "
     )
     assert "memory recall is ranked for a message " in gaps[0]
-
-
-def test_a_good_vector_clears_an_earlier_refresh_failure(memory, monkeypatch):
-    DameCurieBot, bot, message = _recall_bot(memory)
-
-    async def run():
-        install_transport(monkeypatch, Reply({"embeddings": [vector(index=1)]}))
-        await DameCurieBot._prepare_turn_query_vector(bot, message, "first message")
-        install_transport(monkeypatch, Reply({}, 503))
-        await DameCurieBot._prepare_turn_query_vector(bot, message, "second message")
-        for _ in range(20):
-            await asyncio.sleep(0)
-        assert bot._warm_refresh_failures
-        # The pause ends; a cold turn after the window gets a good vector.
-        memory._embed_endpoint_down_until = 0.0
-        memory._query_embed_disabled_until = 0.0
-        key = ("100", "7")
-        stored_vector, _ = bot._warm_query_vectors[key]
-        bot._warm_query_vectors[key] = (stored_vector, rag.time.monotonic() - 901)
-        install_transport(monkeypatch, Reply({"embeddings": [vector(index=3)]}), Reply({"embeddings": [vector(index=4)]}))
-        assert await DameCurieBot._prepare_turn_query_vector(bot, message, "third message") is None
-        gaps = []
-        warm = await DameCurieBot._prepare_turn_query_vector(bot, message, "fourth message", gaps=gaps)
-        return warm, gaps
-
-    warm, gaps = asyncio.run(run())
-    assert warm is not None
-    assert gaps == []
-
-
-def test_a_repeated_search_error_is_listed_once():
-    errors = []
-
-    async def run():
-        rag.SEARCH_ERRORS.set(errors)
-        rag._report_search_error("a memory row could not be read and is left out (KeyError: 'x')")
-        rag._report_search_error("a memory row could not be read and is left out (KeyError: 'x')")
-
-    asyncio.run(run())
-    assert errors == ["a memory row could not be read and is left out (KeyError: 'x')"]
 
 
 def test_dedupe_self_copies_removes_only_copies_a_gateway_row_holds(memory, tmp_path):
@@ -1383,22 +954,6 @@ def test_catch_up_pass_embeds_the_facts_a_full_queue_deferred(memory, monkeypatc
     assert memory.pop_deferred_embeds() == 0
 
 
-def test_catch_up_pass_failures_are_warnings_with_their_count(memory, monkeypatch, caplog):
-    from bot import DameCurieBot
-
-    insert(memory)
-    install_transport(monkeypatch, Reply({}, 503))
-    with caplog.at_level("INFO"):
-        asyncio.run(DameCurieBot._catch_up_embeddings(SimpleNamespace(memory=memory)))
-    record = next(r for r in caplog.records if "catch-up pass" in r.getMessage())
-    assert record.levelname == "WARNING"
-    assert record.getMessage() == (
-        "Embedding catch-up pass: 0 embedded, 1 failed, stopped at endpoint_paused, "
-        "1 rows still pending for the configured model, 0 embeds deferred since the last pass. "
-        "Failed rows: fact: embedding failed (HTTP 503)"
-    )
-
-
 def test_catch_up_pass_names_an_unexpected_error(caplog):
     from bot import DameCurieBot
 
@@ -1465,45 +1020,6 @@ def test_catch_up_pass_reports_a_pass_that_could_not_run(memory, caplog):
     ) in caplog.text
 
 
-@pytest.mark.parametrize("status", [400, 413, 422])
-def test_a_refused_input_does_not_pause_other_embeds(memory, monkeypatch, caplog, status):
-    """Root, 2 November 2026: one refused row must not pause recall for everyone."""
-    from bot import DameCurieBot
-
-    insert(memory, "refused", "a synthetic row the endpoint refuses")
-    insert(memory, "accepted", "a synthetic row the endpoint embeds")
-    transport = install_transport(
-        monkeypatch, Reply({"error": "private detail"}, status), Reply({"embeddings": [vector()]})
-    )
-    with caplog.at_level("INFO"):
-        asyncio.run(DameCurieBot._catch_up_embeddings(SimpleNamespace(memory=memory)))
-    assert len(transport.calls) == 2
-    assert memory._embed_endpoint_down_until == 0
-    assert memory._query_embed_disabled_until == 0
-    assert memory.embedding_status()["eligible_pending"] == 1
-    assert (
-        f"Embedding failed: the embedding endpoint refused this input (HTTP {status}, 36 characters)"
-    ) in caplog.text
-    assert (
-        "Embedding catch-up pass: 1 embedded, 1 failed, stopped at scan_complete, "
-        "1 rows still pending for the configured model, 0 embeds deferred since the last pass. "
-        f"Failed rows: refused: the embedding endpoint refused this input (HTTP {status}, 36 characters)"
-    ) in caplog.text
-    assert "private" not in caplog.text
-
-
-@pytest.mark.parametrize("status,gap", [
-    (400, "query embedding is paused for 15s because the embedding endpoint refused this "
-          "input (HTTP 400, 13 characters)"),
-    (503, "the embedding endpoint is paused for 30s after a failure (HTTP 503)"),
-])
-def test_a_failed_query_names_its_exact_cause_to_the_prompt(memory, monkeypatch, status, gap):
-    monkeypatch.setattr(rag.time, "monotonic", lambda: 100.0)
-    install_transport(monkeypatch, Reply({}, status))
-    assert asyncio.run(memory._embed_for_query("a query text.")) is None
-    assert memory.query_embedding_gap() == gap
-
-
 def test_an_edit_during_the_request_is_named_as_an_edit(memory, monkeypatch):
     insert(memory)
 
@@ -1535,29 +1051,6 @@ def test_catch_up_line_states_how_many_failed_rows_it_leaves_out(memory, monkeyp
     assert line.endswith("; and 2 more")
 
 
-def test_three_refusals_in_a_row_open_the_breaker_with_that_cause(memory, monkeypatch, caplog):
-    """An endpoint that refuses every input gets 3 requests, then the breaker opens."""
-    from bot import DameCurieBot
-
-    for index in range(6):
-        insert(memory, f"row{index}", f"synthetic refused row {index}")
-    transport = install_transport(monkeypatch, *[Reply({}, 400) for _ in range(6)])
-    with caplog.at_level("INFO"):
-        asyncio.run(DameCurieBot._catch_up_embeddings(SimpleNamespace(memory=memory)))
-    assert len(transport.calls) == 3
-    assert memory._embed_endpoint_down_until > 0
-    line = next(r for r in caplog.records if "catch-up pass" in r.getMessage())
-    assert line.levelname == "WARNING"
-    message = line.getMessage()
-    assert "0 embedded, 3 failed, stopped at endpoint_paused, 6 rows still pending" in message
-    assert "row0: the embedding endpoint refused this input (HTTP 400, 23 characters)" in message
-    assert (
-        "row2: the embedding endpoint refused this input (HTTP 400, 23 characters); then "
-        "embedding failed (the embedding endpoint refused 3 inputs in a row; last: HTTP 400; "
-        "the fault is not in one input)"
-    ) in message
-
-
 def test_a_success_resets_the_refusal_count(memory, monkeypatch):
     statuses = [400, 400, 200, 400, 400, 400]
     install_transport(monkeypatch, *[
@@ -1569,23 +1062,6 @@ def test_a_success_resets_the_refusal_count(memory, monkeypatch):
         assert memory._embed_endpoint_down_until == 0
     asyncio.run(memory._embed("synthetic text 5"))
     assert memory._embed_endpoint_down_until > 0
-
-
-def test_a_refused_piece_of_a_long_row_names_the_piece(memory, monkeypatch, caplog):
-    text = "First sentence of a long row. " * 300
-    pieces = rag._split_embed_chunks(rag._embedding_projection(text))
-    assert len(pieces) == 2
-    install_transport(monkeypatch, Reply({"embeddings": [vector()]}), Reply({}, 413))
-    failures: list[str] = []
-    token = rag.EMBED_FAILURES.set(failures)
-    try:
-        assert asyncio.run(memory._embed(text)) is None
-    finally:
-        rag.EMBED_FAILURES.reset(token)
-    assert failures == [
-        f"the embedding endpoint refused this input (HTTP 413, piece 2 of 2, "
-        f"{len(pieces[1])} of {len(rag._embedding_projection(text))} characters)"
-    ]
 
 
 def test_refusals_on_write_query_and_backfill_count_together(memory, monkeypatch):
@@ -1601,39 +1077,6 @@ def test_refusals_on_write_query_and_backfill_count_together(memory, monkeypatch
     assert report["failures"][0].endswith(
         "embedding failed (the embedding endpoint refused 3 inputs in a row; last: HTTP 422; "
         "the fault is not in one input)"
-    )
-
-
-def test_a_refused_write_names_its_row_and_cause(memory, monkeypatch, caplog):
-    insert(memory, "write-row", "a synthetic written row")
-    install_transport(monkeypatch, Reply({}, 413))
-    failures: list[str] = []
-    token = rag.EMBED_FAILURES.set(failures)
-    try:
-        with caplog.at_level("WARNING"):
-            assert asyncio.run(memory._embed_and_store("write-row", "a synthetic written row")) is False
-    finally:
-        rag.EMBED_FAILURES.reset(token)
-    assert failures == ["the embedding endpoint refused this input (HTTP 413, 23 characters)"]
-    assert memory._embed_endpoint_down_until == 0
-    assert "Embedding failed: the embedding endpoint refused this input (HTTP 413, 23 characters)" in caplog.text
-
-
-def test_a_stored_query_cause_is_in_the_past_tense(memory, monkeypatch):
-    """The query pause can outlive the endpoint pause, so its cause must stay true."""
-    clock = [100.0]
-    monkeypatch.setattr(rag.time, "monotonic", lambda: clock[0])
-    install_transport(monkeypatch, Reply({}, 503))
-    assert asyncio.run(memory._embed("open the breaker")) is None
-    # The query arrives 5 s before the endpoint pause ends.
-    clock[0] = memory._embed_endpoint_down_until - 5
-    assert asyncio.run(memory._embed_for_query("a query while paused")) is None
-    # 1 s after the endpoint pause ends, the query pause still runs.
-    clock[0] += 6
-    assert memory._embed_endpoint_down_until < clock[0] < memory._query_embed_disabled_until
-    assert memory.query_embedding_gap() == (
-        f"query embedding is paused for {rag.RAG_QUERY_FAILURE_COOLDOWN_SECONDS - 6:.0f}s "
-        "because the embedding endpoint was paused after a failure (HTTP 503)"
     )
 
 

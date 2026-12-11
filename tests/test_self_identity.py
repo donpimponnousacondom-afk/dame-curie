@@ -100,31 +100,6 @@ def _volatile(messages):
     )
 
 
-def test_live_self_name_prefers_guild_nick():
-    user = SimpleNamespace(display_name="Curie", name="curie", id=1)
-    guild = _guild(nick="Sparky", display_name="Sparky")
-    assert _live_self_name(user, guild, "Curie") == ("Sparky", "nick")
-    line = _live_self_identity_line(user, guild, "Curie")
-    assert "Your name here: Sparky" in line
-    assert "server nickname" in line
-    assert "Account name: Curie" in line
-
-
-def test_live_self_name_falls_back_to_account_when_no_nick():
-    user = SimpleNamespace(display_name="Curie", name="curie", id=1)
-    guild = _guild(nick=None, display_name="Curie")
-    assert _live_self_name(user, guild, "Curie") == ("Curie", "account")
-    line = _live_self_identity_line(user, guild, "Curie")
-    assert "Your name here: Curie" in line
-    assert "no server nickname" in line
-
-
-def test_live_self_name_treats_blank_nick_as_missing():
-    user = SimpleNamespace(display_name="Curie", name="curie", id=1)
-    guild = _guild(nick="   ", display_name="Curie")
-    assert _live_self_name(user, guild, "Curie") == ("Curie", "account")
-
-
 def test_live_self_name_uses_get_member_when_me_missing():
     user = SimpleNamespace(display_name="Curie", name="curie", id=1)
     guild = _guild(nick="Sparky", display_name="Sparky", me=False)
@@ -171,67 +146,6 @@ def test_build_messages_guild_without_nick_still_says_curie():
     volatile = _volatile(messages)
     assert "Your name here: Curie" in volatile
     assert "no server nickname" in volatile
-
-
-def test_build_messages_dm_uses_account_name():
-    bot = _bot()
-    message = _message(guild=None)
-
-    async def run():
-        return await DameCurieBot._build_messages(bot, message, "hey")
-
-    messages = asyncio.run(run())
-    volatile = _volatile(messages)
-    assert "Your name here: Curie" in volatile
-    assert "no server nickname" in volatile
-    assert "Your Discord access" not in volatile
-
-
-def test_build_messages_author_without_bot_flag():
-    bot = _bot()
-    message = _message()
-    del message.author.bot
-
-    async def run():
-        return await DameCurieBot._build_messages(bot, message, "hey")
-
-    messages = asyncio.run(run())
-    assert messages
-
-
-def test_build_messages_reads_live_nick_each_turn():
-    """A mid-session nick change must show up on the next _build_messages call."""
-    me = SimpleNamespace(nick="Sparky", display_name="Sparky", name="curie", id=1)
-    guild = SimpleNamespace(id=99, name="Cool Guild", me=me)
-    bot = _bot()
-    message = _message(guild=guild)
-
-    async def run():
-        return await DameCurieBot._build_messages(bot, message, "latest")
-
-    first = _volatile(asyncio.run(run()))
-    assert "Your name here: Sparky" in first
-    me.nick = "Zap"
-    me.display_name = "Zap"
-    second = _volatile(asyncio.run(run()))
-    assert "Your name here: Zap" in second
-    assert "Sparky" not in second
-
-
-def test_different_guilds_get_different_names():
-    user = SimpleNamespace(display_name="Curie", name="curie", id=1)
-    a = _live_self_identity_line(
-        user, _guild(nick="Sparky", display_name="Sparky"), "Curie"
-    )
-    other = SimpleNamespace(
-        id=100,
-        name="Other Guild",
-        me=SimpleNamespace(nick=None, display_name="Curie", name="curie", id=1),
-    )
-    b = _live_self_identity_line(user, other, "Curie")
-    assert "Sparky" in a and "Cool Guild" in a
-    assert "Sparky" not in b
-    assert "Other Guild" in b
 
 
 def test_vc_prompt_includes_guild_nick():

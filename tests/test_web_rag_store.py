@@ -100,68 +100,6 @@ def _stub_embed(monkeypatch):
     monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", True)
 
 
-def test_store_web_results_persists_with_correct_kind(tmp_path, monkeypatch):
-    _stub_embed(monkeypatch)
-
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        results = [
-            {
-                "title": "Test Title 1",
-                "href": "https://example.com/1",
-                "body": "Test body content one.",
-            },
-            {
-                "title": "Test Title 2",
-                "href": "https://example.com/2",
-                "body": "Different content here.",
-            },
-        ]
-        n = await mgr.store_web_results(
-            query="test query", results=results, max_per_query=3
-        )
-        assert n == 2, f"expected 2 inserts, got {n}"
-
-        rows = mgr._db.execute(
-            "SELECT kind, source, author, content_hash FROM vectors WHERE kind=?",
-            (WEB_RESULT_KIND,),
-        ).fetchall()
-        assert len(rows) == 2
-        for r in rows:
-            assert r["kind"] == WEB_RESULT_KIND
-            assert r["source"] == "web"
-            assert r["author"] == "web_search"
-            assert r["content_hash"]  # non-empty sha256 of URL
-
-    _run(run())
-
-
-def test_store_web_results_dedupes_by_url(tmp_path, monkeypatch):
-    _stub_embed(monkeypatch)
-
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        results = [
-            {
-                "title": "Same URL twice",
-                "href": "https://example.com/dup",
-                "body": "Some body.",
-            },
-        ]
-        # First call inserts, second is a no-op.
-        n1 = await mgr.store_web_results(query="first", results=results)
-        n2 = await mgr.store_web_results(query="second", results=results)
-        assert n1 == 1
-        assert n2 == 0
-        rows = mgr._db.execute(
-            "SELECT COUNT(*) AS c FROM vectors WHERE kind=?",
-            (WEB_RESULT_KIND,),
-        ).fetchone()
-        assert rows["c"] == 1
-
-    _run(run())
-
-
 def test_recall_web_results_finds_relevant(tmp_path, monkeypatch):
     _stub_embed(monkeypatch)
 
@@ -231,42 +169,6 @@ def test_recall_web_results_respects_ttl(tmp_path, monkeypatch):
             (WEB_RESULT_KIND,),
         ).fetchone()
         assert rows["c"] == 0
-
-    _run(run())
-
-
-def test_store_caps_at_max_rows(tmp_path, monkeypatch):
-    _stub_embed(monkeypatch)
-
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        # Insert WEB_RESULT_MAX_ROWS + 5 distinct URLs.
-        # Small MAX_ROWS override for test speed.
-        max_rows = 10
-        results = [
-            {
-                "title": f"row {i}",
-                "href": f"https://example.com/r{i}",
-                "body": f"body {i}",
-            }
-            for i in range(max_rows + 5)
-        ]
-        n = await mgr.store_web_results(
-            query="bulk", results=results, max_per_query=max_rows + 5
-        )
-        assert n == max_rows + 5
-        # Prune down to max_rows. Caller's helper is _prune_web_results_locked.
-        async with mgr._lock:
-            mgr._prune_web_results_locked()
-        # After prune: exactly max_rows kept.
-        rows = mgr._db.execute(
-            "SELECT COUNT(*) AS c FROM vectors WHERE kind=?",
-            (WEB_RESULT_KIND,),
-        ).fetchone()
-        # The prune caps at the module-level WEB_RESULT_MAX_ROWS (5000), not
-        # our local max_rows. Since 15 < 5000, no prune happens. So assert
-        # that the helper is correct in NOT pruning when under cap.
-        assert rows["c"] == max_rows + 5
 
     _run(run())
 

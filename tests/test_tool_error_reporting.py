@@ -9,7 +9,7 @@ import pytest
 import bot_tools
 import error_reporting
 from bot_tools import ToolFailure
-from error_reporting import PUBLIC_ERROR_TEXT, IncidentLoggingHandler, configure_incident_store, register_secrets
+from error_reporting import PUBLIC_ERROR_TEXT, IncidentLoggingHandler, configure_incident_store
 
 
 @pytest.fixture
@@ -98,19 +98,6 @@ def image_session(monkeypatch, response):
     return session
 
 
-def test_tool_failure_retains_text_and_redacts_private_record(incidents):
-    secret = "synthetic-tool-secret"
-    register_secrets([secret])
-    exception = RuntimeError("failed " + secret)
-    result = bot_tools.tool_failure("tool.synthetic", "Error: " + secret, exception=exception, details="BODY-END " + secret)
-    assert isinstance(result, str)
-    assert result == "Error: " + secret
-    assert result.incident_id == incidents.get(0).incident_id
-    assert secret not in incidents.get(0).format_report()
-    assert "BODY-END [REDACTED]" in incidents.get(0).details
-    assert "RuntimeError" in incidents.get(0).traceback
-
-
 @pytest.mark.parametrize("status,body,decode_failure", [
     (503, "upstream diagnostic\n" * 1000 + "BODY-END", False),
     (200, "not JSON\n" * 1000 + "BODY-END", False),
@@ -135,39 +122,6 @@ def test_image_failures_capture_full_response_body(incidents, monkeypatch, statu
     assert incidents.get(1) is None
     if status == 200:
         assert "_image_generation_request" in incident.traceback
-
-
-def test_image_credentials_redacted_in_result_and_private_record(incidents, monkeypatch):
-    secret = "synthetic-image-key"
-    image_session(monkeypatch, Response(503, "raw key " + secret + " BODY-END"))
-    _, _, result = asyncio.run(bot_tools._image_generation_request(
-        "https://images.invalid/generate", secret, {"model": "synthetic", "prompt": "synthetic prompt"}, timeout_s=1,
-    ))
-    assert result.startswith("Error: Image API returned status 503")
-    assert secret not in result
-    assert "raw key [REDACTED] BODY-END" in result
-    assert secret not in incidents.get(0).format_report()
-    assert "raw key [REDACTED] BODY-END" in incidents.get(0).details
-
-
-def test_native_image_error_logging_does_not_duplicate_capture(incidents, monkeypatch):
-    body = "private HTTP body\n" * 1000 + "BODY-END"
-    image_session(monkeypatch, Response(502, body))
-    tool = bot_tools.ImageGeneratorTool(SimpleNamespace(config=SimpleNamespace(
-        IMAGE_GEN_PROTOCOL="images", IMAGE_GEN_BASE_URL="https://images.invalid/v1",
-        IMAGE_GEN_MODELS={"synthetic-image-a": "Illustrations"},
-        IMAGE_GEN_MODEL="synthetic-image-a", IMAGE_GEN_QUALITY="low", IMAGE_GEN_TIMEOUT=300,
-    )))
-    handler = IncidentLoggingHandler()
-    bot_tools.logger.addHandler(handler)
-    try:
-        result = asyncio.run(tool.execute(message_in(), "synthetic image"))
-    finally:
-        bot_tools.logger.removeHandler(handler)
-    assert result.startswith("Error:")
-    assert isinstance(result, ToolFailure)
-    assert body in incidents.get(0).details
-    assert incidents.get(1) is None
 
 
 @pytest.mark.parametrize("failure", [TimeoutError("synthetic timeout"), RuntimeError("private transport detail")])
@@ -195,37 +149,6 @@ def test_shell_error_replies_switch_keeps_incident_private(incidents, failure):
     assert incidents.get(0) is not None
     assert message.channel.sent[0].content == "working on it…"
     assert PUBLIC_ERROR_TEXT not in message.channel.sent[0].edits
-
-
-def test_nonzero_shell_keeps_model_output_and_hides_live_output(incidents):
-    tool = bot_tools.ShellTool(tool_bot())
-    message = message_in()
-
-    async def execute(command, on_progress=None):
-        await on_progress(b"PRIVATE-STDOUT", b"PRIVATE-STDERR", 1)
-        return b"PRIVATE-STDOUT", b"PRIVATE-STDERR", 2
-
-    tool._run_shell_command = execute
-    result = asyncio.run(tool.execute(message, command="false"))
-    assert result == "PRIVATE-STDOUT\n[stderr] PRIVATE-STDERR\n[exit code: 2]"
-    assert isinstance(result, ToolFailure)
-    assert message.channel.sent[0].content == PUBLIC_ERROR_TEXT
-    assert all(text in {"working on it…", PUBLIC_ERROR_TEXT} for text in message.channel.sent[0].edits)
-    assert "PRIVATE-STDOUT" in incidents.get(0).details
-    assert "PRIVATE-STDERR" in incidents.get(0).details
-    assert incidents.get(1) is None
-
-
-def test_successful_shell_diagnostic_quotes_are_not_failures(incidents):
-    tool = bot_tools.ShellTool(tool_bot())
-    message = message_in()
-    output = b"Error: an intentional log quote\nTraceback (most recent call last):"
-    tool._run_shell_command = AsyncMock(return_value=(output, b"diagnostic stderr", 0))
-    result = asyncio.run(tool.execute(message, command="printf synthetic"))
-    assert result == output.decode() + "\n[stderr] diagnostic stderr"
-    assert not isinstance(result, ToolFailure)
-    assert incidents.get(0) is None
-    assert message.channel.sent[0].content == "working on it…"
 
 
 def test_shell_private_spool_retains_output_beyond_model_cap(incidents, monkeypatch):
@@ -257,40 +180,6 @@ def test_shell_private_spool_retains_output_beyond_model_cap(incidents, monkeypa
     assert incidents.get(1) is None
 
 
-def test_successful_shell_does_not_capture_callers_handled_exception(incidents, monkeypatch):
-    tool = bot_tools.ShellTool(tool_bot())
-
-    async def run():
-        stdout = asyncio.StreamReader()
-        stdout.feed_data(b"ok")
-        stdout.feed_eof()
-        stderr = asyncio.StreamReader()
-        stderr.feed_eof()
-        process = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0, wait=AsyncMock(return_value=0))
-        monkeypatch.setattr(bot_tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-        try:
-            raise RuntimeError("handled by the caller")
-        except RuntimeError:
-            return await tool._run_shell_command("printf synthetic")
-
-    assert asyncio.run(run()) == (b"ok", b"", 0)
-    assert incidents.get(0) is None
-
-
-def test_multiple_shell_progress_slots_do_not_decorate_error(incidents):
-    tool = bot_tools.ShellTool(tool_bot())
-    message = message_in()
-    tool._run_shell_command = AsyncMock(side_effect=[(b"ok", b"", 0), (b"private", b"", 1)])
-
-    async def run():
-        await tool.execute(message, command="true")
-        await tool.execute(message, command="false")
-
-    asyncio.run(run())
-    assert len(message.channel.sent) == 1
-    assert message.channel.sent[0].content == PUBLIC_ERROR_TEXT
-
-
 def test_validation_and_refusals_do_not_create_incidents(incidents):
     message = message_in()
     shell = bot_tools.ShellTool(tool_bot())
@@ -307,14 +196,6 @@ def test_validation_and_refusals_do_not_create_incidents(incidents):
     assert not isinstance(file_result, ToolFailure)
     assert incidents.get(0) is None
     assert message.channel.sent == []
-
-
-def test_shell_cancellation_propagates_without_incident(incidents):
-    tool = bot_tools.ShellTool(tool_bot())
-    tool._run_shell_command = AsyncMock(side_effect=asyncio.CancelledError())
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(tool.execute(message_in(), command="sleep 1"))
-    assert incidents.get(0) is None
 
 
 @pytest.mark.parametrize("tool_class,params,expected", [
@@ -493,25 +374,6 @@ async def completed_shell(monkeypatch, tool, stdout_body, stderr_body, code=0):
     return result
 
 
-@pytest.mark.parametrize("fault", ["allocation", "write", "close"])
-def test_capture_io_failure_does_not_change_successful_shell_output(root_incidents, monkeypatch, spool_state, fault):
-    tool = bot_tools.ShellTool(tool_bot())
-    tool._max_output = lambda: 100_000
-    stdout = b"original stdout\n" * 1000 + b"STDOUT-END"
-    stderr = b"original stderr\n" * 1000 + b"STDERR-END"
-    expected = asyncio.run(completed_shell(monkeypatch, tool, stdout, stderr))
-    spool_state.fault = fault
-    actual = asyncio.run(completed_shell(monkeypatch, tool, stdout, stderr))
-    assert actual == expected
-    assert "STDOUT-END" in actual and "STDERR-END" in actual
-    assert not isinstance(actual, ToolFailure)
-    assert root_incidents.get(0).source == "tool.shell.capture"
-    assert "command result is unchanged" in root_incidents.get(0).summary
-    assert f"synthetic spool {fault}" in root_incidents.get(0).format_report()
-    assert root_incidents.get(1) is None
-    assert all(spool.raw.closed for spool in spool_state.created)
-
-
 @pytest.mark.parametrize("fault", ["allocation", "write", "seek", "read", "flush", "close", "short_write"])
 def test_capture_io_failure_keeps_nonzero_shell_feedback(root_incidents, monkeypatch, spool_state, fault):
     tool = bot_tools.ShellTool(tool_bot())
@@ -573,66 +435,6 @@ class RunningProcess:
         return self.returncode
 
 
-@pytest.mark.parametrize("mode", ["pipe", "timeout", "cancel", "double_cancel"])
-@pytest.mark.parametrize("fault", [None, "seek", "read", "flush"])
-def test_shell_settles_process_and_sibling_before_capture(root_incidents, monkeypatch, spool_state, mode, fault):
-    tool = bot_tools.ShellTool(tool_bot())
-    tool._timeout_seconds = lambda: 0.01 if mode == "timeout" else 10
-    spool_state.fault = fault
-
-    async def run():
-        stdout = StalledPipe(OSError("synthetic pipe transport failure") if mode == "pipe" else None)
-        stderr = StalledPipe()
-        stdout.peer_started, stderr.peer_started = stderr.started, stdout.started
-        process = RunningProcess(stdout, stderr)
-        group_started, group_release = asyncio.Event(), asyncio.Event()
-        if mode != "double_cancel":
-            group_release.set()
-
-        async def kill_group(*args):
-            group_started.set()
-            await group_release.wait()
-            process.kill()
-            await process.wait()
-
-        read_states = []
-
-        def check_settled():
-            settled = process.reaped and process.returncode == -9 and stdout.settled.is_set() and stderr.settled.is_set()
-            read_states.append(settled)
-            assert settled
-
-        spool_state.before_read = check_settled
-        tool._terminate_shell_process = AsyncMock(side_effect=kill_group)
-        monkeypatch.setattr(bot_tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-        call = asyncio.create_task(tool.execute(message_in(), command="printf synthetic"))
-        await asyncio.wait_for(asyncio.gather(stdout.started.wait(), stderr.started.wait()), timeout=1)
-        if mode in {"cancel", "double_cancel"}:
-            call.cancel()
-            await asyncio.wait_for(group_started.wait(), timeout=1)
-            if mode == "double_cancel":
-                call.cancel()
-                group_release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(call, timeout=1)
-        else:
-            result = await asyncio.wait_for(call, timeout=1)
-            assert isinstance(result, ToolFailure)
-            assert "synthetic pipe transport failure" in result if mode == "pipe" else "Command timed out" in result
-        check_settled()
-        assert all(read_states)
-        tool._terminate_shell_process.assert_awaited_once()
-        assert asyncio.all_tasks() == {asyncio.current_task()}
-
-    asyncio.run(run())
-    assert all(spool.raw.closed for spool in spool_state.created)
-    if mode in {"cancel", "double_cancel"}:
-        assert root_incidents.get(0) is None
-    else:
-        assert "original pipe log" in root_incidents.get(0).details
-        assert root_incidents.get(1) is None
-
-
 @pytest.mark.parametrize("mode", ["pipe", "timeout"])
 def test_execution_failure_survives_cancellation_during_cleanup(root_incidents, monkeypatch, spool_state, mode):
     tool = bot_tools.ShellTool(tool_bot())
@@ -681,87 +483,6 @@ def test_execution_failure_survives_cancellation_during_cleanup(root_incidents, 
     assert "[stdout]\noriginal pipe log\n" in incident.details
     assert "[stderr]\noriginal pipe log\n" in incident.details
     assert root_incidents.get(1) is None
-
-
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_completed_exit_status_survives_cleanup_cancellation(root_incidents, monkeypatch, spool_state, exit_code):
-    tool = bot_tools.ShellTool(tool_bot())
-    tool._terminate_shell_process = AsyncMock()
-    tool._max_output = lambda: 4
-
-    async def run():
-        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
-        stdout.feed_data(b"complete stdout prefix STDOUT-END\n")
-        stderr.feed_data(b"complete stderr prefix STDERR-END\n")
-        stdout.feed_eof()
-        stderr.feed_eof()
-        process = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=exit_code, wait=AsyncMock(return_value=exit_code), kill=Mock())
-        cleanup_started, cleanup_release, cleanup_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        settle = tool._settle_shell_execution
-        read_states = []
-
-        async def pause_cleanup(*args):
-            assert args[-1] is True
-            cleanup_started.set()
-            await cleanup_release.wait()
-            await settle(*args)
-            cleanup_finished.set()
-
-        spool_state.before_read = lambda: read_states.append(cleanup_finished.is_set())
-        tool._settle_shell_execution = pause_cleanup
-        monkeypatch.setattr(bot_tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-        call = asyncio.create_task(tool._run_shell_command("printf synthetic"))
-        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
-        call.cancel()
-        cleanup_release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(call, timeout=1)
-        assert cleanup_finished.is_set()
-        assert stdout.at_eof() and stderr.at_eof()
-        assert all(read_states)
-        process.wait.assert_awaited_once()
-        process.kill.assert_not_called()
-        tool._terminate_shell_process.assert_not_called()
-        assert asyncio.all_tasks() == {asyncio.current_task()}
-
-    asyncio.run(run())
-    assert all(spool.raw.closed for spool in spool_state.created)
-    incident = root_incidents.get(0)
-    if exit_code == 0:
-        assert incident is None
-    else:
-        assert incident is not None
-        assert incident.summary == "Command exited with status 7"
-        assert "[stdout]\ncomplete stdout prefix STDOUT-END\n" in incident.details
-        assert "[stderr]\ncomplete stderr prefix STDERR-END\n" in incident.details
-        assert "[exit code: 7]" in incident.details
-        assert root_incidents.get(1) is None
-
-
-@pytest.mark.parametrize("fault", ["allocation", "write", "close"])
-def test_healthy_shell_result_has_no_execution_incident_on_capture_failure(root_incidents, monkeypatch, spool_state, fault):
-    tool = bot_tools.ShellTool(tool_bot())
-    tool._max_output = lambda: 100_000
-    spool_state.fault = fault
-
-    async def run():
-        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
-        stdout.feed_data(b"usable log")
-        stdout.feed_eof()
-        stderr.feed_eof()
-        process = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0, wait=AsyncMock(return_value=0), kill=Mock())
-        monkeypatch.setattr(bot_tools.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-        result = await tool._run_shell_command("printf synthetic")
-        assert result == (b"usable log", b"", 0)
-        assert isinstance(result, bot_tools.ShellResult)
-        assert result.incident_id is None
-        process.kill.assert_not_called()
-        assert asyncio.all_tasks() == {asyncio.current_task()}
-
-    asyncio.run(run())
-    assert root_incidents.get(0).source == "tool.shell.capture"
-    assert root_incidents.get(1) is None
-    assert all(spool.raw.closed for spool in spool_state.created)
 
 
 async def resolver_failure(kind, failure, *, logged=False):

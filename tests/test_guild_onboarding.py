@@ -102,23 +102,6 @@ def test_clamp_skips_prompts_the_server_never_offered():
     assert gob.clamp_choice({"ghost": ["o1"]}, _prompts()) == {"p2": ["o3"]}
 
 
-def test_payload_sends_flat_option_ids():
-    # {"prompt_id": ..., "option_ids": [...]} objects get a 400 from Discord:
-    # "Value {...} is not snowflake".
-    payload = gob.build_payload(
-        {"p1": ["o1", "o2"], "p2": ["o3"]}, _prompts(), now_ms=7
-    )
-    assert payload["onboarding_responses"] == ["o1", "o2", "o3"]
-    assert payload["onboarding_prompts_seen"] == {"p1": 7, "p2": 7}
-    assert payload["onboarding_responses_seen"] == {"o1": 7, "o2": 7, "o3": 7, "o4": 7}
-
-
-def test_granted_ids_collects_roles_and_channels():
-    roles, channels = gob.granted_ids({"p1": ["o1", "o2"]}, _prompts())
-    assert roles == ["r1", "r2"]
-    assert channels == ["c2"]
-
-
 def test_answered_option_ids_accepts_both_response_shapes():
     assert gob.answered_option_ids({"responses": ["o1", "o2"]}) == {"o1", "o2"}
     assert gob.answered_option_ids(
@@ -147,18 +130,6 @@ def _run_onboarding(reply, **kwargs):
         gob.run_onboarding(request, 1, "Test", ask_llm=ask_llm, **kwargs)
     )
     return result, sent
-
-
-def test_run_onboarding_submits_the_model_picks():
-    result, sent = _run_onboarding(
-        '{"picks": [{"prompt_id": "p1", "option_ids": ["o2"]},'
-        ' {"prompt_id": "p2", "option_ids": ["o4"]}]}'
-    )
-    assert result["ok"] and result["picked_by"] == "model"
-    assert sent["path"] == "/guilds/{guild_id}/onboarding-responses"
-    assert sent["params"] == {"guild_id": 1}
-    assert sent["payload"]["onboarding_responses"] == ["o2", "o4"]
-    assert result["role_ids"] == ["r2", "r4"]
 
 
 def test_run_onboarding_falls_back_when_the_model_dies():

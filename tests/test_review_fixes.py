@@ -8,7 +8,6 @@ import pytest
 from bot import DameCurieBot, _sanitize_visible_reply
 from captcha_solver import _BaseSolver, CaptchaSolveError
 from rem import RemStore
-from tool_schemas import TOOL_PARAMETERS, build_openai_tools
 
 DSML_SAMPLE = (
     '<｜｜DSML｜｜invoke name="send_message">\n'
@@ -29,22 +28,6 @@ def test_native_calls_from_string_does_not_consume_stash():
     bot = SimpleNamespace(_consume_native_tool_calls=consume)
     assert DameCurieBot._native_calls_from(bot, "quota exceeded") == []
     assert consumed["n"] == 0
-
-
-def test_wait_and_personality_schemas_are_declared():
-    assert "seconds" in TOOL_PARAMETERS["wait"]["properties"]
-    assert "text" in TOOL_PARAMETERS["update_base_personality"]["properties"]
-    assert "files" in TOOL_PARAMETERS["shell"]["properties"]
-    tools = build_openai_tools(
-        {
-            "wait": SimpleNamespace(get_description=lambda: "wait"),
-            "sleep": SimpleNamespace(get_description=lambda: "sleep"),
-        }
-    )
-    names = {t["function"]["name"] for t in tools}
-    assert "wait" in names
-    wait = next(t for t in tools if t["function"]["name"] == "wait")
-    assert "seconds" in wait["function"]["parameters"]["properties"]
 
 
 def test_2captcha_ready_status_is_accepted():

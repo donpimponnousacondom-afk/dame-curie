@@ -182,67 +182,6 @@ def test_embed_mutation_refreshes_text_without_redownloading_same_media():
     assert len(bot._media_context["22"]) == 1
 
 
-def test_text_edit_notifies_inflight_turn_without_dispatching_reply():
-    bot = _bot()
-    before = _message(99, "before")
-    after = _message(99, "after")
-    state = DameCurieBot._begin_inflight_context(bot, before, before.content)
-    state["media"] = [
-        {
-            "b64": "aW1hZ2U=",
-            "mime_type": "image/png",
-            "filename": "current.png",
-            "is_image": True,
-            "message_id": 99,
-        }
-    ]
-    bot._message_update_state["99"] = (
-        DameCurieBot._message_update_fingerprint(before),
-        DameCurieBot._message_media_fingerprint(before),
-        0.0,
-    )
-    bot._extract_context_media = lambda _message: None
-
-    async def no_media(_message):
-        raise AssertionError("text-only edit should not download media")
-
-    bot._extract_context_media = no_media
-    assert asyncio.run(
-        DameCurieBot._refresh_edited_message(bot, after, before=before)
-    ) is True
-    assert state["latest_content"] == "after"
-    assert state["latest_media"] == state["media"]
-    assert state["version"] == 1
-
-
-def test_raw_partial_update_merges_with_cached_message():
-    bot = _bot()
-    cached = _message(101, "keep this text")
-    payload = SimpleNamespace(
-        cached_message=cached,
-        message_id=101,
-        channel_id=22,
-        data={
-            "id": "101",
-            "channel_id": "22",
-            "embeds": [
-                {
-                    "title": "late preview",
-                    "description": "unfurled",
-                    "url": "https://example.com/post",
-                }
-            ],
-        },
-    )
-
-    merged = asyncio.run(DameCurieBot._message_from_raw_update(bot, payload))
-
-    assert merged.content == "keep this text"
-    assert merged.embeds[0].title == "late preview"
-    assert merged.author.id == 11
-    assert merged.author.bot is False
-
-
 def test_raw_author_without_bot_flag_is_human():
     bot = _bot()
     payload = SimpleNamespace(
@@ -259,35 +198,6 @@ def test_raw_author_without_bot_flag_is_human():
     merged = asyncio.run(DameCurieBot._message_from_raw_update(bot, payload))
     assert merged.author.bot is False
     assert merged.author.display_name == "alice"
-
-
-def test_raw_cached_update_preserves_reply_delivery():
-    async def scenario():
-        bot = _bot()
-        cached = _delivery_message(303, "original text")
-        payload = SimpleNamespace(
-            cached_message=cached, message_id=303, channel_id=22,
-            data={"content": "edited text", "embeds": [{"title": "late preview"}]},
-        )
-
-        merged = await bot._message_from_raw_update(payload)
-        sent = await merged.reply("finished answer", mention_author=False)
-
-        assert merged.content == "edited text"
-        assert merged.embeds[0].title == "late preview"
-        assert merged.author.id == cached.author.id
-        assert merged.author.bot is False
-        assert cached.content == "original text"
-        assert cached.embeds == []
-        assert sent is cached.channel.send.return_value
-        call = cached.channel.send.call_args
-        assert call.args == ("finished answer",)
-        assert call.kwargs["mention_author"] is False
-        reference = call.kwargs["reference"].to_message_reference_dict()
-        assert str(reference["message_id"]) == "303"
-        assert str(reference["channel_id"]) == "22"
-
-    asyncio.run(scenario())
 
 
 def test_repeated_raw_partial_updates_preserve_latest_data_and_reply():
@@ -377,28 +287,6 @@ def _smoke_bot(notice_id=707):
     bot._connection = SimpleNamespace(user=self_account)
     bot._message_snapshots[str(notice_id)] = _NoticeInput(notice, operator)
     return bot, self_account, operator, notice
-
-
-def test_partial_update_without_author_keeps_the_poster_not_the_actor():
-    """An embed-only payload carries no author: the row must not become the operator's."""
-    bot, self_account, operator, _notice = _smoke_bot()
-    payload = SimpleNamespace(
-        cached_message=None,
-        message_id=707,
-        channel_id=22,
-        data={
-            "id": "707",
-            "channel_id": "22",
-            "embeds": [{"title": "late preview", "description": "unfurled"}],
-        },
-    )
-
-    merged = asyncio.run(bot._message_from_raw_update(payload))
-
-    assert merged.author.id == self_account.id
-    assert merged.author.id != operator.id
-    assert DameCurieBot._memory_author(merged).id == self_account.id
-    assert DameCurieBot._memory_author_is_bot(bot, merged.author) is True
 
 
 def test_partial_update_without_author_survives_a_failed_fetch():

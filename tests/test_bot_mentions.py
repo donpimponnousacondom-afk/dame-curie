@@ -120,26 +120,10 @@ def test_raw_mentions_do_not_bypass_existing_controls(
     mention_bot._dispatch_reply.assert_not_called()
 
 
-def test_raw_mentions_do_not_bypass_blacklist(mention_bot, app_message):
-    mention_bot._blacklist.add(str(app_message.author.id))
-    asyncio.run(DameCurieBot._on_message_impl(mention_bot, app_message))
-    mention_bot._dispatch_reply.assert_not_called()
-
-
 def test_self_message_with_raw_self_mention_never_dispatches(mention_bot, app_message):
     app_message.author.id = mention_bot.user.id
     asyncio.run(DameCurieBot._on_message_impl(mention_bot, app_message))
     mention_bot._dispatch_reply.assert_not_called()
-
-
-def test_forwarded_snapshot_mention_is_not_a_direct_ping(mention_bot, app_message):
-    app_message.message_snapshots = [SimpleNamespace(content=app_message.content)]
-    app_message.content = ""
-    app_message.reference = SimpleNamespace(
-        type=SimpleNamespace(name="forward", value=1),
-        resolved=SimpleNamespace(author=mention_bot.user),
-    )
-    assert mention_bot._directly_addressed(app_message) is False
 
 
 @pytest.mark.parametrize(

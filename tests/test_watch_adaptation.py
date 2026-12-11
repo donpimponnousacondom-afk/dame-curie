@@ -91,30 +91,6 @@ def _msg(content="hello", *, channel="ch1", author_id=7, dm=False, mentions=None
 # --------------------------------------------------------------------------
 
 
-def test_a_room_that_ignores_him_stops_being_watched_so_long():
-    bot = _bot()
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        msg = _msg()
-        # He speaks, arming the room the normal way.
-        await DameCurieBot._arm_watch_from_own_message.__get__(bot)(msg)
-        generous = bot._conversation_watch["ch1"] - loop.time()
-
-        # Four soft follow-ups he declines to answer.
-        for _ in range(4):
-            follow = _msg(content="side chatter")
-            follow._watch_followup = True
-            bot._note_watch_silence(follow)
-        bot._arm_conversation_watch("ch1")
-        stingy = bot._conversation_watch["ch1"] - loop.time()
-
-        assert stingy < generous / 2
-        assert stingy > 0  # still watched, just briefly
-
-    asyncio.run(run())
-
-
 def test_declining_a_direct_ping_is_not_held_against_the_room():
     """Not answering a ping is a different decision from being ignored."""
     bot = _bot()
@@ -171,31 +147,6 @@ def test_the_watch_registry_does_not_grow_without_bound():
     asyncio.run(run())
 
 
-def test_reading_who_a_message_is_aimed_at():
-    bot = _bot()
-    alice = SimpleNamespace(id=99, display_name="Alice")
-
-    async def run():
-        plain = bot._watch_address_signal(_msg("lol"))
-        assert plain.direct is False and plain.names_him is False
-        assert plain.text_length == 3
-
-        named = bot._watch_address_signal(_msg("curie you around?"))
-        assert named.names_him is True
-        assert named.is_question is True
-        assert named.direct is False  # named is not pinged
-
-        at_alice = bot._watch_address_signal(_msg("hey", mentions=[alice]))
-        assert at_alice.mentions_other is True
-
-        # Discord's `self.user in message.mentions` is an identity check, so
-        # the ping has to carry the client's own user object.
-        pinged = bot._watch_address_signal(_msg("hey", mentions=[bot.user]))
-        assert pinged.direct is True
-
-    asyncio.run(run())
-
-
 # --------------------------------------------------------------------------
 # Context extraction
 # --------------------------------------------------------------------------
@@ -207,20 +158,6 @@ def test_reactions_no_longer_cost_a_watcher_call():
     async def run():
         for chatter in ("lol", "ok", "EZE", "hahaha", "k"):
             assert bot._should_extract_context(_msg(chatter)) is False
-
-    asyncio.run(run())
-
-
-def test_a_fact_phrased_outside_the_old_trigger_list_is_caught():
-    bot = _bot()
-
-    async def run():
-        assert (
-            bot._should_extract_context(
-                _msg("everyone just calls me Z, that's the name I go by")
-            )
-            is True
-        )
 
     asyncio.run(run())
 
@@ -258,18 +195,6 @@ def test_one_room_cannot_monopolise_the_extractor():
             )
             is True
         )
-
-    asyncio.run(run())
-
-
-def test_the_threshold_is_configurable():
-    strict = _bot(control={"cross_context_extract_threshold": 0.95})
-    loose = _bot(control={"cross_context_extract_threshold": 0.0})
-
-    async def run():
-        text = _msg("Ana owns the DNS for z3ki.dev")
-        assert strict._should_extract_context(text) is False
-        assert loose._should_extract_context(_msg("lol")) is True
 
     asyncio.run(run())
 

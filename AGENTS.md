@@ -51,7 +51,7 @@ Skills live in `.agents/skills/<name>/SKILL.md`. Any harness reads them there. R
 - Python 3.14 only. Never replace system Python or install into its package tree. Keep strict pins.
 - New tests are allowed and wanted. Each fix gets a regression test that fails on the old code.
 - Quality gate: `scripts/lint.sh` runs the dash check, `ruff check` on the whole tree and `ruff format --check` on added files. Do not reformat untouched code. Details: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-- Tests run only in the isolated container through `scripts/qa.sh`. No host application import. No live suite. `tests/test_streaming.py` and `tests/test_streaming_primary.py` stay excluded.
+- Tests run only in the isolated container through `scripts/qa.sh`. No host application import. No live suite.
 - Load `implement-tyranny` for new Python and `implement-sanity` for the diff review. No unrequested helpers, broad `except`, type escapes, guards or logging.
 
 ## Change flow

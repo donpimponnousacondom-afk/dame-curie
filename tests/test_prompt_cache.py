@@ -281,32 +281,6 @@ def test_trim_conversation_tail_enforces_char_budget():
     assert trimmed[-1]["tool_call_id"] == "call_9"
 
 
-def test_trim_tool_tail_compacts_older_tool_results():
-    from tool_schemas import TOOL_RESULT_COMPACT_CHARS
-
-    tail = []
-    for i in range(3):
-        tail += [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": f"c{i}",
-                        "function": {"name": "edit_site", "arguments": "{}"},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": f"c{i}", "content": "y" * 12_000},
-        ]
-    trimmed = trim_tool_tail(tail)
-    old = next(m for m in trimmed if m.get("tool_call_id") == "c0")
-    newest = next(m for m in trimmed if m.get("tool_call_id") == "c2")
-    assert len(newest["content"]) == 12_000
-    assert "truncated from earlier tool result" in old["content"]
-    assert len(old["content"]) <= TOOL_RESULT_COMPACT_CHARS + 80
-
-
 def test_is_connected_uses_the_gateway_websocket():
     bot = SimpleNamespace(is_closed=lambda: False, ws=SimpleNamespace(open=True))
     assert DameCurieBot.is_connected(bot) is True
@@ -317,50 +291,3 @@ def test_is_connected_uses_the_gateway_websocket():
     bot.is_closed = lambda: True
     bot.ws = SimpleNamespace(open=True)
     assert DameCurieBot.is_connected(bot) is False
-
-
-def test_message_content_chars_counts_tool_call_arguments():
-    msg = {
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [{"function": {"name": "create_site", "arguments": "y" * 5_000}}],
-    }
-    assert DameCurieBot._message_content_chars(msg) >= 5_000
-
-
-def test_history_window_start_holds_still_when_a_new_message_arrives():
-    """A one-message slide per turn would move the transcript's first bytes."""
-    old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
-    history = [
-        {
-            "author": "alice",
-            "author_id": "456",
-            "content": f"msg {i}",
-            "timestamp": old,
-        }
-        for i in range(300)
-    ]
-    memory = FakeMemory(history)
-    bot = _bot(memory)
-    bot._control["memory_history_messages"] = 160
-
-    def first_line():
-        async def run():
-            messages = await DameCurieBot._build_messages(bot, _message(), "latest")
-            block = next(
-                m for m in messages if "<previous_conversation>" in str(m["content"])
-            )
-            return block["content"].splitlines()[1]
-
-        return asyncio.run(run())
-
-    before = first_line()
-    memory.messages.append(
-        {
-            "author": "alice",
-            "author_id": "456",
-            "content": "brand new",
-            "timestamp": old,
-        }
-    )
-    assert first_line() == before

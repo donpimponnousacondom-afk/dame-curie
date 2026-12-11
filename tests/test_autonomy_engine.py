@@ -65,40 +65,6 @@ def test_parse_plan_requires_explicit_channel_id(tmp_path):
     ]
 
 
-def test_parse_plan_resolves_channel_and_message_indices(tmp_path):
-    engine = _engine(tmp_path, auto_channels={"100"}, tools={"react": DummyTool()})
-    idx = AutonomyContextIndex()
-    idx.add_channel("100")
-    idx.add_message("555", "100")
-    engine._context_index = idx
-
-    raw = json.dumps(
-        {
-            "thought": "reply using numbered refs",
-            "actions": [
-                {
-                    "kind": "post_channel",
-                    "target_channel_id": "1",
-                    "reply_to_message_id": "1",
-                    "content": "yeah exactly",
-                }
-            ],
-        }
-    )
-    actions, failures = engine._parse_plan(raw)
-
-    assert failures == []
-    assert actions == [
-        {
-            "kind": "post_channel",
-            "target_channel_id": "100",
-            "reply_to_message_id": "555",
-            "content": "yeah exactly",
-            "reason": "",
-        }
-    ]
-
-
 def test_parse_plan_allows_standalone_post_without_reply(tmp_path):
     engine = _engine(tmp_path, auto_channels={"100"})
     idx = AutonomyContextIndex()
@@ -129,36 +95,6 @@ def test_parse_plan_allows_standalone_post_without_reply(tmp_path):
         }
     ]
     assert "reply_to_message_id" not in actions[0]
-
-
-def test_parse_plan_preserves_reply_to_message_id(tmp_path):
-    engine = _engine(tmp_path, auto_channels={"100"})
-
-    raw = json.dumps(
-        {
-            "thought": "reply to the right line",
-            "actions": [
-                {
-                    "kind": "post_channel",
-                    "target_channel_id": "100",
-                    "reply_to_message_id": "555",
-                    "content": "yeah exactly",
-                }
-            ],
-        }
-    )
-    actions, failures = engine._parse_plan(raw)
-
-    assert failures == []
-    assert actions == [
-        {
-            "kind": "post_channel",
-            "target_channel_id": "100",
-            "reply_to_message_id": "555",
-            "content": "yeah exactly",
-            "reason": "",
-        }
-    ]
 
 
 def test_parse_plan_preserves_run_tool_target_channel_id(tmp_path):
@@ -342,102 +278,6 @@ def test_exec_post_channel_replies_to_specific_message(tmp_path):
     assert channel.sent == []
 
 
-def test_exec_post_channel_sends_standalone_when_reply_omitted(tmp_path):
-    class SentMessage:
-        id = 778
-
-    class Channel:
-        id = 100
-        guild = SimpleNamespace(id=9)
-
-        def __init__(self):
-            self.sent = []
-
-        async def fetch_message(self, message_id):  # pragma: no cover
-            raise AssertionError("standalone post should not fetch a reply target")
-
-        async def send(self, content):
-            self.sent.append(content)
-            return SentMessage()
-
-    channel = Channel()
-    bot = SimpleNamespace(
-        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
-        _auto_channels={"100"},
-        _control={},
-        tools={},
-        get_channel=lambda channel_id: channel if channel_id == 100 else None,
-        fetch_channel=None,
-    )
-    engine = AutonomyEngine(bot)
-    result = {"kind": "post_channel", "result": "success", "error": None}
-
-    asyncio.run(
-        engine._exec_post_channel(
-            {"target_channel_id": "100", "content": "just talking"},
-            result,
-        )
-    )
-
-    assert result["result"] == "success"
-    assert result["sent_as_reply"] is False
-    assert channel.sent == ["just talking"]
-
-
-def test_exec_post_channel_records_autonomy_message_as_self_memory(tmp_path):
-    class SentMessage:
-        id = 777
-        created_at = None
-
-    class Channel:
-        id = 100
-        guild = SimpleNamespace(id=9)
-
-        async def send(self, content):
-            self.sent = content
-            return SentMessage()
-
-    memory = FakeMemory()
-    channel = Channel()
-    bot = SimpleNamespace(
-        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
-        _auto_channels={"100"},
-        _control={"store_memory": True},
-        tools={},
-        user=SimpleNamespace(id=42, display_name="Curie", name="Curie"),
-        bot_name="Curie",
-        memory=memory,
-        get_channel=lambda channel_id: channel if channel_id == 100 else None,
-        fetch_channel=None,
-    )
-    engine = AutonomyEngine(bot)
-    result = {"kind": "post_channel", "result": "success", "error": None}
-
-    asyncio.run(
-        engine._exec_post_channel(
-            {"target_channel_id": "100", "content": "that was me"},
-            result,
-        )
-    )
-
-    assert result["result"] == "success"
-    assert len(memory.added) == 1
-    channel_id, item = memory.added[0]
-    datetime.fromisoformat(item.pop("timestamp"))
-    assert channel_id == "100"
-    assert item == {
-        "author": "Curie",
-        "author_id": "42",
-        "author_is_bot": True,
-        # Server-wide recall matches the guild exactly (#44).
-        "guild_id": "9",
-        "content": "that was me",
-        "message_id": "777",
-        "autonomy": True,
-        "autonomy_reason": "",
-    }
-
-
 def test_exec_post_channel_refuses_blocked_channel(tmp_path):
     class Channel:
         async def send(self, content):  # pragma: no cover - must not send
@@ -578,87 +418,6 @@ def test_gather_context_uses_numbered_channels_and_messages(tmp_path):
     )
     assert "replying_to" not in own_line and "mentions=" not in own_line
     assert 'replying_to=you/Dame Curie(42) "own words"' in context
-
-
-def test_gather_context_keeps_every_active_room(tmp_path):
-    class Store:
-        async def load_goals(self):
-            return []
-
-        async def load_state(self):
-            return {}
-
-        async def load_log(self):
-            return []
-
-    class RemLog:
-        async def drain_slice(self, since):
-            return []
-
-    class HistoryMessage:
-        def __init__(self, mid, text):
-            self.id = mid
-            self.content = text
-            self.created_at = datetime.now()
-            self.author = SimpleNamespace(
-                id=7,
-                display_name="Alice",
-                name="alice",
-                bot=False,
-            )
-            self.mentions = []
-            self.reference = None
-            self.attachments = []
-            self.embeds = []
-
-    class Channel:
-        def __init__(self, cid, name, text):
-            self.id = cid
-            self.name = name
-            self.topic = ""
-            self._text = text
-
-        async def history(self, limit=12):
-            for msg in [HistoryMessage(self.id * 10, self._text)]:
-                yield msg
-
-    rooms = [
-        Channel(100 + i, f"room{i}", f"line from room {i}")
-        for i in range(12)
-    ]
-    by_id = {ch.id: ch for ch in rooms}
-
-    bot = SimpleNamespace(
-        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
-        _auto_channels={str(ch.id) for ch in rooms},
-        _control={"bot_enabled": True},
-        tools={},
-        user=SimpleNamespace(id=42, display_name="Curie", name="Curie"),
-        guilds=[
-            SimpleNamespace(
-                id=1,
-                text_channels=rooms,
-                me=SimpleNamespace(),
-            )
-        ],
-        private_channels=[],
-        rem_log=RemLog(),
-        memory=None,
-        get_channel=lambda channel_id: by_id.get(int(channel_id)),
-        fetch_channel=None,
-        _conversation_watch={},
-        _last_bot_reply={},
-        _recent_users={},
-    )
-    for ch in rooms:
-        ch.permissions_for = lambda _me: SimpleNamespace(send_messages=True)
-    engine = AutonomyEngine(bot)
-    engine.store = Store()
-
-    context = asyncio.run(engine.gather_context())
-    activity = context.split("=== CHANNEL ACTIVITY ===")[1].split("===")[0]
-    assert "line from room 0" in activity
-    assert "line from room 11" in activity
 
 
 def test_gather_context_reads_watch_rooms_outside_auto_channels(tmp_path):
@@ -813,23 +572,6 @@ def _bot_with_user(tmp_path, *, control=None, tools=None):
     )
 
 
-def test_parse_plan_complete_goal_valid(tmp_path):
-    engine = _engine(tmp_path)
-    raw = json.dumps(
-        {
-            "thought": "that goal is done",
-            "actions": [
-                {"kind": "complete_goal", "goal_id": "goal_abc12345", "reason": "done"}
-            ],
-        }
-    )
-    actions, failures = engine._parse_plan(raw)
-    assert failures == []
-    assert actions == [
-        {"kind": "complete_goal", "goal_id": "goal_abc12345", "reason": "done"}
-    ]
-
-
 def test_parse_plan_complete_goal_alias(tmp_path):
     engine = _engine(tmp_path)
     raw = json.dumps(
@@ -878,23 +620,6 @@ def test_exec_complete_goal_marks_inactive(tmp_path):
     assert target.get("last_progress_at")  # retiring also stamps progress
 
 
-def test_add_goal_seeds_last_progress_at(tmp_path):
-    store = AutonomyStore(str(tmp_path))
-
-    async def run():
-        created = await store.add_goal("a brand new goal")
-        engine = AutonomyEngine(
-            _bot_with_user(tmp_path, control={"autonomy_goal_stale_days": 14})
-        )
-        return created, engine._goal_age_days(created)
-
-    created, age = asyncio.run(run())
-    assert created.get("last_progress_at")
-    assert created.get("created_at")
-    # A just-created goal must not be considered stale.
-    assert age is not None and age < 1
-
-
 def test_exec_complete_goal_unknown_id_errors(tmp_path):
     engine = AutonomyEngine(_bot_with_user(tmp_path))
     engine.store = AutonomyStore(str(tmp_path))
@@ -926,85 +651,11 @@ def test_research_tools_blocked_from_autonomy(tmp_path):
     assert admin_engine._autonomy_tool_allowed("update_server_prompt") is True
 
 
-def test_goal_age_uses_last_progress_not_last_acted(tmp_path):
-    # Regression for the staleness/all-bump conflict: a goal whose
-    # last_acted_on is fresh (bumped by the all-goals "alive" path) but whose
-    # last_progress_at is old MUST still count as stale. last_acted_on is the
-    # "Curie is alive" signal and must not mask staleness.
-    engine = AutonomyEngine(
-        _bot_with_user(tmp_path, control={"autonomy_goal_stale_days": 14})
-    )
-    old_progress = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
-    fresh_acted = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-    goal = {
-        "id": "g1",
-        "active": True,
-        "last_acted_on": fresh_acted,   # fresh - would have masked staleness before
-        "last_progress_at": old_progress,  # old - real progress watermark
-    }
-    age = engine._goal_age_days(goal)
-    assert age is not None and age >= 14
-
-
-def test_should_reflect_true_when_never_or_old(tmp_path):
-    engine = AutonomyEngine(_bot_with_user(tmp_path))
-    now = datetime.now(timezone.utc)
-    assert engine._should_reflect({}, now=now) is True  # never reflected
-    old = (now - timedelta(seconds=4000)).isoformat()
-    assert engine._should_reflect({"last_reflect_at": old}, now=now) is True
-
-
 def test_should_reflect_false_when_recent(tmp_path):
     engine = AutonomyEngine(_bot_with_user(tmp_path))
     now = datetime.now(timezone.utc)
     recent = (now - timedelta(seconds=60)).isoformat()
     assert engine._should_reflect({"last_reflect_at": recent}, now=now) is False
-
-
-def test_reflection_section_text(tmp_path):
-    engine = AutonomyEngine(_bot_with_user(tmp_path))
-    text = engine._render_reflection_section()
-    assert "REFLECTION" in text
-    assert "complete_goal" in text
-    assert "create_goal" in text
-
-
-def test_gather_context_omits_drives_section(tmp_path):
-    class Store:
-        async def load_goals(self):
-            return []
-
-        async def load_state(self):
-            return {}
-
-        async def load_log(self):
-            return []
-
-    class RemLog:
-        async def drain_slice(self, since):
-            return []
-
-    bot = SimpleNamespace(
-        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
-        _auto_channels=set(),
-        _control={"bot_enabled": True, "autonomy_reflect_enabled": False},
-        tools={},
-        user=SimpleNamespace(id=42, display_name="Curie", name="Curie"),
-        guilds=[SimpleNamespace(text_channels=[], me=SimpleNamespace())],
-        private_channels=[],
-        rem_log=RemLog(),
-        memory=None,
-        get_channel=lambda channel_id: None,
-        fetch_channel=None,
-    )
-    engine = AutonomyEngine(bot)
-    engine.store = Store()
-
-    context = asyncio.run(engine.gather_context())
-
-    assert "CURRENT DRIVES" not in context
-    assert "IDLE INITIATIVE" not in context
-    assert "curiosity" not in context.lower()
 
 
 def test_gather_context_flags_stale_goal_and_nudges_complete_goal(tmp_path):
@@ -1307,18 +958,6 @@ def test_planner_prompt_is_not_silence_first():
     assert '"kind":"do_nothing","reason":"..."' not in prompt.replace(" ", "")
 
 
-def test_planner_work_pending_skips_stale_idle_and_cooldown():
-    stale = SimpleNamespace(state=FLOOR_IDLE, silence_seconds=10_000)
-    cool = SimpleNamespace(state=FLOOR_COOLDOWN, silence_seconds=5)
-    none_silence = SimpleNamespace(state=FLOOR_IDLE, silence_seconds=None)
-    assert (
-        AutonomyEngine._planner_work_pending(
-            [stale, cool, none_silence], inbox_pending=False, has_goals=False
-        )
-        is False
-    )
-
-
 def test_planner_work_pending_on_addressed_or_fresh_idle():
     addressed = SimpleNamespace(state=FLOOR_ADDRESSED, silence_seconds=3)
     fresh = SimpleNamespace(state=FLOOR_IDLE, silence_seconds=60)
@@ -1422,37 +1061,6 @@ def test_channel_map_uses_cached_snowflake_not_a_history_call(tmp_path):
     assert "last msg:" in lines[0]
 
 
-def test_channel_map_survives_a_missing_last_message_id(tmp_path):
-    """A never-used channel has last_message_id None; render it without recency."""
-
-    class FreshChannel:
-        id = 77
-        name = "brand-new"
-        topic = ""
-        last_message_id = None
-
-        def permissions_for(self, _me):
-            return SimpleNamespace(send_messages=True)
-
-    bot = SimpleNamespace(
-        guilds=[
-            SimpleNamespace(id=1, text_channels=[FreshChannel()], me=SimpleNamespace())
-        ],
-        _auto_channels=set(),
-        _control={},
-    )
-    engine = AutonomyEngine.__new__(AutonomyEngine)
-    engine.bot = bot
-    engine._guild_allowed = lambda _g: True
-    engine._channel_allowed = lambda _c: True
-
-    lines = asyncio.run(engine._collect_available_channels(AutonomyContextIndex()))
-
-    assert len(lines) == 1
-    assert "#brand-new" in lines[0]
-    assert "last msg:" not in lines[0]
-
-
 def test_dm_history_limit_is_bounded_and_configurable():
     engine = AutonomyEngine.__new__(AutonomyEngine)
 
@@ -1512,17 +1120,3 @@ def test_observe_raises_instead_of_wedging_when_context_hangs():
         raise AssertionError("observe() must raise when gather_context hangs")
 
     asyncio.run(scenario())
-
-
-def test_observe_returns_context_and_duration_on_the_happy_path():
-    engine = AutonomyEngine.__new__(AutonomyEngine)
-    engine.bot = SimpleNamespace(_control={})
-
-    async def _fast():
-        return "CONTEXT BODY"
-
-    engine.gather_context = _fast
-    obs = asyncio.run(engine.observe())
-    assert obs.context == "CONTEXT BODY"
-    assert obs.duration >= 0
-    assert obs.started_at

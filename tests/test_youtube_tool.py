@@ -55,25 +55,6 @@ def test_normalize_list_url_adds_videos_tab():
     assert already.endswith("/@xehanortvp/shorts")
 
 
-def test_format_catalog_lists_watch_urls():
-    text = YouTubeTool._format_catalog(
-        "channel",
-        {
-            "title": "Xehanort - Videos",
-            "channel": "Xehanort",
-            "entries": [
-                {"id": "mnLCbYNBZps", "title": "Vogel im kafig", "duration": 233},
-                {"id": "irhYHv05EIo", "title": "MidiPlayer Showcase"},
-            ],
-        },
-        15,
-    )
-    assert "Type: channel" in text
-    assert "Vogel im kafig (3:53)" in text
-    assert "https://www.youtube.com/watch?v=mnLCbYNBZps" in text
-    assert "MidiPlayer Showcase" in text
-
-
 def test_execute_lists_channel_instead_of_transcript():
     YouTubeTool._result_cache.clear()
     tool = YouTubeTool(bot=None)

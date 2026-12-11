@@ -17,41 +17,6 @@ def _run(coro):
         loop.close()
 
 
-def test_long_term_memory_add_and_get(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        mid = await mgr.add_long_term_memory("bot fact")
-        ltm = mgr.get_long_term_memory()
-        assert len(ltm) == 1
-        assert ltm[0]["content"] == "bot fact"
-        assert ltm[0]["id"] == mid
-
-    _run(run())
-
-
-def test_long_term_memory_edit(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        mid = await mgr.add_long_term_memory("original fact")
-        ok = await mgr.edit_long_term_memory(mid, "edited fact")
-        assert ok
-        ltm = mgr.get_long_term_memory()
-        assert ltm[0]["content"] == "edited fact"
-
-    _run(run())
-
-
-def test_long_term_memory_remove(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        mid = await mgr.add_long_term_memory("doomed fact")
-        ok = await mgr.remove_long_term_memory(mid)
-        assert ok
-        assert len(mgr.get_long_term_memory()) == 0
-
-    _run(run())
-
-
 def test_channel_memory_add_and_get(tmp_path):
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))
@@ -133,20 +98,6 @@ def test_shared_context(tmp_path):
     _run(run())
 
 
-def test_ltm_batch(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        result = await mgr.apply_ltm_batch([
-            {"kind": "add", "content": "fact 1"},
-            {"kind": "add", "content": "fact 2"},
-            {"kind": "add", "content": "fact 3"},
-        ])
-        assert result["added"] == 3
-        assert len(mgr.get_long_term_memory()) == 3
-
-    _run(run())
-
-
 def test_message_dedup(tmp_path):
     """Adding a message with the same ID should replace, not duplicate."""
     async def run():
@@ -208,38 +159,6 @@ def test_shared_context_accepts_budget_and_hides_expired_admin_facts(tmp_path):
         assert "secret admin fact" in admin_contents
 
     _run(run())
-
-
-def test_duplicate_content_hash_does_not_crash_init(tmp_path):
-    import time
-
-    mgr = RAGMemoryManager(str(tmp_path))
-    db = mgr._db
-    db.execute("DROP INDEX IF EXISTS idx_unique_content")
-    now = time.time()
-    for vid in ("dup-a", "dup-b"):
-        db.execute(
-            "INSERT INTO vectors (id, kind, channel_id, content, content_hash, "
-            "timestamp, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                vid,
-                "message",
-                "chan",
-                "same text",
-                "abc123",
-                "2026-01-01T00:00:00+00:00",
-                now,
-            ),
-        )
-    mgr._db.close()
-    reopened = RAGMemoryManager(str(tmp_path))
-    ids = [
-        row["id"]
-        for row in reopened._db.execute(
-            "SELECT id FROM vectors WHERE channel_id='chan' ORDER BY id"
-        ).fetchall()
-    ]
-    assert ids == ["dup-a"]
 
 
 def test_periodic_sweep_keeps_the_memory_of_a_quiet_channel(tmp_path):

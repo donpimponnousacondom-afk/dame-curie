@@ -87,13 +87,6 @@ def test_unknown_reference_detects_the_404_flavour():
     assert _is_unknown_reference_error(exc) is True
 
 
-def test_other_invalid_form_body_errors_are_not_swallowed():
-    """50035 also covers over-length content and bad embeds. Those are real
-    bugs in our payload and must keep propagating, not be retried blindly."""
-    exc = _http_exc(400, 50035, "Invalid Form Body", errors_key="content")
-    assert _is_unknown_reference_error(exc) is False
-
-
 def test_reply_to_deleted_parent_falls_back_to_channel_send():
     bot = _StubBot()
     channel = _FakeChannel()

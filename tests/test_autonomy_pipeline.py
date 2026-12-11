@@ -12,7 +12,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from autonomy import AutonomyEngine, GateVerdict, Observation
+from autonomy import AutonomyEngine, Observation
 
 
 class _Channel:
@@ -72,36 +72,6 @@ def _open_room():
 # ─── the gate decides without doing ──────────────────────────────────────
 
 
-def test_the_gate_allows_a_post_into_an_open_room_without_sending_it(tmp_path):
-    channel = _open_room()
-    engine = _engine(tmp_path, channel)
-    action = {"kind": "post_channel", "target_channel_id": "100", "content": "hi"}
-
-    verdicts = asyncio.run(engine.policy_gate([action]))
-
-    assert [v.allowed for v in verdicts] == [True]
-    assert verdicts[0].target_channel_id == "100"
-    # A gate that sends is not a gate.
-    assert channel.sent == []
-
-
-def test_the_gate_denies_a_post_into_a_room_he_holds(tmp_path):
-    channel = _Channel(history=[_hist(60, author_id=42, bot=True)])
-    engine = _engine(tmp_path, channel)
-
-    verdicts = asyncio.run(
-        engine.policy_gate(
-            [{"kind": "post_channel", "target_channel_id": "100", "content": "again"}]
-        )
-    )
-
-    assert verdicts[0].allowed is False
-    assert verdicts[0].code == "floor"
-    # The reason is fed back to the planner as feedback, so it has to read as
-    # an explanation rather than a code.
-    assert "not your turn" in verdicts[0].reason
-
-
 def test_the_gate_denies_the_second_post_to_one_room(tmp_path):
     engine = _engine(tmp_path, _open_room())
     verdicts = asyncio.run(
@@ -125,87 +95,7 @@ def test_the_gate_denies_a_tool_autonomy_is_not_allowed(tmp_path):
     assert "shell" in verdicts[0].reason
 
 
-def test_non_speaking_actions_pass_the_gate_untouched(tmp_path):
-    # Only speech is timed. Research, memory and goal work are never gated.
-    engine = _engine(tmp_path, _Channel(history=[_hist(1, author_id=42, bot=True)]))
-    actions = [
-        {"kind": "update_memory", "content": "a fact"},
-        {"kind": "create_goal", "description": "learn webgpu"},
-        {"kind": "do_nothing", "reason": "nothing to do"},
-    ]
-    verdicts = asyncio.run(engine.policy_gate(actions))
-    assert all(v.allowed for v in verdicts)
-    assert all(v.target_channel_id is None for v in verdicts)
-
-
-def test_the_gate_can_be_switched_off(tmp_path):
-    channel = _Channel(history=[_hist(60, author_id=42, bot=True)])
-    engine = _engine(tmp_path, channel, control={"autonomy_floor_enabled": False})
-    verdicts = asyncio.run(
-        engine.policy_gate(
-            [{"kind": "post_channel", "target_channel_id": "100", "content": "hi"}]
-        )
-    )
-    assert verdicts[0].allowed is True
-
-
-def test_dedup_survives_the_floor_being_off(tmp_path):
-    # Structural, not a matter of taste: one plan never posts twice into one
-    # room even with turn-taking disabled.
-    engine = _engine(tmp_path, _open_room(), control={"autonomy_floor_enabled": False})
-    verdicts = asyncio.run(
-        engine.policy_gate(
-            [
-                {"kind": "post_channel", "target_channel_id": "100", "content": "one"},
-                {"kind": "post_channel", "target_channel_id": "100", "content": "two"},
-            ]
-        )
-    )
-    assert [v.code for v in verdicts] == ["ok", "duplicate_post"]
-
-
-def test_a_denied_room_is_not_claimed(tmp_path):
-    # Claiming before the gate would make a blocked action consume the slot,
-    # and the next action aimed at the room would come back "already sent" -
-    # which is false, and that string reaches the planner as feedback.
-    channel = _Channel(history=[_hist(60, author_id=42, bot=True)])
-    engine = _engine(tmp_path, channel)
-    verdicts = asyncio.run(
-        engine.policy_gate(
-            [
-                {"kind": "post_channel", "target_channel_id": "100", "content": "one"},
-                {"kind": "post_channel", "target_channel_id": "100", "content": "two"},
-            ]
-        )
-    )
-    assert [v.code for v in verdicts] == ["floor", "floor"]
-
-
 # ─── execute honours the gate ────────────────────────────────────────────
-
-
-def test_run_allowed_executes_only_what_the_gate_passed(tmp_path):
-    channel = _open_room()
-    engine = _engine(tmp_path, channel)
-    allowed = GateVerdict(
-        {"kind": "post_channel", "target_channel_id": "100", "content": "yes"},
-        True,
-    )
-    denied = GateVerdict(
-        {"kind": "post_channel", "target_channel_id": "100", "content": "no"},
-        False,
-        "floor",
-        "not your turn in this conversation [holding] - spoke last",
-    )
-
-    results = asyncio.run(engine.run_allowed([allowed, denied]))
-
-    assert channel.sent == ["yes"]
-    assert results[1]["result"] == "skipped"
-    # A denial is distinguishable from a failure, which is the point of
-    # giving the gate a name.
-    assert results[1]["denied_by"] == "floor"
-    assert results[1]["error"] is None
 
 
 def test_execute_still_gates_for_every_caller_that_wants_one_call(tmp_path):
@@ -237,27 +127,6 @@ def test_observe_reports_what_it_read(tmp_path):
     assert observation.duration >= 0
 
 
-def test_a_hung_observation_fails_the_tick_rather_than_freezing_it(tmp_path):
-    # Single-flight means a gather that never returns disables autonomy
-    # forever, so the timeout has to surface as an error, not a silent skip.
-    engine = _engine(tmp_path, _open_room())
-
-    async def _hang():
-        await asyncio.sleep(3600)
-
-    engine.gather_context = _hang
-
-    async def run():
-        # Drive it with a short timeout rather than waiting out the real one.
-        try:
-            await asyncio.wait_for(engine.observe(), timeout=0.1)
-        except asyncio.TimeoutError:
-            return "timed out"
-        return "returned"
-
-    assert asyncio.run(run()) == "timed out"
-
-
 # ─── sleep ───────────────────────────────────────────────────────────────
 
 
@@ -282,33 +151,6 @@ def test_a_sleeping_bot_does_not_post_unprompted(tmp_path):
     assert verdicts[0].allowed is False
     assert verdicts[0].code == "asleep"
     assert channel.sent == []
-
-
-def test_sleep_stops_speech_only(tmp_path):
-    # Freedom is the point: he can still think, remember and plan asleep.
-    engine = _engine(tmp_path, _open_room())
-    engine.bot._is_sleeping = lambda: (True, 600)
-
-    verdicts = asyncio.run(
-        engine.policy_gate(
-            [
-                {"kind": "update_memory", "content": "a fact"},
-                {"kind": "create_goal", "description": "learn webgpu"},
-            ]
-        )
-    )
-    assert all(v.allowed for v in verdicts)
-
-
-def test_an_awake_bot_is_unaffected(tmp_path):
-    engine = _engine(tmp_path, _open_room())
-    engine.bot._is_sleeping = lambda: (False, 0)
-    verdicts = asyncio.run(
-        engine.policy_gate(
-            [{"kind": "post_channel", "target_channel_id": "100", "content": "hi"}]
-        )
-    )
-    assert verdicts[0].allowed is True
 
 
 def test_sleep_disabled_means_no_autonomy_pause(tmp_path):

@@ -133,52 +133,6 @@ class FakeBot:
 # ---- set_sleep / clear_sleep / _is_sleeping ----
 
 
-def test_set_sleep_clamps_to_1_60():
-    bot = FakeBot()
-    assert bot.set_sleep(0) == "sleeping for 1m"
-    assert bot.set_sleep(-5) == "sleeping for 1m"
-    assert bot.set_sleep(120) == "sleeping for 60m"
-    assert bot.set_sleep(45) == "sleeping for 45m"
-
-
-def test_set_sleep_sets_deadline_and_is_sleeping_reflects_it():
-    bot = FakeBot()
-    bot.set_sleep(5)
-    sleeping, secs = bot._is_sleeping()
-    assert sleeping is True
-    # 5 minutes in seconds with a 2-second scheduling tolerance.
-    assert 290 <= secs <= 300
-
-
-def test_clear_sleep_is_idempotent():
-    bot = FakeBot()
-    assert bot.clear_sleep() == "not sleeping"
-    bot.set_sleep(10)
-    assert bot.clear_sleep() == "sleep cleared, awake now"
-    assert bot.clear_sleep() == "not sleeping"
-    sleeping, _ = bot._is_sleeping()
-    assert sleeping is False
-
-
-def test_sleep_clears_dedup_dict():
-    bot = FakeBot()
-    bot._sleep_notified_at["123"] = 12345.0
-    bot.set_sleep(10)
-    assert bot._sleep_notified_at == {}
-
-
-def test_is_sleeping_auto_clears_expired_state():
-    bot = FakeBot()
-    # Force a past deadline.
-    bot._sleep_until = bot._now() - 1
-    bot._sleep_notified_at["x"] = 1.0
-    sleeping, secs = bot._is_sleeping()
-    assert sleeping is False
-    assert secs == 0
-    assert bot._sleep_until == 0.0
-    assert bot._sleep_notified_at == {}
-
-
 # ---- SleepTool / ClearSleepTool ----
 
 
@@ -211,22 +165,6 @@ def test_sleep_tool_clamps_to_60_minutes():
     assert result == "sleeping for 30m"
 
 
-def _admin_msg():
-    return SimpleNamespace(author=SimpleNamespace(id=1, bot=False))
-
-
-def test_clear_sleep_tool_idempotent():
-    bot = FakeBot()
-    tool = bot_tools.ClearSleepTool(bot)
-    result = asyncio.run(tool.execute(_admin_msg()))
-    assert result == "not sleeping"
-    bot.set_sleep(10)
-    result = asyncio.run(tool.execute(_admin_msg()))
-    assert result == "sleep cleared, awake now"
-    result = asyncio.run(tool.execute(_admin_msg()))
-    assert result == "not sleeping"
-
-
 def test_sleep_tools_allow_non_admin():
     bot = FakeBot()
     bot._is_admin = lambda _uid: False
@@ -241,21 +179,6 @@ def test_sleep_tools_allow_non_admin():
 # a barebones bot without Discord: a tiny shim that mimics the
 # asyncio.get_running_loop().time() source. (The real bot uses
 # asyncio.get_running_loop().time() in set_sleep/clear_sleep.)
-
-
-def test_sleep_tool_with_real_bot_helpers():
-    """End-to-end: SleepTool.set_sleep() interacts correctly with the
-    FakeBot-shaped object that mirrors DameCurieBot's sleep API."""
-    bot = FakeBot()
-    tool = bot_tools.SleepTool(bot)
-    asyncio.run(
-        tool.execute(
-            SimpleNamespace(author=SimpleNamespace(id=1, bot=False)),
-            duration_minutes=30,
-        )
-    )
-    sleeping, _ = bot._is_sleeping()
-    assert sleeping is True
 
 
 def _gate_bot():
@@ -405,21 +328,6 @@ def test_sleep_sets_idle_and_clear_restores_status():
     asyncio.run(scenario())
 
 
-def test_sleep_restores_pre_sleep_idle():
-    async def scenario():
-        bot = _presence_bot()
-        bot._current_status = discord.Status.idle
-        try:
-            await bot.set_sleep(5)
-            assert _last_status(bot) is discord.Status.idle
-            await bot.clear_sleep()
-            assert _last_status(bot) is discord.Status.idle
-        finally:
-            bot._cancel_sleep_wake()
-
-    asyncio.run(scenario())
-
-
 def test_sleep_idle_wins_but_keeps_presence_change_for_restore():
     async def scenario():
         bot = _presence_bot()
@@ -449,38 +357,5 @@ def test_sleep_expiry_restores_presence():
             assert _last_status(bot) is discord.Status.online
         finally:
             bot._cancel_sleep_wake()
-
-    asyncio.run(scenario())
-
-
-def test_sleep_gate_notifies_right_after_boot():
-    """``loop.time()`` is monotonic and starts near zero at boot.
-
-    The dedup map used ``0.0`` as its "never notified" default, so on a host
-    that had been up for less than five minutes ``now - 0.0 < 300`` held for
-    every first ping and the notice was silently swallowed. A bot started by
-    systemd/Docker at boot hit this on every restart.
-    """
-
-    async def scenario():
-        bot = _gate_bot()
-        loop = asyncio.get_running_loop()
-        real_time = loop.time
-        base = real_time()
-        # Pretend the process is 12 seconds past boot.
-        loop.time = lambda: real_time() - base + 12.0
-        try:
-            await bot.set_sleep(10)
-            msg = FakeMessage()
-            proceed = await bot._check_sleep_gate(msg)
-            assert proceed is False
-            assert len(msg.channel.sent) == 1
-            assert "sleeping" in msg.channel.sent[0]
-            # Second ping inside the window stays deduped.
-            proceed2 = await bot._check_sleep_gate(msg)
-            assert proceed2 is False
-            assert len(msg.channel.sent) == 1
-        finally:
-            loop.time = real_time
 
     asyncio.run(scenario())

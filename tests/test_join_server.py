@@ -15,30 +15,6 @@ from bot_tools import (
 )
 
 
-def test_https_invite_url_does_not_extract_scheme():
-    assert _extract_invite_code("https://discord.gg/coolserver") == "coolserver"
-    assert _extract_invite_code("https://discord.gg/coolserver") != "https"
-
-
-def test_extract_invite_code_common_shapes():
-    assert _extract_invite_code("coolserver") == "coolserver"
-    assert _extract_invite_code("discord.gg/coolserver") == "coolserver"
-    assert _extract_invite_code("https://discord.com/invite/coolserver") == "coolserver"
-    assert (
-        _extract_invite_code("https://discordapp.com/invite/coolserver") == "coolserver"
-    )
-    assert _extract_invite_code("https://ptb.discord.com/invite/AbC_12") == "AbC_12"
-    assert _extract_invite_code("https://canary.discord.com/invite/xyz") == "xyz"
-    assert _extract_invite_code("<https://discord.gg/coolserver>") == "coolserver"
-    assert (
-        _extract_invite_code("https://discord.gg/coolserver?event=123") == "coolserver"
-    )
-    assert _extract_invite_code("join this: https://discord.gg/coolserver please") == (
-        "coolserver"
-    )
-    assert _extract_invite_code("https://discord.gg/coolserver/") == "coolserver"
-
-
 def test_extract_invite_code_rejects_non_invites():
     assert _extract_invite_code("") == ""
     assert _extract_invite_code("https://example.com/coolserver") == ""

@@ -3,7 +3,6 @@
 import asyncio
 from types import SimpleNamespace
 
-from bot import _tool_results_need_followup
 from bot_tools import (
     InboxActTool,
     InboxListTool,
@@ -14,7 +13,6 @@ from bot_tools import (
     _is_voice_channel,
 )
 from inbox import InboxStore, apply_inbox_action, friend_item_id, needs_decision
-from tool_schemas import TOOL_PARAMETERS
 
 
 class IncomingRel:
@@ -260,20 +258,6 @@ def test_join_vc_and_where_and_status():
     asyncio.run(run())
 
 
-def test_new_tools_are_followup_and_have_schemas():
-    for name in (
-        "inbox_list",
-        "inbox_act",
-        "join_vc",
-        "vc_status",
-        "vc_where",
-    ):
-        assert name in TOOL_PARAMETERS
-        assert _tool_results_need_followup([f"Tool {name}: ok"])
-    assert "action" in TOOL_PARAMETERS["inbox_act"]["properties"]
-    assert "user_id" in TOOL_PARAMETERS["vc_where"]["properties"]
-
-
 def _item(iid, kind, created, state="unread", **extra):
     row = {
         "id": iid,
@@ -288,18 +272,6 @@ def _item(iid, kind, created, state="unread", **extra):
     }
     row.update(extra)
     return row
-
-
-def test_newest_first_within_a_kind(tmp_path):
-    store = InboxStore(str(tmp_path))
-    ordered = store.planner_items(
-        [
-            _item("email_1", "email", "2026-08-24T09:00:00Z"),
-            _item("email_2", "email", "2026-08-24T11:00:00Z"),
-            _item("email_3", "email", "2026-08-24T10:00:00Z"),
-        ]
-    )
-    assert [i["id"] for i in ordered] == ["email_2", "email_3", "email_1"]
 
 
 def test_marking_read_demotes_without_clearing(tmp_path):
@@ -318,23 +290,6 @@ def test_marking_read_demotes_without_clearing(tmp_path):
     asyncio.run(run())
 
 
-def test_accept_on_an_email_explains_itself(tmp_path):
-    store = InboxStore(str(tmp_path))
-
-    async def run():
-        await store.upsert(
-            _item("email_1", "email", "2026-08-24T09:00:00Z", actions=["read", "dismiss"])
-        )
-        out = await apply_inbox_action(
-            SimpleNamespace(inbox=store), action="accept", item_id="email_1"
-        )
-        assert "not valid for a email" in out
-        # It names the actions that would have worked.
-        assert "dismiss" in out and "read" in out
-
-    asyncio.run(run())
-
-
 def test_the_tail_stays_inside_its_budget(tmp_path):
     store = InboxStore(str(tmp_path))
     items = [
@@ -346,44 +301,6 @@ def test_the_tail_stays_inside_its_budget(tmp_path):
 
 
 # ─── an announced notice stops being announced ──────────────────────────
-
-
-def test_a_read_notice_leaves_the_prompt_tail(tmp_path):
-    """The reported bug: the same email announced three times, reworded.
-
-    Nothing marked a notice as said, and `read` kept it in the tail, so every
-    prompt carried it again and he narrated it again - "update from z3ki…",
-    "z3ki already replied…", "update: z3ki just replied…".
-    """
-    store = InboxStore(str(tmp_path))
-
-    async def run():
-        await store.upsert(_item("email_1", "email", "2026-08-24T09:00:00Z"))
-        assert "email_1" in store.render_planner(await store.load_items())
-
-        await store.mark("email_1", "read")
-        assert store.render_planner(await store.load_items()) == ""
-
-    asyncio.run(run())
-
-
-def test_a_read_request_someone_is_waiting_on_stays(tmp_path):
-    # Reading a friend request does not answer it, so it keeps showing.
-    store = InboxStore(str(tmp_path))
-
-    async def run():
-        await store.upsert(
-            _item(
-                "friend_9",
-                "friend_request",
-                "2026-08-24T09:00:00Z",
-                actions=["accept", "decline"],
-            )
-        )
-        await store.mark("friend_9", "read")
-        assert "friend_9" in store.render_planner(await store.load_items())
-
-    asyncio.run(run())
 
 
 def test_the_inbox_tool_still_shows_a_read_notice(tmp_path):

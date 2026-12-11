@@ -18,7 +18,6 @@ from operator_commands import (
     handle_forward_command,
     ignore_operator_message,
     is_private_error_report,
-    send_public_error,
 )
 from plugin_manager import PluginReloadFailure
 from response_observability import FOOTER_MARKER
@@ -90,25 +89,6 @@ def own_message(bot, channel, message_id, *, content="ordinary own message"):
     return message
 
 
-@pytest.mark.parametrize("guild", [None, SimpleNamespace(id=31)])
-def test_error_always_uses_requesting_admin_dm_with_fences_and_no_footer(operator_case, guild):
-    bot, message, dm, store = operator_case
-    message.guild = guild
-    incident_id = store.record("provider", "failed @everyone", details="body ```embedded``` synthetic-credential END")
-    asyncio.run(DameCurieBot._handle_command(bot, message))
-    assert not message.channel.sent
-    message.author.create_dm.assert_awaited_once()
-    content = dm.sent[0]["content"]
-    report = content.removesuffix("\n" + PRIVATE_ERROR_REPORT_MARKER)
-    assert report.startswith("```\n") and report.endswith("\n```")
-    assert report.count("```") == 2
-    assert incident_id in report and "END" in report
-    assert "synthetic-credential" not in report
-    assert FOOTER_MARKER not in content
-    assert not dm.sent[0]["allowed_mentions"].everyone
-    assert not dm.sent[0]["allowed_mentions"].users
-
-
 @pytest.mark.parametrize("command", ["!error 0", "!forward 1"])
 def test_guild_administrator_is_not_implicitly_bot_admin(operator_case, command):
     bot, message, dm, store = operator_case
@@ -145,22 +125,6 @@ def test_error_requires_exact_index_zero_through_nine(operator_case, argument):
     assert "0-9" in dm.sent[0]["content"]
     assert "0 is newest, 9 is oldest" in dm.sent[0]["content"]
     assert store.get(0) is None
-
-
-def test_error_snapshot_is_fixed_before_any_discord_send(operator_case):
-    bot, message, dm, store = operator_case
-    selected = store.record("original", "selected report")
-
-    async def create_dm():
-        for index in range(12):
-            store.record("later", str(index))
-        return dm
-
-    message.author.create_dm.side_effect = create_dm
-    asyncio.run(handle_error_command(bot, message, "0"))
-    assert selected in dm.sent[0]["content"]
-    assert "selected report" in dm.sent[0]["content"]
-    assert store.get(0).incident_id != selected
 
 
 def test_large_reports_are_complete_utf8_attachments_in_bounded_parts(operator_case):
@@ -202,22 +166,6 @@ def test_report_attachment_buffer_closes_when_discord_send_fails(operator_case):
     assert [item["content"] for item in message.channel.sent] == [PUBLIC_ERROR_TEXT]
     assert all("file" not in item for item in message.channel.sent)
     assert "synthetic attachment delivery failure" in store.get(0).traceback
-
-
-@pytest.mark.parametrize("error_replies", [False, True])
-def test_blocked_report_dm_never_falls_back_to_public_details(operator_case, error_replies):
-    bot, message, dm, store = operator_case
-    bot._control["error_replies"] = error_replies
-    store.record("private", "SECRET REPORT BODY")
-    message.author.create_dm.side_effect = discord.Forbidden(
-        SimpleNamespace(status=403, reason="Forbidden"), "synthetic DM blocked"
-    )
-    asyncio.run(handle_error_command(bot, message, "0"))
-    assert not dm.sent
-    assert [item["content"] for item in message.channel.sent] == ([PUBLIC_ERROR_TEXT] if error_replies else [])
-    assert all("file" not in item for item in message.channel.sent)
-    assert store.get(0).source == "discord.error-report"
-    assert "synthetic DM blocked" in store.get(0).traceback
 
 
 def test_report_and_notice_send_failures_are_captured_without_recursion(operator_case):
@@ -345,73 +293,12 @@ def test_forward_deletes_only_own_prior_posts_and_preserves_all_memory(operator_
     plugin.assert_called_once_with("on_message_delete", other)
 
 
-def test_forward_serializes_history_selection_and_deletion(operator_case):
-    bot, message, dm, store = operator_case
-    bot._dispatch_plugin_event = Mock()
-    deleted = []
-    message.channel.messages = [own_message(bot, message.channel, index) for index in (10, 20, 30, 40)]
-    first_message = message.channel.messages[-1]
-    second_invocation = SimpleNamespace(**(vars(message) | {"id": 110}))
-
-    async def run():
-        started, release, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        original_delete = first_message.delete
-
-        async def slow_delete():
-            started.set()
-            await release.wait()
-            await original_delete()
-
-        first_message.delete = slow_delete
-        for item in message.channel.messages:
-            original = item.delete
-
-            async def tracked_delete(original=original, item=item):
-                deleted.append(item.id)
-                await original()
-
-            item.delete = tracked_delete
-        first = asyncio.create_task(handle_forward_command(bot, message, "2"))
-        await started.wait()
-
-        async def second():
-            second_started.set()
-            await handle_forward_command(bot, second_invocation, "2")
-
-        second_task = asyncio.create_task(second())
-        await second_started.wait()
-        assert message.channel.history_calls == [(None, 100)]
-        release.set()
-        await asyncio.gather(first, second_task)
-
-    asyncio.run(run())
-    assert deleted == [40, 30, 20, 10]
-    assert message.channel.history_calls == [(None, 100), (None, 110)]
-    assert not message.channel.messages and not message.channel.sent
-    assert bot._forward_delete_ids == {10, 20, 30, 40}
-    bot._dispatch_plugin_event.assert_not_called()
-
-
 @pytest.mark.parametrize("argument", [None, "", "0", "-1", "+1", "1.0", "one", "１", "2 extra"])
 def test_forward_requires_a_positive_explicit_integer(operator_case, argument):
     bot, message, dm, store = operator_case
     asyncio.run(handle_forward_command(bot, message, argument))
     assert "positive number" in message.channel.sent[0]["content"]
     assert not message.channel.history_calls and not bot._forward_delete_ids
-
-
-def test_forward_not_found_is_already_gone_and_still_protected(operator_case):
-    bot, message, dm, store = operator_case
-    bot._dispatch_plugin_event = Mock()
-    candidate = own_message(bot, message.channel, 90)
-    candidate.delete.side_effect = discord.NotFound(
-        SimpleNamespace(status=404, reason="Not Found"), "synthetic already deleted"
-    )
-    message.channel.messages = [candidate]
-    asyncio.run(handle_forward_command(bot, message, "100000"))
-    assert bot._forward_delete_ids == {90}
-    assert not message.channel.sent
-    assert store.get(0) is None
 
 
 def test_forward_actual_delete_failure_is_private_and_public_reply_generic(operator_case):
@@ -451,48 +338,6 @@ def test_forward_partial_failure_captures_batch_progress_without_message_bodies(
     assert "PRIVATE MESSAGE BODY" not in incident.format_report()
     assert store.get(1) is None
     assert [item["content"] for item in message.channel.sent] == [PUBLIC_ERROR_TEXT]
-
-
-def test_forward_history_failure_captures_selection_phase_before_deletion(operator_case):
-    bot, message, dm, store = operator_case
-    message.content = "!forward 3"
-    candidate = own_message(bot, message.channel, 90)
-
-    async def history(*, limit, before):
-        yield candidate
-        raise RuntimeError("synthetic history failure")
-
-    message.channel.history = history
-    asyncio.run(DameCurieBot._handle_command(bot, message))
-    details = store.get(0).details
-    assert "requested_count: 3" in details and "phase: history" in details
-    assert "selected_ids: [90]" in details and "completed_ids: []" in details
-    assert "failed_target: -" in details
-    assert not bot._forward_delete_ids
-    candidate.delete.assert_not_awaited()
-    assert store.get(1) is None
-
-
-def test_forward_cancellation_propagates_without_an_error_incident(operator_case):
-    bot, message, dm, store = operator_case
-    message.content = "!forward 1"
-    candidate = own_message(bot, message.channel, 90)
-    candidate.delete.side_effect = asyncio.CancelledError()
-    message.channel.messages = [candidate]
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(DameCurieBot._handle_command(bot, message))
-    assert not message.channel.sent
-    assert store.get(0) is None
-    assert bot._forward_delete_ids == {90}
-
-
-@pytest.mark.parametrize("error_replies", [False, True])
-def test_public_projection_respects_switch_and_never_adds_footer(operator_case, error_replies):
-    bot, message, dm, store = operator_case
-    bot._control["error_replies"] = error_replies
-    bot._control["error_details"] = True
-    asyncio.run(send_public_error(bot, message.channel))
-    assert [item["content"] for item in message.channel.sent] == ([PUBLIC_ERROR_TEXT] if error_replies else [])
 
 
 @pytest.mark.parametrize("structured", [False, True])

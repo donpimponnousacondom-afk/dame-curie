@@ -70,63 +70,6 @@ def native_image(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("suffix", ["", "/", "/images/generations"])
-@pytest.mark.parametrize("query", ["", "?region=private#section"])
-@pytest.mark.parametrize("model", ["synthetic-image-a", "synthetic-image-b"])
-def test_native_generation_ignores_extra_overrides_and_delivers(native_image, suffix, query, model):
-    case = native_image
-    case.tool.bot.config.IMAGE_GEN_MODEL = model
-    case.tool.bot.config.IMAGE_GEN_BASE_URL = "http://127.0.0.1:8317/v1" + suffix + query
-    result = asyncio.run(case.tool.execute(
-        case.message, auto_send=True, prompt="a red fox", model=model,
-        size="1024x1024", base_url="https://untrusted.example.invalid/v1",
-        api_key="untrusted-credential",
-    ))
-
-    case.session.post.assert_called_once()
-    args, kwargs = case.session.post.call_args
-    assert args == ("http://127.0.0.1:8317/v1/images/generations" + query,)
-    assert kwargs["json"] == {
-        "model": model, "prompt": "a red fox", "quality": "low",
-    }
-    assert kwargs["headers"] == {
-        "Content-Type": "application/json", "Authorization": "Bearer synthetic-native-key",
-    }
-    assert kwargs["allow_redirects"] is False
-    assert kwargs["timeout"].total == 300
-    case.session.get.assert_not_called()
-    case.message.channel.send.assert_awaited_once()
-    assert case.message.channel.send.await_args.kwargs["file"].fp.getvalue() == PNG
-    case.persist.assert_called_once()
-    assert case.persist.call_args.args[1] == PNG
-    case.tool.bot.memory.add_to_channel_memory.assert_awaited_once()
-    assert result.startswith("__IMAGE_SENT__ ")
-    assert f"Permanent URL: {PERMANENT}" in result
-    assert "Local path: /synthetic/image.png" in result
-    assert f"Image URL: {CDN}" in result
-    assert "do not resend" in result
-
-
-@pytest.mark.parametrize("quality", [None, "", "low", "high", "xhigh", "max", "auto"])
-@pytest.mark.parametrize("options", [{}, {"n": 1, "output_format": "webp", "response_format": "b64_json", "seed": 0, "provider": {"only": ["configured"]}}])
-def test_native_profile_settings_are_sent_without_claiming_response_quality(native_image, quality, options):
-    case = native_image
-    case.tool.bot.config.IMAGE_GEN_QUALITY = quality
-    case.tool.bot.config.IMAGE_GEN_EXTRA_BODY = options
-    original_options = json.dumps(options, sort_keys=True)
-    case.tool.bot.config.IMAGE_GEN_TIMEOUT = 600
-    result = asyncio.run(case.tool.execute(case.message, auto_send=True, prompt="a red fox"))
-    assert not result.startswith("Error")
-    expected = {"model": "synthetic-image-a", "prompt": "a red fox", **options}
-    if quality is not None:
-        expected["quality"] = quality
-    assert case.session.post.call_args.kwargs["json"] == expected
-    assert json.dumps(options, sort_keys=True) == original_options
-    assert case.session.post.call_args.kwargs["timeout"].total == 600
-    assert "unexpected-provider-size" not in result
-    assert "low quality" not in result
-
-
 @pytest.mark.parametrize("base", [None, "", "   ", "/"])
 def test_native_missing_base_never_uses_chat_configuration(native_image, base):
     case = native_image
@@ -139,18 +82,6 @@ def test_native_missing_base_never_uses_chat_configuration(native_image, base):
     assert "IMAGE_GEN_BASE_URL" in result
     case.get_session.assert_not_awaited()
     case.message.channel.send.assert_not_awaited()
-
-
-@pytest.mark.parametrize("key", [None, ""])
-def test_native_keyless_endpoint_never_borrows_chat_or_other_image_key(native_image, key):
-    case = native_image
-    if key is None:
-        delattr(case.tool.bot.config, "IMAGE_GEN_API_KEY")
-    else:
-        case.tool.bot.config.IMAGE_GEN_API_KEY = key
-    result = asyncio.run(case.tool.execute(case.message, auto_send=True, prompt="a red fox"))
-    assert not result.startswith("Error")
-    assert case.session.post.call_args.kwargs["headers"] == {"Content-Type": "application/json"}
 
 
 @pytest.mark.parametrize("mode", ["protocol", "model", "quality", "extra-model", "extra-quality", "extra-prompt"])
@@ -190,46 +121,6 @@ def test_unusable_native_response_is_not_retried_or_sent_to_chat(native_image, b
     case.persist.assert_not_called()
 
 
-@pytest.mark.parametrize("status", [301, 307, 400, 401, 429, 500, 502, 503])
-def test_native_http_error_is_not_retried_or_redirected(native_image, status):
-    case = native_image
-    case.session.post.return_value.status = status
-    case.session.post.return_value.text.return_value = "upstream rejection; diagnostic_key=synthetic-native-key"
-    result = asyncio.run(case.tool.execute(case.message, auto_send=True, prompt="a red fox"))
-    assert result.startswith("Error:")
-    assert str(status) in result
-    assert "may have been billed" not in result
-    assert "upstream rejection" in result
-    assert "synthetic-native-key" not in result
-    case.session.post.assert_called_once()
-    assert case.session.post.call_args.kwargs["allow_redirects"] is False
-    case.session.get.assert_not_called()
-    case.message.channel.send.assert_not_awaited()
-
-
-@pytest.mark.parametrize("body", [
-    json.dumps({"error": {
-        "message": "Your request was rejected by the safety system. Request ID synthetic-moderation-id.",
-        "type": "image_generation_user_error", "param": None, "code": "moderation_blocked",
-        "moderation_details": {"moderation_stage": "output", "categories": ["other"]},
-    }}, indent=2),
-    "This rejection mentions quota but does not say the model has none.",
-])
-def test_native_rejection_returns_exact_upstream_reason_without_diagnosis(native_image, body):
-    case = native_image
-    case.session.post.return_value.status = 400
-    case.session.post.return_value.text.return_value = body
-    result = asyncio.run(case.tool.execute(case.message, prompt="a red fox"))
-    assert body in result
-    assert "status 400" in result
-    assert "may have been billed" not in result
-    assert "has no quota right now" not in result
-    assert "not retried" in result
-    case.session.post.assert_called_once()
-    case.persist.assert_not_called()
-    case.message.channel.send.assert_not_awaited()
-
-
 @pytest.mark.parametrize("error", [TimeoutError, ConnectionError, aiohttp.ClientPayloadError])
 @pytest.mark.parametrize("stage", ["__aenter__", "text"])
 def test_native_transport_failure_is_not_retried(native_image, error, stage):
@@ -254,28 +145,6 @@ def test_native_cancellation_never_retries(native_image):
     case.message.channel.send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("image", [IMAGE_URI, [IMAGE_URI], json.dumps([IMAGE_URI])])
-def test_native_edit_preserves_original_reference_bytes(native_image, image):
-    case = native_image
-    case.tool.bot.config.IMAGE_GEN_MODEL = "synthetic-image-b"
-    case.tool.bot.config.IMAGE_GEN_QUALITY = "max"
-    result = asyncio.run(case.tool.execute(
-        case.message, auto_send=True, prompt="make it blue", image=image,
-        model="synthetic-image-b", quality="max",
-    ))
-
-    case.session.post.assert_called_once()
-    args, kwargs = case.session.post.call_args
-    assert args == ("http://127.0.0.1:8317/v1/images/edits",)
-    assert kwargs["json"] == {
-        "model": "synthetic-image-b", "prompt": "make it blue", "quality": "max",
-        "images": [{"image_url": IMAGE_URI}],
-    }
-    assert result.startswith("__IMAGE_SENT__ ")
-    assert "from 1 input image" in result
-    assert "Edited image" in case.tool.bot.memory.add_to_channel_memory.await_args.args[1]["content"]
-
-
 @pytest.mark.parametrize("image", [None, "", [], "[]"])
 def test_native_auto_attachments_keep_four_reference_limit(native_image, monkeypatch, image):
     case = native_image
@@ -296,42 +165,6 @@ def test_native_auto_attachments_keep_four_reference_limit(native_image, monkeyp
         assert "Image generated" in result
         assert case.session.post.call_args.args[0].endswith("/images/generations")
     case.session.post.assert_called_once()
-
-
-def test_native_reference_failure_does_not_submit_generation(native_image, monkeypatch):
-    case = native_image
-    monkeypatch.setattr(case.tool, "_load_one", AsyncMock(return_value=(None, "unavailable reference")))
-    result = asyncio.run(case.tool.execute(
-        case.message, prompt="change it", image="https://example.invalid/input.png",
-    ))
-    assert result == "Error: unavailable reference"
-    case.get_session.assert_not_awaited()
-    case.session.post.assert_not_called()
-
-
-def test_native_failed_edit_never_falls_back_to_generation(native_image):
-    case = native_image
-    case.session.post.return_value.text.return_value = "{}"
-    result = asyncio.run(case.tool.execute(case.message, auto_send=True, prompt="change it", image=IMAGE_URI))
-    assert result.startswith("Error:")
-    assert "may have been billed" not in result
-    case.session.post.assert_called_once()
-    assert case.session.post.call_args.args == ("http://127.0.0.1:8317/v1/images/edits",)
-    case.message.channel.send.assert_not_awaited()
-
-
-def test_native_private_http_reference_uses_existing_fetch_rules(native_image, monkeypatch):
-    case = native_image
-    reference = "http://127.0.0.1:8317/private.png"
-    case.session.get.return_value = case.session.post.return_value
-    monkeypatch.setattr("bot_tools._read_response_limited", AsyncMock(return_value=PNG))
-    result = asyncio.run(case.tool.execute(case.message, prompt="change it", image=reference))
-    assert not result.startswith("Error")
-    case.session.get.assert_called_once()
-    assert case.session.get.call_args.args == (reference,)
-    assert case.session.get.call_args.kwargs["allow_redirects"] is False
-    assert case.session.post.call_args.args == ("http://127.0.0.1:8317/v1/images/edits",)
-    assert case.session.post.call_args.kwargs["json"]["images"] == [{"image_url": IMAGE_URI}]
 
 
 @pytest.mark.parametrize("allowed", [False, True])

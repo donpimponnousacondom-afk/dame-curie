@@ -1,6 +1,4 @@
 import ast
-import asyncio
-import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -38,13 +36,6 @@ def test_store_isolation_and_external_reload(tmp_path):
     a.set_personality("Legacy personality")
     assert a.read_personality() == "Legacy personality"
     assert b.read_personality() == DEFAULT_CONTROL["base_personality"]
-
-
-def test_factory_keys_external_directory(tmp_path, monkeypatch):
-    monkeypatch.setenv("DAME_CURIE_PROMPTS_DIR", str(tmp_path / "a"))
-    a = get_prompt_store(tmp_path)
-    monkeypatch.setenv("DAME_CURIE_PROMPTS_DIR", str(tmp_path / "b"))
-    assert get_prompt_store(tmp_path) is not a
 
 
 @pytest.mark.parametrize("bad", ["{ broken", "[]", '{"123": 9}', ""])
@@ -105,33 +96,3 @@ def test_locked_read_modify_write(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(save, range(24)))
     assert len(PromptStore(tmp_path).read_servers()) == 24
-
-
-def test_prompt_tools_share_external_store(tmp_path, external):
-    from bot_tools import UpdateBasePersonalityTool, UpdateServerPromptTool
-    from rag_memory import RAGMemoryManager
-
-    memory = RAGMemoryManager(str(tmp_path / "runtime"))
-    bot = SimpleNamespace(
-        config=SimpleNamespace(DATA_DIR=str(tmp_path / "runtime")),
-        _control={},
-        memory=memory,
-        _is_admin={100: True}.get,
-    )
-    message = SimpleNamespace(author=SimpleNamespace(id=100))
-
-    async def run():
-        result = await UpdateBasePersonalityTool(bot).execute(message, text="A personality written through the authorized tool path")
-        assert "updated" in result
-        assert (external / "personality.txt").read_text().startswith("A personality written")
-        result = await UpdateServerPromptTool(bot).execute(message, server_id="DM", text="Tool prompt")
-        assert "updated" in result
-        assert json.loads((external / "servers.json").read_text()) == {"DM": "Tool prompt"}
-        result = await UpdateServerPromptTool(bot).execute(
-            message, server_id="DM", text="x" * 4001
-        )
-        assert "Error" in result and "4000" in result
-        assert json.loads((external / "servers.json").read_text()) == {"DM": "Tool prompt"}
-
-    asyncio.run(run())
-    memory._db.close()

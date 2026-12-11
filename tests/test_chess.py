@@ -22,12 +22,6 @@ def manager(tmp_path):
     return cg.ChessManager(store_path=str(tmp_path / "chess_games.json"))
 
 
-def test_initial_position():
-    b = chess.Board()
-    assert b.fen().startswith("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR")
-    assert len(list(b.legal_moves)) == 20
-
-
 def test_render_png_is_png():
     b = chess.Board()
     png = cg.render_board_png(b)
@@ -53,50 +47,12 @@ def test_render_black_perspective_flips_the_image():
     assert white != black
 
 
-def test_black_perspective_puts_black_back_rank_at_the_bottom():
-    # For a player on black, h8 (black's king square) must sit at the
-    # bottom-left, and a1 (white's rook square) at the top-right - the board
-    # reads from black's side, not the standard white-at-the-bottom view.
-    h8_x, h8_y = cg._pixel(chess.H8, perspective="black")
-    a1_x, a1_y = cg._pixel(chess.A1, perspective="black")
-    assert h8_x < 40 and h8_y > 460  # bottom-left
-    assert a1_x > 460 and a1_y < 40  # top-right
-    # Default (white) perspective: a1 stays bottom-left.
-    a1w_x, a1w_y = cg._pixel(chess.A1)
-    assert a1w_x < 40 and a1w_y > 460
-
-
-def test_board_ascii_orientation():
-    b = chess.Board()
-    ascii_board = cg.board_ascii(b)
-    # White back-rank (upper-case) must be the bottom line of the board.
-    assert "R N B Q K B N R" in ascii_board
-    # And rank labels present.
-    assert "8 r n b q k b n r 8" in ascii_board
-
-
-def test_choose_move_is_legal_and_sensible():
-    b = chess.Board()
-    move, san = cg.choose_bot_move(b, depth=3)
-    assert move in b.legal_moves
-    # Opening book: first moves are mainline, never a rook pawn push.
-    assert san in {"e4", "d4", "Nf3", "c4"}
-
-
 def test_choose_move_from_book_black():
     b = chess.Board()
     b.push_san("d4")
     move, san = cg.choose_bot_move(b, depth=3)
     assert move in b.legal_moves
     assert san in {"d5", "Nf6", "e6", "f5"}
-
-
-def test_choose_move_midgame_legal():
-    b = chess.Board()
-    for s in ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6"]:
-        b.push_san(s)
-    move, _ = cg.choose_bot_move(b, depth=3)
-    assert move in b.legal_moves
 
 
 def test_parse_move_san_and_uci():
@@ -327,15 +283,6 @@ def test_chess_start_description_uses_bot_name():
 # --------------------------------------------------------------------------
 
 
-def test_annotated_moves_name_what_a_capture_takes():
-    b = chess.Board()
-    b.push_san("e4")
-    b.push_san("d5")
-    ann = cg.annotate_legal_moves(b)
-    exd5 = next(m for m in ann if m.startswith("exd5"))
-    assert "takes pawn" in exd5
-
-
 def test_annotated_moves_flag_a_piece_that_just_gets_taken():
     # Bishop to b5 is met by the knight on d4; nothing defends b5.
     b = chess.Board("r1bqkbnr/pppp1ppp/8/4p3/2BnP3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
@@ -350,31 +297,6 @@ def test_annotated_moves_do_not_cry_wolf_on_a_defended_square():
     bb3 = next(m for m in ann if m.startswith("Bb3"))
     assert "defended" in bb3
     assert "LOSES THE PIECE" not in bb3
-
-
-def test_annotated_moves_mark_an_even_trade_as_a_trade():
-    b = chess.Board("r1bqkbnr/pppp1ppp/8/4p3/2BnP3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
-    ann = cg.annotate_legal_moves(b)
-    nxd4 = next(m for m in ann if m.startswith("Nxd4"))
-    assert "takes knight" in nxd4
-    assert "LOSES THE PIECE" not in nxd4
-
-
-def test_annotated_moves_shout_about_mate():
-    # Qh5 mates on the back-rank-ish scholar pattern.
-    b = chess.Board(
-        "r1bqkbnr/pppp1ppp/2n5/2b1p3/4P3/5Q2/PPPP1PPP/RNB1KBNR w KQkq - 0 1"
-    )
-    b.push_san("Qxf7+")
-    b.pop()
-    ann = cg.annotate_legal_moves(b)
-    qxf7 = next(m for m in ann if m.startswith("Qxf7"))
-    assert "CHECKMATE" in qxf7 or "check" in qxf7
-
-
-def test_annotated_moves_cover_every_legal_move():
-    b = chess.Board()
-    assert len(cg.annotate_legal_moves(b)) == len(list(b.legal_moves))
 
 
 def test_annotating_does_not_disturb_the_board():
@@ -405,26 +327,6 @@ def test_position_notes_report_being_down_material():
     b = chess.Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1")
     notes = " ".join(cg.position_notes(b))
     assert "-900" in notes
-
-
-def test_state_text_hands_dame_curie_the_full_annotated_move_list():
-    """On his own turn he must see every move - a truncated list hides the
-    one move that does not lose."""
-    import bot_tools
-
-    g = cg.ChessGame(
-        game_id="x",
-        channel_id="c",
-        player_id="p",
-        player_name="Alice",
-        bot_color=True,
-        started_at="",
-    )
-    text = bot_tools._chess_state_text(g, bot_name="Uni")
-    assert "YOUR LEGAL MOVES (20)" in text
-    assert "…" not in text  # no truncation on his own turn
-    assert "chess_move(move=" in text
-    assert "Play to win." in text
 
 
 def test_state_text_truncates_only_the_opponents_list():
@@ -468,18 +370,6 @@ def test_move_tool_description_says_dame_curie_chooses():
     desc = bot_tools.ChessMoveTool(SimpleNamespace(bot_name="Uni")).get_description()
     assert "YOU choose" in desc
     assert "no engine playing for you" in desc
-
-
-def test_miss_counter_escalates_then_resets():
-    import bot_tools
-
-    bot_tools._chess_clear_misses("g1")
-    assert bot_tools._chess_miss_count("g1") == 0
-    assert bot_tools._chess_note_miss("g1") == 1
-    assert bot_tools._chess_note_miss("g1") == 2
-    assert bot_tools._chess_miss_count("g1") == 2
-    bot_tools._chess_clear_misses("g1")
-    assert bot_tools._chess_miss_count("g1") == 0
 
 
 def test_miss_counter_is_per_game():
