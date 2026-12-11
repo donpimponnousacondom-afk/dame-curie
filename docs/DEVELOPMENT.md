@@ -31,8 +31,7 @@ Known pin conflict: `discord-ext-voice-recv==0.5.2a179` declares `discord-py` wh
 New tests are allowed and wanted. Each fix gets a regression test that fails on the old code. Tests run only in an isolated container. Never import the application or collect tests on the host.
 
 - `scripts/build_qa_image.sh <app-tag>` builds `dame-curie-qa:<app-tag>` from `docker/qa.Dockerfile`: the app image plus `docker/qa-requirements.lock` (pytest pins), `git`, `rsync` and `openssh-client`. Rebuild it when a lock file changes; otherwise tests run on stale libraries.
-- `QA_IMAGE=dame-curie-qa:<app-tag> scripts/qa.sh <tree-ish> <outfile> [pytest args]` runs the suite from a Git archive of `<tree-ish>` with network none, a read-only root, no private mounts and a synthetic environment. `QA_IMAGE` is required. The script excludes `tests/test_streaming.py` and `tests/test_streaming_primary.py`. It writes the pytest output and `exit=<rc>` to `<outfile>`. `<tree-ish>` is a commit or a tree. To test the staged index before a commit, pass `$(git write-tree)`.
-- Never run the historical live-provider version of `tests/test_tool_progress.py::test_streaming_tick_inserts_space_between_glued_deltas`; only its synthetic replacement is in the suite.
+- `QA_IMAGE=dame-curie-qa:<app-tag> scripts/qa.sh <tree-ish> <outfile> [pytest args]` runs the suite from a Git archive of `<tree-ish>` with network none, a read-only root, no private mounts and a synthetic environment. `QA_IMAGE` is required. It writes the pytest output and `exit=<rc>` to `<outfile>`. `<tree-ish>` is a commit or a tree. To test the staged index before a commit, pass `$(git write-tree)`.
 - Run a negative control: the new test fails on `main` and passes on the branch. Record both outputs in the PR.
 - `pytest.ini` sets `pythonpath = .`, `testpaths = tests` and ignores `DeprecationWarning`.
 

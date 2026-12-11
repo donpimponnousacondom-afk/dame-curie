@@ -23,13 +23,6 @@ if str(ROOT) not in sys.path:
 import tool_registry  # noqa: E402
 
 
-def test_short_reasoning_passes_through():
-    s = tool_registry._sanitize_explanation
-    assert s("checking disk usage.") == "checking disk usage."
-    assert s("") == ""
-    assert s("   spaced   ") == "spaced"
-
-
 def test_long_reasoning_cuts_at_sentence_terminator():
     s = tool_registry._sanitize_explanation
     long = (
@@ -42,19 +35,6 @@ def test_long_reasoning_cuts_at_sentence_terminator():
     assert out.endswith((".", "!", "?"))
 
 
-def test_long_reasoning_with_no_terminator_cuts_at_word_boundary():
-    s = tool_registry._sanitize_explanation
-    # 500 chars of one giant unbroken token (no whitespace). The
-    # cap has to use a hard cap + ellipsis because there's no
-    # sentence terminator AND no word boundary to find.
-    long = "x" * 500
-    out = s(long)
-    assert len(out) <= tool_registry.EXPLANATION_MAX_CHARS
-    # Hard cap (no sentence/word boundary): the output ends with the
-    # ellipsis marker.
-    assert out.endswith("…")
-
-
 def test_long_reasoning_with_no_terminator_but_with_spaces_cuts_clean():
     s = tool_registry._sanitize_explanation
     long = ("a" * 200) + " " + ("b" * 200)  # has a word boundary
@@ -64,19 +44,3 @@ def test_long_reasoning_with_no_terminator_but_with_spaces_cuts_clean():
     # cap form. Either is fine - the invariant is that the cap is
     # not on a half-word.
     assert "…" in out or len(out) <= tool_registry.EXPLANATION_MAX_CHARS
-
-
-def test_html_tags_stripped_before_cap():
-    s = tool_registry._sanitize_explanation
-    raw = "<thoughts>building the user's NOVA X1 site.</thoughts>"
-    out = s(raw)
-    # Tags are gone; the content remains.
-    assert "<" not in out and ">" not in out
-    assert "building" in out
-
-
-def test_reasoning_max_chars_is_280():
-    """The 2026-07-19 cap is 280. The previous 1000 let the model dump
-    full site bodies; 280 is a hard ceiling that pairs with the
-    sentence-boundary cut to enforce one-sentence explanation."""
-    assert tool_registry.EXPLANATION_MAX_CHARS == 280

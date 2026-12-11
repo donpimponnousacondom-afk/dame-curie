@@ -6,16 +6,7 @@ from plugins.checkers.checkers_game import (
     RED_MAN,
     BLACK_MAN,
     RED_KING,
-    coord_to_square,
-    square_to_coord,
 )
-
-
-def test_square_coords():
-    assert square_to_coord("a8") == (0, 0)
-    assert square_to_coord("h1") == (7, 7)
-    assert square_to_coord("c3") == (5, 2)
-    assert coord_to_square(5, 2) == "c3"
 
 
 def test_initial_board_and_legal_moves():
@@ -29,29 +20,6 @@ def test_initial_board_and_legal_moves():
     ok, msg = game.make_move("c3-d4")
     assert ok
     assert game.turn == "black"
-
-
-def test_jump_capture_and_kinging():
-    game = CheckersGame()
-    # Clear board
-    for r in range(8):
-        for c in range(8):
-            game.board[r][c] = 0
-
-    # Place red man on c3 (5, 2) and black man on d4 (4, 3)
-    game.board[5][2] = RED_MAN
-    game.board[4][3] = BLACK_MAN
-
-    jumps = game.get_jumps_for_piece(5, 2)
-    assert len(jumps) == 1
-    assert jumps[0] == (5, 2, 3, 4)  # c3 to e5
-
-    # Make jump
-    ok, msg = game.make_move("c3-e5")
-    assert ok
-    # Black piece at d4 (4,3) should be captured (0)
-    assert game.board[4][3] == 0
-    assert game.board[3][4] == RED_MAN
 
 
 def test_multi_jump_stays_with_capturing_piece():

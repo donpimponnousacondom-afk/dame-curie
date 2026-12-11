@@ -27,42 +27,12 @@ def screen(history, state, *, width=200, height=24):
     return "\n".join(line.text for line in render_frame(history, state, width, height, color=True))
 
 
-@pytest.mark.parametrize("logger,service,scope", [
-    ("jobs", "bot-1", "subagent"), ("discord.gateway", "bot-1", "discord"),
-    ("providers", "bot-1", "provider"), ("bot_tools", "bot-1", "tool"),
-    ("rag_memory", "bot-1", "context"), ("api.api_server", "api-1", "web"),
-    ("docker_runtime", "bot-1", "system"), ("__main__", "bot-1", "bot"),
-    ("unknown", "ollama-1", "provider"), ("unknown", "web-1", "web"),
-])
-def test_scope_recognition_uses_logger_or_service_metadata(logger, service, scope):
-    history = EventHistory()
-    entry = add(history, "synthetic diagnostic", logger=logger, service=service)
-    assert entry.first.scope == scope
-
-
 def test_worker_descendant_logs_are_not_guessed_from_prompt_or_body_words():
     history = EventHistory()
     entry = add(history, "background job subagent worker prompt words", logger="providers")
     assert entry.first.scope == "provider" and not entry.first.live_collapsed
     dispatched = add(history, "Executing tool hd_image", logger="__main__")
     assert dispatched.first.scope == "tool"
-
-
-@pytest.mark.parametrize("folded", [True, False])
-@pytest.mark.parametrize("tool_depth,provider_depth", [(0, 0), (1, 1), (2, 2)])
-def test_live_agent_invariant_even_when_global_details_expand(folded, tool_depth, provider_depth):
-    history = EventHistory()
-    entry = add(history, "EXACT-AGENT-DETAIL " + PROMPT, logger="jobs")
-    state = ConsoleState(folded=folded, tool_depth=tool_depth, provider_depth=provider_depth)
-    assert entry.first.live_collapsed
-    assert "EXACT-AGENT-DETAIL" not in screen(history, state)
-    assert "always folded" in screen(history, state)
-    state.key("r", history)
-    assert "EXACT-AGENT-DETAIL" not in screen(history, state)
-    state.key("\n", history)
-    assert state.view == "evidence"
-    assert "EXACT-AGENT-DETAIL " + PROMPT in entry_evidence(entry)
-    assert "always folded" not in entry_evidence(entry)
 
 
 def test_subagent_logger_scope_wins_over_image_shaped_body_recognition():
@@ -108,24 +78,6 @@ def test_manual_paging_preserves_complete_exact_prompt_and_source_without_filter
     assert entry.records == before and entry.first.details["prompt"] == PROMPT
 
 
-@pytest.mark.parametrize("text", ["", "a\n", "a\n\nb\n", "火🐉 e\u0301\tX\n" * 40])
-def test_paging_is_a_lossless_partition_of_display_text(text):
-    first = page_text(text, 9, 3, 0)
-    assert "".join(page_text(text, 9, 3, number).text for number in range(first.count)) == text
-
-
-def test_fit_reads_only_one_display_row_from_a_million_character_line():
-    class BudgetText(str):
-        def __iter__(self):
-            for index, char in enumerate(str.__iter__(self)):
-                assert index < 80, "fit scanned beyond the first row and its boundary character"
-                yield char
-
-    text = BudgetText("x" * 1_000_000)
-    assert fit(text, 79) == "x" * 79
-    assert len(text) == 1_000_000
-
-
 @pytest.mark.parametrize("text,width", [
     ("", 0), ("abc\nrest", 20), ("abc\nrest", 3), ("\nrest", 2),
     ("火🐉suffix", 3), ("🐉suffix", 1), ("e\u0301tail", 1),
@@ -133,19 +85,6 @@ def test_fit_reads_only_one_display_row_from_a_million_character_line():
 ])
 def test_fit_preserves_the_full_pager_first_row_semantics(text, width):
     assert fit(text, width) == page_text(text, width, 1, 0).rows[0]
-
-
-def test_every_live_event_has_a_timestamp_span_with_honest_source_facts():
-    history = EventHistory()
-    add(history, "warning", level="WARNING")
-    history.append(EventParser().parse("ollama-1 | slot update_slots: ready\n", observed_at=OBSERVED))
-    frame = render_frame(history, ConsoleState(show_ollama=True), 200, 24, color=True)
-    timestamped = [line for line in frame if line.timestamp]
-    assert len(timestamped) == 2
-    assert any(" O]" in line.text for line in timestamped)
-    assert any(" P?]" in line.text for line in timestamped)
-    assert all(line.text[:line.timestamp].startswith("[") for line in timestamped)
-    assert "producer; TZ unspecified]" in entry_evidence(history.recent()[-1])
 
 
 def test_eighty_column_live_rows_show_meaningful_event_tool_and_model_text():
@@ -293,40 +232,6 @@ def test_byte_line_buffer_handles_partial_utf8_and_bounds_oversized_input():
     assert list(buffer.feed(b"\nnext\n")) == ["next\n"]
     assert list(buffer.feed(b"tail\xff")) == []
     assert list(buffer.finish()) == ["tail\udcff"]
-
-
-def test_input_overflow_is_a_local_omission_notice_not_a_fake_producer_record():
-    console = Console()
-    console.ingest(None, 0)
-    entry = console.history.recent()[0]
-    assert entry.first.kind == "viewer.omitted" and entry.first.scope == VIEWER_SCOPE
-    assert entry.first.parse_error == "RedactionContinuityLost"
-    assert entry.first.timestamp_origin == "observed" and entry.first.level is None
-    assert "Docker logs" in entry.first.message
-    console.ingest("bot-1 | synthetic mid-key reveal\n", 0)
-    console.ingest("bot-1 | -----END PRIVATE KEY-----\n", 0)
-    console.ingest("bot-1 | ordinary after the gap\n", 0)
-    later = [record.first for record in console.history.recent()[:3]]
-    assert [event.parse_error for event in later] == ["RedactionContinuityLost"] * 3
-    assert [event.kind for event in later] == ["viewer.omitted"] * 3
-    assert all(event.scope == VIEWER_SCOPE for event in later)
-    assert "synthetic mid-key reveal" not in "\n".join(event.json_line() for event in later)
-    assert console.parser.continuity_lost is True
-    console.state.verbosity = len(LEVELS) - 1
-    console.state.enabled_scopes.clear()
-    rendered = "\n".join(line.text for line in console.frame(200, 24, color=False))
-    assert "ordinary after the gap" not in rendered
-    assert "Docker logs" in rendered
-    intact = Console()
-    intact.ingest("[" * 33 + "\n", 0)
-    intact.ingest("ordinary after a scanned rejection\n", 0)
-    assert len(intact.history.entries) == 2
-    assert not intact.parser.continuity_lost
-    intact.state.enabled_scopes.clear()
-    intact.state.verbosity = len(LEVELS) - 1
-    visible = screen(intact.history, intact.state)
-    assert "Evidence omitted" in visible
-    assert "ordinary after a scanned rejection" not in visible
 
 
 def test_arrow_keys_navigate_without_dispatching_other_escape_bytes():

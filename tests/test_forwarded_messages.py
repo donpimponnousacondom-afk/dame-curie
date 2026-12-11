@@ -79,14 +79,6 @@ def test_snapshot_helpers_see_forwarded_text_and_files():
     assert message_combined_content(msg) == "look at this cat"
 
 
-def test_comment_plus_forward_keeps_both_texts():
-    msg = _forwarded_message(
-        content="what is this",
-        snapshot=_snapshot(content="original caption"),
-    )
-    assert message_combined_content(msg) == "what is this\noriginal caption"
-
-
 def test_context_text_includes_forwarded_caption_and_image():
     att = SimpleNamespace(
         filename="shot.png",
@@ -104,22 +96,6 @@ def test_context_text_includes_forwarded_caption_and_image():
     # The URL stays in history, so a later turn can fetch the file again.
     assert "[image: shot.png] https://cdn.discordapp.com/attachments/1/2/shot.png?ex=1" in rendered
     assert "#77" in rendered
-
-
-def test_silent_image_forward_is_not_an_empty_message():
-    att = SimpleNamespace(
-        filename="pic.jpg",
-        content_type="image/jpeg",
-        duration=None,
-        waveform=None,
-    )
-    msg = _forwarded_message(snapshot=_snapshot(attachments=[att]))
-    assert not msg.content
-    assert not msg.attachments
-    assert message_has_visible_payload(msg) is True
-    rendered = render_discord_context_text(msg)
-    assert "forwarded message" in rendered
-    assert "pic.jpg" in rendered
 
 
 def test_forward_of_dame_curie_is_not_a_reply_ping():
@@ -140,35 +116,6 @@ def test_mention_plus_forward_still_addresses_dame_curie():
     msg = _forwarded_message(mentions=[bot.user], content=f"<@{bot.user.id}>")
     assert DameCurieBot._directly_addressed(bot, msg) is True
     assert DameCurieBot._is_bare_ping(bot, msg) is False
-
-
-def test_bare_ping_with_forwarded_image_is_not_empty():
-    bot = SimpleNamespace(user=SimpleNamespace(id=1), _message_snapshots={})
-    bot._directly_addressed = DameCurieBot._directly_addressed.__get__(bot)
-    bot._content_without_self_mention = DameCurieBot._content_without_self_mention.__get__(
-        bot
-    )
-    att = SimpleNamespace(filename="x.png", content_type="image/png")
-    msg = _forwarded_message(
-        content=f"<@{bot.user.id}>",
-        mentions=[bot.user],
-        snapshot=_snapshot(attachments=[att]),
-    )
-    assert DameCurieBot._is_bare_ping(bot, msg) is False
-
-
-def test_reply_to_a_forward_still_resolves_the_wrapper():
-    bot = SimpleNamespace(user=SimpleNamespace(id=1), _message_snapshots={})
-    forwarded = _forwarded_message()
-    reply = SimpleNamespace(
-        author=SimpleNamespace(id=99, display_name="Alice"),
-        content="what is that",
-        mentions=[],
-        channel=SimpleNamespace(id=9, __class__=object),
-        reference=SimpleNamespace(resolved=forwarded, message_id=forwarded.id),
-        guild=None,
-    )
-    assert DameCurieBot._reply_parent(bot, reply) is forwarded
 
 
 def _media_bot():

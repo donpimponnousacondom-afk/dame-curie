@@ -32,7 +32,6 @@
 !rag_maintenance.py
 !rem.py
 !rem_defaults.json
-!response_guard.py
 !response_observability.py
 !smoke_protocol.py
 !site_status.py

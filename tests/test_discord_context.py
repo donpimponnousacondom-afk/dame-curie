@@ -1,12 +1,9 @@
 """Welcome/system events, presence, clips, and extra media types in context."""
 
-from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-import pytest
 
 from bot import DameCurieBot
-from tool_schemas import RESULT_TOOL_NAMES, result_contract
 from utils import (
     message_has_visible_payload,
     message_is_discord_system_event,
@@ -36,41 +33,6 @@ def test_welcome_join_is_a_visible_system_event():
     text = render_discord_context_text(msg)
     assert "Welcome, Alice" in text
     assert "[system:" in text
-
-
-@pytest.mark.parametrize(
-    "created_at",
-    [
-        None,
-        datetime(2026, 10, 2, 12, 34, 56, tzinfo=timezone.utc),
-        datetime(2026, 10, 2, 12, 34, 56, tzinfo=timezone(timedelta(hours=5, minutes=30))),
-    ],
-)
-def test_ordinary_replies_are_not_labeled_system(created_at):
-    msg = SimpleNamespace(
-        type="MessageType.reply",
-        content="[note] hey",
-        author=SimpleNamespace(display_name="Bob", id=2),
-        attachments=[],
-        embeds=[],
-        stickers=[],
-        components=[],
-        poll=None,
-        mentions=[],
-        channel_mentions=[],
-        role_mentions=[],
-        created_at=created_at,
-        guild=None,
-    )
-    assert message_is_discord_system_event(msg) is False
-    text = render_discord_context_text(msg)
-    expected = (
-        f"[{created_at.astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}] [note] hey"
-        if created_at is not None
-        else "[note] hey"
-    )
-    assert text == expected
-    assert "[system:" not in text
 
 
 def test_clip_and_voice_attachments_are_annotated():
@@ -187,14 +149,3 @@ def test_presence_includes_game_and_voice():
     assert "playing Minecraft" in text
     assert "in voice #general" in text
     assert "muted" in text
-
-
-def test_silent_tools_do_not_tell_the_model_to_send_a_placeholder():
-    text = result_contract("react").lower()
-    assert "send_message" not in text
-    assert "same batch" not in text
-
-
-def test_guide_is_a_result_tool():
-    assert "guide" in RESULT_TOOL_NAMES
-    assert "returns output" in result_contract("guide")

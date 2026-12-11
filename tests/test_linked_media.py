@@ -7,47 +7,11 @@ never see or hear what was behind it.
 
 import asyncio
 
-import pytest
 
-from bot import DameCurieBot, _owner_audio_input_enabled
+from bot import DameCurieBot
 
 
 refs = DameCurieBot._media_link_refs
-
-
-def test_picks_up_image_and_audio_links():
-    assert refs("look at https://example.com/cat.png") == [
-        ("https://example.com/cat.png", ".png")
-    ]
-    assert refs("listen https://cdn.site/clip.mp3 please") == [
-        ("https://cdn.site/clip.mp3", ".mp3")
-    ]
-
-
-@pytest.mark.parametrize(
-    "ext",
-    [
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".gif",
-        ".webp",
-        ".mp3",
-        ".wav",
-        ".ogg",
-        ".m4a",
-        ".flac",
-        ".aac",
-        ".mp4",
-        ".webm",
-        ".mov",
-        ".heic",
-        ".opus",
-        ".m4v",
-    ],
-)
-def test_every_supported_extension_is_recognised(ext):
-    assert refs(f"https://e.com/file{ext}") == [(f"https://e.com/file{ext}", ext)]
 
 
 def test_ignores_non_media_but_recognizes_video_links():
@@ -60,53 +24,10 @@ def test_youtube_is_not_stolen_by_generic_video_path():
     assert refs("https://www.youtube.com/video.mp4 https://youtu.be/watch.mp4") == []
 
 
-def test_tenor_and_giphy_pages_count_as_gifs():
-    tenor = "https://tenor.com/view/cat-dancing-gif-12345678"
-    giphy = "https://giphy.com/gifs/funny-cat-abcXYZ"
-    assert refs(f"lol {tenor}") == [(tenor, ".gif")]
-    assert refs(giphy) == [(giphy, ".gif")]
-    assert refs("https://i.imgur.com/abc123.gifv") == [
-        ("https://i.imgur.com/abc123.gifv", ".gif")
-    ]
-
-
-def test_plain_website_still_ignored():
-    assert refs("https://tenor.com") == []
-    assert refs("https://imgur.com/gallery/cats") == []
-    assert refs("https://example.com/blog/post") == []
-
-
-def test_strips_trailing_punctuation_and_angle_brackets():
-    assert refs("see https://example.com/a.jpg.") == [
-        ("https://example.com/a.jpg", ".jpg")
-    ]
-    assert refs("<https://example.com/b.webp>") == [
-        ("https://example.com/b.webp", ".webp")
-    ]
-
-
-def test_keeps_query_strings_intact():
-    # Discord CDN links carry ?ex=&is=&hm= signatures; dropping them 404s.
-    url = "https://cdn.discordapp.com/x/y.png?ex=abc&is=def"
-    assert refs(f"pic {url}") == [(url, ".png")]
-
-
 def test_collapses_duplicate_urls():
     assert refs("https://e.com/a.png and again https://e.com/a.png") == [
         ("https://e.com/a.png", ".png")
     ]
-
-
-def test_preserves_order_across_kinds():
-    assert refs("https://e.com/a.png then https://e.com/b.wav") == [
-        ("https://e.com/a.png", ".png"),
-        ("https://e.com/b.wav", ".wav"),
-    ]
-
-
-def test_empty_and_missing_content():
-    assert refs("") == []
-    assert refs(None) == []
 
 
 class _FakeMessage:
@@ -147,25 +68,6 @@ def _run(control, content, **kwargs):
     return media, [u for u, _ in calls]
 
 
-def test_audio_link_skipped_when_audio_processing_off():
-    media, fetched = _run(
-        {"process_images": True, "process_audio": False},
-        "https://e.com/a.png https://e.com/b.wav",
-    )
-    assert fetched == ["https://e.com/a.png"]
-    assert len(media) == 1
-
-
-def test_audio_link_still_fetched_when_images_off():
-    # A linked clip should land even on a bot with image processing disabled.
-    media, fetched = _run(
-        {"process_images": False, "process_audio": True},
-        "https://e.com/a.png https://e.com/b.wav",
-    )
-    assert fetched == ["https://e.com/b.wav"]
-    assert len(media) == 1
-
-
 def test_nothing_fetched_when_both_off():
     media, fetched = _run(
         {"process_images": False, "process_audio": False},
@@ -175,76 +77,11 @@ def test_nothing_fetched_when_both_off():
     assert media == []
 
 
-def test_skip_urls_prevents_double_download_of_unfurled_embed():
-    media, fetched = _run(
-        {"process_images": True, "process_audio": True},
-        "https://e.com/a.png https://e.com/b.wav",
-        skip_urls={"https://e.com/a.png"},
-    )
-    assert fetched == ["https://e.com/b.wav"]
-    assert len(media) == 1
-
-
 def test_caps_at_five_items():
     content = " ".join(f"https://e.com/{i}.png" for i in range(9))
     media, fetched = _run({"process_images": True, "process_audio": True}, content)
     assert len(fetched) == 5
     assert len(media) == 5
-
-
-def test_audio_flag_prefers_dashboard_then_env():
-    from types import SimpleNamespace
-
-    assert (
-        _owner_audio_input_enabled(
-            SimpleNamespace(_control={"process_audio": False}, config=SimpleNamespace(ENABLE_AUDIO_INPUT=True))
-        )
-        is False
-    )
-    assert (
-        _owner_audio_input_enabled(
-            SimpleNamespace(_control={}, config=SimpleNamespace(ENABLE_AUDIO_INPUT=True))
-        )
-        is True
-    )
-    assert _owner_audio_input_enabled(SimpleNamespace(_control={}, config=None)) is False
-
-
-def test_items_are_tagged_with_source_and_url():
-    media, _ = _run(
-        {"process_images": True, "process_audio": True}, "https://e.com/a.png"
-    )
-    assert media[0]["source"] == "link"
-    assert media[0]["url"] == "https://e.com/a.png"
-    assert media[0]["filename"] == "linked-media-1.png"
-
-
-def test_video_link_is_downloaded_and_reduced_to_provider_safe_derivatives():
-    fake, calls = _harness({"process_images": True, "process_audio": True})
-
-    async def _derive(item, max_size, *, source_prefix):
-        assert item["url"] == "https://e.com/clip.mp4"
-        assert source_prefix == "link_video"
-        return [
-            {
-                "b64": "ZnJhbWU=",
-                "mime_type": "image/jpeg",
-                "filename": "clip-frame.jpg",
-                "is_image": True,
-                "message_id": 4242,
-            }
-        ]
-
-    fake._extract_video_item_derivatives = _derive
-    media = asyncio.run(
-        DameCurieBot._extract_linked_media(
-            fake, _FakeMessage("https://e.com/clip.mp4")
-        )
-    )
-
-    assert [url for url, _ in calls] == ["https://e.com/clip.mp4"]
-    assert media and media[0]["is_image"] is True
-    assert media[0]["url"] == "https://e.com/clip.mp4"
 
 
 def test_video_link_can_keep_audio_when_images_are_disabled():

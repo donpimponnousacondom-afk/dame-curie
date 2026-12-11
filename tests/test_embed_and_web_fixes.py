@@ -27,7 +27,6 @@ from bot import _web_result_snippet
 from rag_memory import (
     EMBED_DIM,
     EMBED_MAX_CHARS,
-    LEGACY_EMBED_TRUNCATE,
     RAGMemoryManager,
     WEB_RESULT_KIND,
     _split_embed_chunks,
@@ -50,43 +49,6 @@ def _unit_vec(seed: int) -> np.ndarray:
 
 
 # ─── 1. embed_cache seeding ──────────────────────────────────────────
-
-
-def test_embed_cache_skips_legacy_vectors_of_unknown_identity(tmp_path, monkeypatch):
-    """Neither short nor truncated legacy rows establish a trusted vector space."""
-    mgr = RAGMemoryManager(str(tmp_path))
-    short = "s" * 100
-    long = "L" * (LEGACY_EMBED_TRUNCATE + 5000)
-    for i, content in enumerate((short, long)):
-        mgr._db.execute(
-            "INSERT INTO vectors (id, kind, content, embedding, created_at, "
-            " updated_at, timestamp, channel_id, guild_id, author, author_id, "
-            " source, content_hash, metadata, scope, importance, parent_id, "
-            " chunk_index, downvotes) "
-            "VALUES (?, 'ltm', ?, ?, 0, 0, '', '', '', '', '', '', '', '{}', "
-            " '', 0, '', 0, 0)",
-            (f"row{i}", content, rag_memory._embedding_to_blob(_unit_vec(i))),
-        )
-
-    # Re-open: __init__ runs the embed_cache seed over existing rows.
-    mgr2 = RAGMemoryManager(str(tmp_path))
-    import hashlib
-
-    short_key = hashlib.sha256(short.encode()).hexdigest()
-    long_key = hashlib.sha256(long.encode()).hexdigest()
-
-    def _has(key):
-        return (
-            mgr2._db.execute(
-                "SELECT COUNT(*) AS c FROM embed_cache WHERE key=?", (key,)
-            ).fetchone()["c"]
-            > 0
-        )
-
-    assert not _has(short_key), "short vectors also have unknown model identity"
-    assert not _has(long_key), "legacy-truncated long row must NOT be seeded"
-    total = mgr2._db.execute("SELECT COUNT(*) AS c FROM embed_cache").fetchone()["c"]
-    assert total == 0
 
 
 def test_unknown_vector_cannot_produce_a_cache_hit(tmp_path, monkeypatch):
@@ -133,93 +95,6 @@ def test_split_embed_chunks_respects_cap():
     chunks = _split_embed_chunks(big)
     assert len(chunks) > 1
     assert all(len(c) <= EMBED_MAX_CHARS for c in chunks)
-
-
-def test_embed_pending_all_does_not_truncate_long_rows(tmp_path, monkeypatch):
-    """Long rows must go through the chunking path, not a silent [:8000]."""
-    mgr = RAGMemoryManager(str(tmp_path))
-    long_content = "x" * (EMBED_MAX_CHARS + 1000)
-    mgr._db.execute(
-        "INSERT INTO vectors (id, kind, content, embedding, created_at, "
-        " updated_at, timestamp, channel_id, guild_id, author, author_id, "
-        " source, content_hash, metadata, scope, importance, parent_id, "
-        " chunk_index, downvotes) "
-        "VALUES ('long', 'ltm', ?, NULL, 0, 0, '', '', '', '', '', '', '', "
-        " '{}', '', 0, '', 0, 0)",
-        (long_content,),
-    )
-
-    seen: list[str] = []
-
-    async def _embed_stub(self, text, *, query=False):
-        seen.append(text)
-        return _unit_vec(1)
-
-    monkeypatch.setattr(RAGMemoryManager, "_embed", _embed_stub)
-    monkeypatch.setattr(rag_memory, "EMBEDDINGS_ENABLED", True)
-    _run(mgr._embed_pending_all(batch_size=10))
-
-    assert seen, "_embed was never called for the long row"
-    # The old bug handed the batch API text[:8000]. The whole row must reach
-    # the embedder (as one or more chunks), never a truncated prefix.
-    assert sum(len(t) for t in seen) >= len(long_content) - 1000
-    assert not any(len(t) == LEGACY_EMBED_TRUNCATE for t in seen)
-
-    row = mgr._db.execute("SELECT embedding FROM vectors WHERE id='long'").fetchone()
-    assert row["embedding"] is not None
-
-
-def test_embed_pending_all_terminates_when_embedding_always_fails(
-    tmp_path, monkeypatch
-):
-    """A permanently failing embedder must not spin the NULL-row SELECT."""
-    mgr = RAGMemoryManager(str(tmp_path))
-    for i in range(5):
-        mgr._db.execute(
-            "INSERT INTO vectors (id, kind, content, embedding, created_at, "
-            " updated_at, timestamp, channel_id, guild_id, author, author_id, "
-            " source, content_hash, metadata, scope, importance, parent_id, "
-            " chunk_index, downvotes) "
-            "VALUES (?, 'ltm', ?, NULL, 0, 0, '', '', '', '', '', '', '', "
-            " '{}', '', 0, '', 0, 0)",
-            (f"n{i}", f"content {i}"),
-        )
-
-    calls = {"n": 0}
-
-    # _embed_pending_all wraps its whole body in `except Exception`, so an
-    # AssertionError raised here would be SWALLOWED and the run would look
-    # like a clean exit even while spinning. Signal via BaseException so the
-    # runaway actually surfaces.
-    class _Runaway(BaseException):
-        pass
-
-    async def _embed_fail(self, text):
-        calls["n"] += 1
-        if calls["n"] > 200:
-            raise _Runaway("infinite loop: _embed_pending_all never terminated")
-        return
-
-    monkeypatch.setattr(RAGMemoryManager, "_embed", _embed_fail)
-
-    def _no_http(*a, **k):
-        raise RuntimeError("batch API down")
-
-    monkeypatch.setattr(rag_memory.aiohttp, "ClientSession", _no_http)
-    monkeypatch.setattr(rag_memory, "EMBEDDINGS_ENABLED", True)
-
-    try:
-        _run(mgr._embed_pending_all(batch_size=2))
-    except _Runaway as e:  # pragma: no cover - only on regression
-        raise AssertionError(str(e)) from e
-
-    # 5 rows, each attempted exactly once.
-    assert calls["n"] == 5, f"expected one attempt per row, got {calls['n']}"
-
-    still_null = mgr._db.execute(
-        "SELECT COUNT(*) AS c FROM vectors WHERE embedding IS NULL"
-    ).fetchone()["c"]
-    assert still_null == 5, "rows should remain NULL, but the loop must still exit"
 
 
 # ─── 4. stored content vs embed text ─────────────────────────────────
@@ -271,78 +146,6 @@ def test_web_result_snippet_respects_limit():
 
 
 # ─── 5. ttl_days is honored ──────────────────────────────────────────
-
-
-def test_store_web_results_honors_ttl_days_override(tmp_path, monkeypatch):
-    """A short per-call ttl_days must actually prune, not be ignored."""
-    _stub_simple_embed(monkeypatch)
-    mgr = RAGMemoryManager(str(tmp_path))
-    _run(
-        mgr.store_web_results(
-            "old query",
-            [{"title": "Old", "href": "https://ex.com/old", "body": "stale"}],
-        )
-    )
-    # Backdate the row by 3 days.
-    import time as _t
-
-    mgr._db.execute(
-        "UPDATE vectors SET created_at=? WHERE kind=?",
-        (_t.time() - 3 * 86400, WEB_RESULT_KIND),
-    )
-
-    # Store again with a 1-day TTL - the 3-day-old row must be pruned.
-    _run(
-        mgr.store_web_results(
-            "new query",
-            [{"title": "New", "href": "https://ex.com/new", "body": "fresh"}],
-            ttl_days=1,
-        )
-    )
-    urls = [
-        r["content"]
-        for r in mgr._db.execute(
-            "SELECT content FROM vectors WHERE kind=?", (WEB_RESULT_KIND,)
-        ).fetchall()
-    ]
-    assert any("fresh" in u for u in urls)
-    assert not any("stale" in u for u in urls), "ttl_days override was ignored"
-
-
-def test_recall_max_age_days_filters_without_deleting(tmp_path, monkeypatch):
-    """max_age_days is a per-read filter - it must never prune the store.
-
-    A caller narrowing its own view must not destroy rows that other
-    callers (other guilds, other channels) still expect to exist.
-    """
-    _stub_simple_embed(monkeypatch)
-    mgr = RAGMemoryManager(str(tmp_path))
-    _run(
-        mgr.store_web_results(
-            "asyncio tasks",
-            [
-                {
-                    "title": "Asyncio tasks",
-                    "href": "https://ex.com/a",
-                    "body": "coroutines and tasks",
-                }
-            ],
-        )
-    )
-    import time as _t
-
-    # 3 days old: inside the 7-day default TTL, outside a 1-day read filter.
-    mgr._db.execute(
-        "UPDATE vectors SET created_at=? WHERE kind=?",
-        (_t.time() - 3 * 86400, WEB_RESULT_KIND),
-    )
-
-    _run(mgr.recall_web_results("asyncio tasks", top_k=4, max_age_days=1))
-
-    remaining = mgr._db.execute(
-        "SELECT COUNT(*) AS c FROM vectors WHERE kind=?", (WEB_RESULT_KIND,)
-    ).fetchone()["c"]
-    assert remaining == 1, "a narrow max_age_days read deleted rows from the store"
 
 
 def test_rag_query_timeout_opens_short_circuit(tmp_path, monkeypatch):

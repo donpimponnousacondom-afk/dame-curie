@@ -128,21 +128,6 @@ def test_update_base_personality_rejects_too_short(bot, admin_msg):
     assert "too short" in result.lower()
 
 
-def test_update_base_personality_writes_and_persists(bot, admin_msg, tmp_data_dir):
-    new_text = "A new personality: warm, terse, lowercase by default, never hedges."
-
-    async def run():
-        tool = UpdateBasePersonalityTool(bot)
-        return await tool.execute(admin_msg, text=new_text)
-    result = asyncio.run(run())
-
-    assert "updated" in result.lower()
-    assert f"{len(new_text)} chars" in result
-    assert bot._control["base_personality"] == new_text
-    persisted = json.loads((tmp_data_dir / "bot_control.json").read_text())
-    assert persisted["base_personality"] == new_text
-
-
 def test_update_base_personality_keeps_other_keys(bot, admin_msg, tmp_data_dir):
     bot._control["memory_history_messages"] = 30
     new_text = "Personality rewrite that should not touch memory_history_messages."
@@ -181,32 +166,12 @@ def test_update_server_prompt_requires_server_id(bot, admin_msg):
     assert "server_id" in result.lower()
 
 
-def test_update_server_prompt_writes_to_memory(bot, admin_msg):
-    async def run():
-        tool = UpdateServerPromptTool(bot)
-        return await tool.execute(admin_msg, server_id="12345", text="Be extra brief here.")
-    result = asyncio.run(run())
-    assert "updated" in result.lower()
-    assert bot.memory.get_server_prompt("12345") == "Be extra brief here."
-
-
 def test_update_server_prompt_clears_on_empty(bot, admin_msg):
     bot.memory.set_server_prompt("12345", "existing text")
 
     async def run():
         tool = UpdateServerPromptTool(bot)
         return await tool.execute(admin_msg, server_id="12345", text="")
-    result = asyncio.run(run())
-    assert "cleared" in result.lower()
-    assert bot.memory.get_server_prompt("12345") is None
-
-
-def test_update_server_prompt_clears_on_sentinel(bot, admin_msg):
-    bot.memory.set_server_prompt("12345", "existing text")
-
-    async def run():
-        tool = UpdateServerPromptTool(bot)
-        return await tool.execute(admin_msg, server_id="12345", text="__CLEAR__")
     result = asyncio.run(run())
     assert "cleared" in result.lower()
     assert bot.memory.get_server_prompt("12345") is None

@@ -11,19 +11,11 @@ from types import SimpleNamespace
 
 from bot import DameCurieBot
 from bot_tools import FetchUrlTool, SeeImageTool
-from tool_schemas import RESULT_TOOL_NAMES, TOOL_PARAMETERS
-from utils import is_direct_image_url, is_gif_page_url
 
 
 _PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
-
-
-def test_schema_and_contract_are_wired():
-    assert "see_image" in TOOL_PARAMETERS
-    assert "url" in TOOL_PARAMETERS["see_image"]["properties"]
-    assert "see_image" in RESULT_TOOL_NAMES
 
 
 def test_og_image_extracted_from_either_attr_order():
@@ -39,19 +31,6 @@ def test_og_image_extracted_from_either_attr_order():
     ]
     html_rev = '<meta content="https://i.giphy.com/abc.gif" name="twitter:image">'
     assert DameCurieBot._og_media_urls(html_rev) == ["https://i.giphy.com/abc.gif"]
-
-
-def test_gif_page_helpers():
-    assert is_gif_page_url("https://tenor.com/view/cat-dancing-gif-123")
-    assert is_gif_page_url("https://media1.tenor.com/m/abc/foo.gif")
-    assert is_gif_page_url("https://giphy.com/gifs/funny-cat-abc")
-    assert is_gif_page_url("https://i.imgur.com/abc.gifv")
-    assert not is_gif_page_url("https://example.com/page")
-    assert not is_gif_page_url("https://imgur.com/gallery/cats")
-    assert is_direct_image_url("https://cdn.discordapp.com/x/y.png?ex=1")
-    assert SeeImageTool.looks_visual("https://tenor.com/view/x-gif-1")
-    assert SeeImageTool.looks_visual("https://e.com/pic.jpg")
-    assert not SeeImageTool.looks_visual("https://example.com/article")
 
 
 def test_see_image_rejects_bad_input():

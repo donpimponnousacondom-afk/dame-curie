@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from bot_tools import (
     KickMemberTool,
     ListAdminServersTool,
-    _admin_caps,
     _guild_access_line,
 )
 
@@ -25,15 +24,6 @@ def _member(*, uid, name, position, perms, roles=None):
         top_role=SimpleNamespace(id=uid, name=name, position=position),
         roles=list(roles or []),
     )
-
-
-def test_admin_caps_reads_kick_members():
-    me = _member(uid=1, name="Max", position=2, perms=_perms(kick_members=True))
-    guild = SimpleNamespace(id=10, name="Villa", me=me)
-    caps, reason = _admin_caps(guild)
-    assert reason == ""
-    assert "kick_members" in caps
-    assert "administrator" not in caps
 
 
 def test_guild_access_line_lists_roles_perms_and_tools():

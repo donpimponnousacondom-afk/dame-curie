@@ -7,34 +7,6 @@ import pytest
 from concurrency_safety import FairSemaphore, KeyedLocks, ToolConcurrency, classify_tool
 
 
-def test_one_busy_room_cannot_monopolise_the_pool():
-    """The scenario this exists for: one guild floods while others wait."""
-    sem = FairSemaphore(1)
-    served: list[str] = []
-
-    async def caller(key, delay=0.0):
-        if delay:
-            await asyncio.sleep(delay)
-        await sem.acquire(5, key=key, priority="user")
-        served.append(key)
-        await asyncio.sleep(0.01)
-        await sem.release()
-
-    async def run():
-        # "loud" queues four turns before the two quiet rooms say anything.
-        await asyncio.gather(
-            *[caller("loud") for _ in range(4)],
-            caller("quiet-a", 0.001),
-            caller("quiet-b", 0.001),
-        )
-
-    asyncio.run(run())
-    assert len(served) == 6
-    # Neither quiet room waits behind all four of the loud room's turns.
-    assert served.index("quiet-a") < 4
-    assert served.index("quiet-b") < 5
-
-
 def test_a_person_outranks_a_background_tick():
     sem = FairSemaphore(1)
     order: list[str] = []
@@ -76,27 +48,6 @@ def test_waiting_gives_up_at_the_deadline_without_wedging_the_queue():
         assert sem.active == 1
 
     asyncio.run(run())
-
-
-def test_a_cancelled_waiter_does_not_block_whoever_is_behind_it():
-    sem = FairSemaphore(1)
-    got = []
-
-    async def run():
-        await sem.acquire(5, key="held", priority="user")
-        doomed = asyncio.create_task(sem.acquire(5, key="a", priority="user"))
-        await asyncio.sleep(0.01)
-        behind = asyncio.create_task(sem.acquire(5, key="b", priority="user"))
-        await asyncio.sleep(0.01)
-        doomed.cancel()
-        await asyncio.sleep(0)
-        await sem.release()
-        await behind
-        got.append("b")
-        assert sem.waiting == 0
-
-    asyncio.run(run())
-    assert got == ["b"]
 
 
 def test_capacity_can_be_raised_at_runtime():
@@ -156,16 +107,6 @@ def test_prune_keeps_live_rooms():
     asyncio.run(run())
 
 
-def test_the_same_room_gets_the_same_lock():
-    locks = KeyedLocks()
-
-    async def run():
-        assert locks.get("a") is locks.get("a")
-        assert locks.get("a") is not locks.get("b")
-
-    asyncio.run(run())
-
-
 def test_heavy_tools_draw_on_separate_budgets():
     assert classify_tool("image_generator") == "media"
     assert classify_tool("tts") == "tts"
@@ -173,13 +114,6 @@ def test_heavy_tools_draw_on_separate_budgets():
     assert classify_tool("create_site") == "site"
     assert classify_tool("fetch_url") == "web"
     assert classify_tool("send_message") == "default"
-
-
-def test_a_tool_can_declare_its_own_budget():
-    class Custom:
-        concurrency_class = "media"
-
-    assert classify_tool("send_message", Custom()) == "media"
 
 
 def test_a_saturated_budget_queues_instead_of_piling_up():

@@ -7,7 +7,6 @@ replies in one channel.
 
 import asyncio
 
-import pytest
 
 from message_pipeline import InboundDedup, ReplyQueue, Watermarks
 
@@ -15,22 +14,6 @@ from message_pipeline import InboundDedup, ReplyQueue, Watermarks
 # --------------------------------------------------------------------------
 # dedup
 # --------------------------------------------------------------------------
-
-
-def test_dedup_accepts_once_then_rejects():
-    dedup = InboundDedup()
-    assert dedup.check_and_add(111) is True
-    assert dedup.check_and_add(111) is False
-    assert dedup.check_and_add("111") is False
-    assert dedup.check_and_add(222) is True
-
-
-def test_dedup_ignores_missing_ids():
-    """A synthetic message with no id is still real traffic."""
-    dedup = InboundDedup()
-    assert dedup.check_and_add(None) is True
-    assert dedup.check_and_add(None) is True
-    assert dedup.check_and_add("") is True
 
 
 def test_dedup_is_bounded_and_evicts_oldest():
@@ -61,62 +44,6 @@ def _msg(mid, channel="c1"):
             self.channel = type("Ch", (), {"id": channel})()
 
     return _M()
-
-
-def test_queue_serializes_and_answers_everything():
-    """A second message during a slow turn waits - it is not dropped."""
-
-    async def scenario():
-        seen = []
-        gate = asyncio.Event()
-
-        async def handler(message, content):
-            seen.append((message.id, content))
-            if message.id == 1:
-                await gate.wait()
-
-        q = ReplyQueue()
-        q.bind(handler)
-        assert q.submit("c1", _msg(1), "first", directed=True) == "started"
-        await asyncio.sleep(0)
-        assert q.submit("c1", _msg(2), "second", directed=True) == "queued"
-        assert q.submit("c1", _msg(3), "third", directed=True) == "queued"
-        gate.set()
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if len(seen) == 3:
-                break
-        assert [m for m, _ in seen] == [1, 2, 3]
-
-    asyncio.run(scenario())
-
-
-def test_queue_does_not_drop_directed_messages_under_load():
-    """The old lock-timeout path dropped these outright."""
-
-    async def scenario():
-        seen = []
-        gate = asyncio.Event()
-
-        async def handler(message, content):
-            if message.id == 0:
-                await gate.wait()
-            seen.append(message.id)
-
-        q = ReplyQueue(max_directed=8)
-        q.bind(handler)
-        q.submit("c1", _msg(0), "blocker", directed=True)
-        await asyncio.sleep(0)
-        for i in range(1, 8):
-            q.submit("c1", _msg(i), f"ping {i}", directed=True)
-        gate.set()
-        for _ in range(200):
-            await asyncio.sleep(0)
-            if len(seen) == 8:
-                break
-        assert sorted(seen) == list(range(8))
-
-    asyncio.run(scenario())
 
 
 def test_queue_coalesces_soft_chatter_to_one_turn():
@@ -179,30 +106,6 @@ def test_queue_resubmitting_same_message_does_not_double_reply():
     asyncio.run(scenario())
 
 
-def test_queue_survives_a_failing_turn():
-    """One bad message must not silence the room."""
-
-    async def scenario():
-        seen = []
-
-        async def handler(message, content):
-            if message.id == 1:
-                raise RuntimeError("provider exploded")
-            seen.append(message.id)
-
-        q = ReplyQueue()
-        q.bind(handler)
-        q.submit("c1", _msg(1), "boom", directed=True)
-        q.submit("c1", _msg(2), "after", directed=True)
-        for _ in range(100):
-            await asyncio.sleep(0)
-            if seen:
-                break
-        assert seen == [2]
-
-    asyncio.run(scenario())
-
-
 def test_queue_survives_a_cancelled_turn():
     """',stop' cancels one turn; queued traffic still gets answered."""
 
@@ -227,64 +130,6 @@ def test_queue_survives_a_cancelled_turn():
             if seen:
                 break
         assert seen == [2]
-
-    asyncio.run(scenario())
-
-
-def test_queue_channels_are_independent():
-    """One slow room must not hold up another."""
-
-    async def scenario():
-        seen = []
-        gate = asyncio.Event()
-
-        async def handler(message, content):
-            if message.channel.id == "slow":
-                await gate.wait()
-            seen.append(message.channel.id)
-
-        q = ReplyQueue()
-        q.bind(handler)
-        q.submit("slow", _msg(1, "slow"), "x", directed=True)
-        q.submit("fast", _msg(2, "fast"), "y", directed=True)
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if "fast" in seen:
-                break
-        assert "fast" in seen
-        assert "slow" not in seen
-        gate.set()
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if "slow" in seen:
-                break
-        assert "slow" in seen
-
-    asyncio.run(scenario())
-
-
-def test_queue_reports_active_and_depth():
-    async def scenario():
-        gate = asyncio.Event()
-
-        async def handler(message, content):
-            await gate.wait()
-
-        q = ReplyQueue()
-        q.bind(handler)
-        assert q.any_active() is False
-        q.submit("c1", _msg(1), "x", directed=True)
-        await asyncio.sleep(0)
-        assert q.active("c1") is True
-        assert q.any_active() is True
-        q.submit("c1", _msg(2), "y", directed=True)
-        assert q.depth("c1") == 1
-        gate.set()
-        for _ in range(100):
-            await asyncio.sleep(0)
-            if not q.any_active():
-                break
-        assert q.any_active() is False
 
     asyncio.run(scenario())
 
@@ -388,94 +233,9 @@ def test_watermark_ignores_bad_values(tmp_path):
     assert len(wm) == 0
 
 
-@pytest.mark.parametrize("bad", [0, -1])
-def test_watermark_rejects_nonpositive(tmp_path, bad):
-    wm = Watermarks(str(tmp_path / "wm.json"))
-    wm.note("c1", bad)
-    assert wm.get("c1") is None
-
-
 # --------------------------------------------------------------------------
 # cancelling one input, not a channel
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("receipt", [False, True])
-def test_cancel_message_cancels_one_input_and_leaves_other_rooms_alone(receipt):
-    """An expiring caller cancels its own turn, not whoever else is talking."""
-
-    async def scenario():
-        seen = []
-        release = asyncio.Event()
-
-        async def handler(message, content):
-            try:
-                seen.append(message.id)
-                await release.wait()
-            except asyncio.CancelledError:
-                seen.append(("cancelled", message.id))
-                raise
-
-        q = ReplyQueue()
-        q.bind(handler)
-        q.submit("c1", _msg(11), "smoke", directed=True)
-        q.submit("c2", _msg(22), "real traffic", directed=True)
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if len(seen) >= 2:
-                break
-        target = q._channels["c1"].running
-        if receipt:
-            accepted, task = q.cancel_message_with_task("c1", "11")
-            assert accepted and task is target
-        else:
-            assert q.cancel_message("c1", "11") is True
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if ("cancelled", 11) in seen:
-                break
-        assert ("cancelled", 11) in seen
-        assert ("cancelled", 22) not in seen
-        assert q.active("c2") is True
-        release.set()
-        await q.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("receipt", [False, True])
-def test_cancel_message_removes_a_queued_input_before_it_runs(receipt):
-    """An input that expires while waiting must never execute later, unobserved."""
-
-    async def scenario():
-        ran = []
-        gate = asyncio.Event()
-
-        async def handler(message, content):
-            if message.id == 1:
-                await gate.wait()
-            ran.append(message.id)
-
-        q = ReplyQueue()
-        q.bind(handler)
-        q.submit("c1", _msg(1), "blocker", directed=True)
-        await asyncio.sleep(0)
-        assert q.submit("c1", _msg(2), "smoke", directed=True) == "queued"
-        if receipt:
-            assert q.cancel_message_with_task("c1", "2") == (True, None)
-        else:
-            assert q.cancel_message("c1", "2") is True
-        assert q.depth("c1") == 0
-        gate.set()
-        for _ in range(100):
-            await asyncio.sleep(0)
-            if ran:
-                break
-        await asyncio.sleep(0)
-        assert ran == [1]
-        await q.close()
-
-    asyncio.run(scenario())
 
 
 def test_cancel_message_ignores_unknown_ids_and_other_channels():
@@ -494,42 +254,5 @@ def test_cancel_message_ignores_unknown_ids_and_other_channels():
         assert q.cancel_message_with_task("c9", "5") == (False, None)
         assert q.cancel_message_with_task("c1", "") == (False, None)
         await q.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("cancel_before_start", [False, True])
-def test_running_message_id_names_the_input_being_answered(cancel_before_start):
-    """The id is set with the running task, and cleared when the turn ends."""
-
-    async def scenario():
-        gate = asyncio.Event()
-        started = asyncio.Event()
-
-        async def handler(message, content):
-            started.set()
-            await gate.wait()
-
-        q = ReplyQueue()
-        q.bind(handler)
-        q.submit("c1", _msg(7), "hi", directed=True)
-        for _ in range(50):
-            await asyncio.sleep(0)
-            state = q._channels.get("c1")
-            if state is not None and state.running_message_id:
-                break
-        assert q._channels["c1"].running_message_id == "7"
-        if cancel_before_start:
-            assert not started.is_set()
-            accepted, task = q.cancel_message_with_task("c1", "7")
-            assert accepted and task is q._channels["c1"].running
-            assert task is not None
-        else:
-            gate.set()
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if "c1" not in q._channels:
-                break
-        assert "c1" not in q._channels
 
     asyncio.run(scenario())

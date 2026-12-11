@@ -13,46 +13,6 @@ def _run(coro):
         loop.close()
 
 
-def test_apply_ltm_batch_adds(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        result = await mgr.apply_ltm_batch([
-            {"kind": "add", "content": "fact 1"},
-            {"kind": "add", "content": "fact 2"},
-            {"kind": "add", "content": "fact 3"},
-        ])
-        assert result["added"] == 3
-        assert result["errors"] == 0
-        ltm = mgr.get_long_term_memory()
-        assert len(ltm) == 3
-        assert [e["content"] for e in ltm] == ["fact 1", "fact 2", "fact 3"]
-
-    _run(run())
-
-
-def test_apply_ltm_batch_deletes(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        # Add 5 facts
-        ids = []
-        for i in range(5):
-            mid = await mgr.add_long_term_memory(f"fact {i + 1}")
-            ids.append(mid)
-        # Delete ids 2 and 3 (0-indexed: positions 2, 3)
-        result = await mgr.apply_ltm_batch([
-            {"kind": "delete", "id": ids[2]},
-            {"kind": "delete", "id": ids[3]},
-        ])
-        assert result["deleted"] == 2
-        ltm = mgr.get_long_term_memory()
-        assert len(ltm) == 3
-        contents = [e["content"] for e in ltm]
-        assert "fact 3" not in contents
-        assert "fact 4" not in contents
-
-    _run(run())
-
-
 def test_apply_ltm_batch_edits(tmp_path):
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))

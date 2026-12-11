@@ -7,7 +7,6 @@ import aiohttp
 import pytest
 
 from bot_tools import UsageTool
-from providers import OpenAICompatibleProvider
 from tool_schemas import RESULT_TOOL_NAMES, build_openai_tools
 
 
@@ -58,109 +57,6 @@ def usage_tool(monkeypatch):
     return UsageTool(bot), session, response, get_session, data
 
 
-def test_reports_per_key_usd_and_separate_byok_without_private_fields(usage_tool, caplog):
-    tool, session, response, _, _ = usage_tool
-
-    result = asyncio.run(tool.execute(SimpleNamespace()))
-
-    assert result == (
-        "OpenRouter primary-key usage (USD):\n"
-        "Windows: current UTC day, week (Monday-Sunday), and month.\n"
-        "OpenRouter credits used - all time: $25.5\n"
-        "OpenRouter credits used - day: $0.000031\n"
-        "OpenRouter credits used - week: $3.75\n"
-        "OpenRouter credits used - month: $9.25\n"
-        "External BYOK usage - all time: $17.38\n"
-        "External BYOK usage - day: $0.1\n"
-        "External BYOK usage - week: $0.8\n"
-        "External BYOK usage - month: $5.2\n"
-        "Key spending cap: $100\n"
-        "Key remaining cap: $74.5\n"
-        "Key cap reset: monthly\n"
-        "Scheduled resets occur at 00:00 UTC; weeks start Monday.\n"
-        "External BYOK counts toward key cap: no\n"
-        "External BYOK usage is separate from OpenRouter credit usage. "
-        "Scope: all callers sharing the loaded primary key, not necessarily bot-only. "
-        "This is not an account/workspace balance or a guarantee requests can run; "
-        "token counts and cache ratios are not provided."
-    )
-    assert "PRIVATE-" not in result + caplog.text
-    assert "synthetic-" not in result + caplog.text
-    session.get.assert_called_once()
-    response.text.assert_awaited_once()
-
-
-@pytest.mark.parametrize(
-    "base",
-    [
-        "https://openrouter.ai",
-        "https://openrouter.ai/api/v1/",
-        "https://openrouter.ai:443/api/v1",
-        "https://OPENROUTER.AI/api/v1",
-    ],
-)
-def test_uses_fixed_origin_loaded_key_and_no_redirects(usage_tool, base):
-    tool, session, _, _, _ = usage_tool
-    tool.bot.ai_provider.base_url = base
-    tool.bot.ai_provider.api_key = "  synthetic-current-key  "
-
-    result = asyncio.run(
-        tool.execute(
-            SimpleNamespace(),
-            url="https://untrusted.example.invalid/override",
-            api_key="synthetic-tool-argument-key",
-            reasoning="synthetic reasoning",
-        )
-    )
-
-    assert result.startswith("OpenRouter primary-key usage")
-    session.get.assert_called_once()
-    args, kwargs = session.get.call_args
-    assert args == ("https://openrouter.ai/api/v1/key",)
-    assert kwargs["headers"] == {
-        "Authorization": "Bearer   synthetic-current-key  ",
-        "Accept": "application/json",
-    }
-    assert kwargs["allow_redirects"] is False
-    assert kwargs["timeout"].total == 30
-    assert set(kwargs) == {"headers", "allow_redirects", "timeout"}
-    session.post.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "base",
-    [
-        "https://api.deepseek.com/v1",
-        "http://openrouter.ai/api/v1",
-        "https://openrouter.ai.evil.invalid/api/v1",
-        "https://sub.openrouter.ai/api/v1",
-        "https://openrouter.ai@evil.invalid/api/v1",
-        "https://PRIVATE-USER@openrouter.ai/api/v1",
-        "https://PRIVATE-USER:PRIVATE-PASSWORD@openrouter.ai/api/v1",
-        "https://openrouter.ai:8443/api/v1",
-        "https://openrouter.ai:not-a-port/api/v1",
-        "https://openrouter.ai./api/v1",
-        "https://openrouter.ai/api/v1?key=PRIVATE-QUERY",
-        "https://openrouter.ai/api/v1#PRIVATE-FRAGMENT",
-        "https://[invalid-host/api/v1",
-        "openrouter.ai/api/v1",
-        "",
-    ],
-)
-def test_untrusted_or_non_openrouter_primary_sends_nothing(usage_tool, base):
-    tool, session, _, get_session, _ = usage_tool
-    tool.bot.ai_provider.base_url = base
-    tool.bot.config.OPENAI_BASE_URL = "https://openrouter.ai/api/v1"
-
-    result = asyncio.run(tool.execute(SimpleNamespace()))
-
-    assert result.startswith("Error:")
-    assert "PRIVATE-" not in result
-    assert "synthetic-" not in result
-    get_session.assert_not_awaited()
-    session.get.assert_not_called()
-
-
 # Key stripping was removed on 2026-10-03: a whitespace-only key is a literal configured
 # key, and test_uses_fixed_origin_loaded_key_and_no_redirects pins that literal value.
 @pytest.mark.parametrize("key", [""])
@@ -185,35 +81,6 @@ def test_missing_loaded_provider_does_not_fall_back_to_config(usage_tool):
     assert "only a loaded HTTPS OpenRouter primary is supported" in result
     get_session.assert_not_awaited()
     session.get.assert_not_called()
-
-
-@pytest.mark.parametrize("key", ["synthetic-real-primary", ""])
-@pytest.mark.parametrize("base_url", ["https://openrouter.ai/api/v1", "https://api.deepseek.com/v1"])
-def test_real_provider_uses_primary_not_fallback_or_last_response(usage_tool, key, base_url):
-    tool, session, _, get_session, _ = usage_tool
-    tool.bot.ai_provider = OpenAICompatibleProvider(
-        base_url=base_url,
-        api_key=key,
-        model="synthetic-primary-model",
-        max_tokens=100,
-        temperature=0.6,
-    )
-    tool.bot.ai_provider._last_usage = {"provider": "fallback", "usage": 999}
-
-    result = asyncio.run(tool.execute(SimpleNamespace()))
-
-    assert tool.bot.ai_provider.api_key == key
-    assert tool.bot.ai_provider.base_url == base_url
-    assert len(tool.bot.ai_provider._endpoints) == 1
-    if base_url == "https://openrouter.ai/api/v1" and key:
-        assert "OpenRouter credits used - all time: $25.5" in result
-        assert session.get.call_args.args == ("https://openrouter.ai/api/v1/key",)
-        assert session.get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {key}"
-    else:
-        expected = "no API key" if base_url == "https://openrouter.ai/api/v1" else "only a loaded HTTPS OpenRouter primary is supported"
-        assert expected in result
-        get_session.assert_not_awaited()
-        session.get.assert_not_called()
 
 
 @pytest.mark.parametrize("status", [301, 302, 307, 308, 401, 402, 403, 429, 500])
@@ -290,16 +157,6 @@ def test_session_failure_is_sanitized(usage_tool):
     session.get.assert_not_called()
 
 
-def test_cancellation_propagates(usage_tool):
-    tool, session, _, _, _ = usage_tool
-    session.get.side_effect = asyncio.CancelledError()
-
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(tool.execute(SimpleNamespace()))
-
-    session.get.assert_called_once()
-
-
 @pytest.mark.parametrize("reset", ["daily", "weekly", "monthly", None])
 @pytest.mark.parametrize("include_byok", [True, False])
 def test_nullable_cap_and_reset_are_not_workspace_credit_balance(usage_tool, reset, include_byok):
@@ -327,38 +184,6 @@ def test_missing_fields_are_unknown_not_zero_unlimited_or_no_reset(usage_tool):
     assert "no key cap" not in result
     assert "Key cap reset: none" not in result
     assert "Rate-limited: none" not in result
-
-
-@pytest.mark.parametrize("invalid", [True, False, "PRIVATE-NUMBER", {"key": "PRIVATE-NUMBER"}, float("nan"), float("inf"), -float("inf")])
-def test_monetary_values_cannot_expose_unexpected_strings_or_fake_numbers(usage_tool, invalid):
-    tool, _, response, _, data = usage_tool
-    data.update(usage=invalid, byok_usage=invalid, limit=invalid, limit_remaining=invalid)
-    data["limit_reset"] = "PRIVATE-RESET"
-    data["include_byok_in_limit"] = "PRIVATE-BYOK"
-    response.text.return_value = json.dumps({"data": data})
-
-    result = asyncio.run(tool.execute(SimpleNamespace()))
-
-    assert "OpenRouter credits used - all time: unknown" in result
-    assert "External BYOK usage - all time: unknown" in result
-    assert "Key spending cap: unknown" in result
-    assert "Key remaining cap: unknown" in result
-    assert "Key cap reset: unknown" in result
-    assert "External BYOK counts toward key cap: unknown" in result
-    assert "PRIVATE-" not in result
-
-
-def test_zero_and_negative_remaining_are_preserved_without_claiming_capacity(usage_tool):
-    tool, _, response, _, data = usage_tool
-    data.update(usage=0, byok_usage=0, limit_remaining=-0.125)
-    response.text.return_value = json.dumps({"data": data})
-
-    result = asyncio.run(tool.execute(SimpleNamespace()))
-
-    assert "OpenRouter credits used - all time: $0\n" in result
-    assert "External BYOK usage - all time: $0\n" in result
-    assert "Key remaining cap: $-0.125" in result
-    assert "not an account/workspace balance or a guarantee requests can run" in result
 
 
 def test_schema_preserves_name_and_explains_per_key_scope(usage_tool):

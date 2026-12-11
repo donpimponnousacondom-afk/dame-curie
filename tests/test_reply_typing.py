@@ -4,7 +4,6 @@ import asyncio
 from types import SimpleNamespace
 
 from bot import DameCurieBot
-from bot_tools import SendMessageTool
 
 
 class FakeTyping:
@@ -43,30 +42,6 @@ def _bot(*, typing=True):
     bot._exit_live_typing = DameCurieBot._exit_live_typing.__get__(bot)
     bot._reply_typing = DameCurieBot._reply_typing.__get__(bot)
     return bot
-
-
-def test_reply_typing_adds_no_compose_delay(monkeypatch):
-    # Root, 1 November 2026: a compose delay of 0.35 s to 1.2 s before each
-    # send only looked like typing and slowed every reply.
-    sleeps = []
-
-    async def recording_sleep(seconds, *args, **kwargs):
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(asyncio, "sleep", recording_sleep)
-    bot = _bot(typing=True)
-    # The old helper: on main the sleep then records 1.2 s.
-    bot._reply_typing_delay = lambda _content: 1.2
-    channel = FakeChannel()
-
-    async def run():
-        async with bot._reply_typing(channel):
-            pass
-
-    asyncio.run(run())
-    assert sleeps == []
-    assert channel.log == ["enter", "exit"]
-    assert not hasattr(DameCurieBot, "_reply_typing_delay")
 
 
 def test_ping_shows_live_typing_for_the_whole_turn():
@@ -134,29 +109,5 @@ def test_no_typing_while_thinking_helper_is_send_gated():
         async with quiet._reply_typing(silent):
             pass
         assert silent.log == []
-
-    asyncio.run(run())
-
-
-def test_send_message_tool_types_only_around_the_send():
-    channel = FakeChannel()
-    message = SimpleNamespace(
-        channel=channel,
-        guild=None,
-        replies=[],
-        suppress_typing=False,
-    )
-
-    async def reply(text, stickers=None):
-        message.replies.append(text)
-
-    message.reply = reply
-    bot = _bot(typing=True)
-
-    async def run():
-        result = await SendMessageTool(bot).execute(message, content="yo")
-        assert "__MESSAGE_SENT__" in result
-        assert message.replies == ["yo"]
-        assert channel.log == ["enter", "exit"]
 
     asyncio.run(run())

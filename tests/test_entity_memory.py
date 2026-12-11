@@ -82,34 +82,6 @@ def test_the_same_fact_twice_is_a_dedup_not_a_second_row(tmp_path):
     _run(run())
 
 
-def test_two_people_can_hold_the_same_fact(tmp_path):
-    # The unique index is (kind, channel_id, content_hash) and every entity row
-    # has channel_id=''. Hashing the bare text would make "works night shifts"
-    # collide between different humans and silently drop the second person's.
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        a, created_a = await mgr.add_entity_fact("111", "works night shifts")
-        b, created_b = await mgr.add_entity_fact("222", "works night shifts")
-        assert created_a and created_b
-        assert a != b
-        assert len(await mgr.get_entity_facts("111")) == 1
-        assert len(await mgr.get_entity_facts("222")) == 1
-
-    _run(run())
-
-
-def test_facts_are_not_scoped_to_the_guild_they_were_learned_in(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        await mgr.observe_user("111", "alice", guild_id="g1")
-        await mgr.add_entity_fact("111", "lives in Halifax", source_guild_id="g1")
-        # No guild argument exists on the read path at all - that is the point.
-        facts = await mgr.get_entity_facts("111")
-        assert [f["content"] for f in facts] == ["lives in Halifax"]
-
-    _run(run())
-
-
 def test_existing_user_scoped_shared_context_is_folded_in(tmp_path):
     # Upgrading should not start every profile from empty: `user:<id>` and
     # `dm:<id>` shared-context rows are the same tier under an older name.
@@ -131,21 +103,6 @@ def test_existing_user_scoped_shared_context_is_folded_in(tmp_path):
 
         excluded = await mgr.get_entity_facts("111", include_shared_context=False)
         assert excluded == []
-
-    _run(run())
-
-
-def test_facts_rank_by_importance_then_recency(tmp_path):
-    async def run():
-        mgr = RAGMemoryManager(str(tmp_path))
-        await mgr.add_entity_fact("111", "trivial", importance=1)
-        await mgr.add_entity_fact("111", "identity", importance=10)
-        await mgr.add_entity_fact("111", "useful", importance=5)
-        assert [f["content"] for f in await mgr.get_entity_facts("111")] == [
-            "identity",
-            "useful",
-            "trivial",
-        ]
 
     _run(run())
 

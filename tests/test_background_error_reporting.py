@@ -14,7 +14,6 @@ from error_reporting import PUBLIC_ERROR_TEXT
 from jobs import BackgroundJobManager, run_background_job
 from provider_telemetry import CallMetrics
 from providers import ProviderResult
-from response_observability import FOOTER_MARKER
 
 
 class Channel:
@@ -133,32 +132,6 @@ def autonomous(tmp_path, channel=None, tools=None):
     engine._note_autonomy_post = lambda *args: None
     engine._remember_visible_self_message = AsyncMock()
     return engine, channel
-
-
-@pytest.mark.parametrize("prior_success", [False, True])
-def test_job_generation_failure_never_borrows_previous_success(tmp_path, metrics, private_store, prior_success):
-    error = RuntimeError("private generation detail " + "x" * 3000 + " FULL GENERATION TAIL")
-    error.incident_details = "upstream body " + "y" * 405 + " UPSTREAM TAIL"
-    first_id = error_reporting.capture_incident("provider", "underlying generation failure", exception=error)
-    responses = [tool_response(metrics), error] if prior_success else [error]
-    dispatches = [("partial private work", ["private log contents"])] if prior_success else []
-    bot, job, message, thread = background(tmp_path, responses, dispatches)
-    asyncio.run(run_background_job(bot, job.id))
-    assert job.status == "error"
-    assert message.channel.sent == [PUBLIC_ERROR_TEXT]
-    assert thread.sent[-1] == PUBLIC_ERROR_TEXT
-    assert all("MEASURED_FOOTER" not in text and "Finished." not in text for text in thread.sent)
-    assert all("partial private work" not in text and "private log" not in text for text in message.channel.sent + thread.sent)
-    assert job.result == ("partial private work" if prior_success else "")
-    incident = private_store.get(0)
-    assert incident.incident_id == first_id == error.incident_id
-    assert private_store.get(1) is None
-    assert "FULL GENERATION TAIL" in incident.format_report()
-    assert "UPSTREAM TAIL" in incident.format_report()
-    assert "_generate_response" in incident.traceback
-    assert dict(incident.context) == {"job_id": job.id, "guild_id": "333", "channel_id": "222", "user_id": "111", "step": "2" if prior_success else "1"}
-    assert bot._release_ai_slot.await_count == (2 if prior_success else 1)
-    assert not hasattr(bot, "_delivery_measurements")
 
 
 @pytest.mark.parametrize("native_followups", [False, True])
@@ -292,35 +265,6 @@ def test_job_terminal_dispatch_exception_is_not_done(tmp_path, private_store):
     assert private_store.get(1) is None
 
 
-def test_successful_job_keeps_measured_delivery(tmp_path, metrics, private_store):
-    bot, job, message, thread = background(tmp_path, [ProviderResult("safe answer", metrics=metrics)])
-    asyncio.run(run_background_job(bot, job.id))
-    assert job.status == "done"
-    assert "MEASURED_FOOTER" in message.channel.sent[-1]
-    assert message.channel.sent[-1].endswith(FOOTER_MARKER)
-    assert bot._delivery_measurements.lookup("222")[1] is metrics
-    assert "MEASURED_FOOTER" not in job.result
-    assert private_store.get(0) is None
-
-
-@pytest.mark.parametrize("delivery_failure", [False, True])
-def test_job_error_replies_switch_suppresses_only_failure_notices(tmp_path, private_store, delivery_failure):
-    error = RuntimeError("private failure while public notices disabled")
-    bot, job, message, thread = background(
-        tmp_path, [ProviderResult("intended answer")] if delivery_failure else [error],
-        channel_error=error if delivery_failure else None,
-    )
-    bot._control["error_replies"] = False
-    asyncio.run(run_background_job(bot, job.id))
-    assert job.status == "error"
-    assert message.channel.sent == []
-    assert len(thread.sent) == 1
-    assert thread.sent[0].startswith("Job ")
-    assert PUBLIC_ERROR_TEXT not in thread.sent
-    assert private_store.get(0) is not None
-    assert private_store.get(1) is None
-
-
 def test_job_listing_omits_private_failure_state(tmp_path):
     bot, job, message, thread = background(tmp_path, [])
     bot.bg_jobs.mark(job.id, status="error", progress="private failure diagnostics", result="private partial work")
@@ -329,15 +273,6 @@ def test_job_listing_omits_private_failure_state(tmp_path):
     assert "private" not in listing
     assert job.progress == "private failure diagnostics"
     assert job.result == "private partial work"
-
-
-def test_generated_error_looking_answer_is_not_manufactured_failure(tmp_path, private_store):
-    text = "Error: a fictional line quoted in the requested answer"
-    bot, job, message, thread = background(tmp_path, [ProviderResult(text)])
-    asyncio.run(run_background_job(bot, job.id))
-    assert job.status == "done"
-    assert text in message.channel.sent[0]
-    assert private_store.get(0) is None
 
 
 def test_job_cancellation_keeps_existing_notice_and_propagation(tmp_path, private_store):

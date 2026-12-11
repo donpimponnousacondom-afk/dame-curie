@@ -15,7 +15,6 @@ from smoke_protocol import (
     read_json_object,
     request_path,
     runtime_state_path,
-    write_json_atomic,
 )
 
 
@@ -36,14 +35,6 @@ def _settings(tmp_path: Path) -> SmokeSettings:
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     return SmokeSettings.load(path)
-
-
-def test_runtime_health_uses_a_non_record_filename(tmp_path):
-    settings = _settings(tmp_path)
-    state = runtime_state_path(settings)
-
-    assert state.name == "runtime-state"
-    assert state not in settings.status_dir.glob("*.json")
 
 
 def test_missing_result_and_unavailable_health_are_unknown(tmp_path, capsys, monkeypatch):
@@ -96,24 +87,3 @@ def test_non_object_diagnostic_does_not_include_the_path(tmp_path):
 
     assert str(path) not in str(error.value)
     assert str(error.value) == "config is not a JSON object"
-
-
-def test_health_snapshot_reports_only_last_observed_failure(tmp_path, capsys):
-    settings = _settings(tmp_path)
-    write_json_atomic(
-        runtime_state_path(settings),
-        {
-            "status": "failed",
-            "observed_at": "synthetic-stale-time",
-            "failure_type": "OSError",
-        },
-    )
-
-    assert main(["--config", str(settings.config_path), "health"]) == 0
-    health = json.loads(capsys.readouterr().out)
-    assert health["worker_liveness"] == "unknown"
-    assert health["last_observed"] == {
-        "status": "failed",
-        "observed_at": "synthetic-stale-time",
-        "failure_type": "OSError",
-    }

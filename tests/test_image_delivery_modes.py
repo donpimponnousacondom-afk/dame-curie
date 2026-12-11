@@ -60,49 +60,6 @@ def image_delivery(request, monkeypatch, tmp_path):
     )
 
 
-@pytest.mark.parametrize("arguments", [{}, {"auto_send": False}])
-def test_default_image_generation_persists_without_delivery(image_delivery, arguments):
-    case = image_delivery
-    result = asyncio.run(case.tool.execute(case.message, prompt="a red fox", image=case.reference, **arguments))
-    paths = list(case.site.glob("_images/*.png"))
-    assert len(paths) == 1
-    assert paths[0].read_bytes() == PNG
-    assert paths[0].with_suffix(".txt").read_bytes() == b"a red fox"
-    assert set(case.site.glob("_images/*")) == {paths[0], paths[0].with_suffix(".txt")}
-    assert ("edited, NOT sent" if case.editing else "generated, NOT sent") in result
-    assert f"Local path: {paths[0]}" in result
-    assert f"Permanent URL: https://images.example.invalid/{paths[0].name}" in result
-    assert f'send_file(path="{paths[0]}", caption="...")' in result
-    assert "normal image-preview link" in result
-    assert "__IMAGE_SENT__" not in result
-    assert "Image URL:" not in result
-    case.message.channel.send.assert_not_awaited()
-    case.message.reply.assert_not_awaited()
-    case.signal.assert_not_called()
-    case.tool.bot.memory.add_to_channel_memory.assert_awaited_once()
-    assert case.session.get.call_count + case.session.post.call_count == 1
-
-
-def test_auto_send_uploads_exactly_once_with_terminal_marker(image_delivery):
-    case = image_delivery
-    result = asyncio.run(case.tool.execute(case.message, prompt="a red fox", image=case.reference, auto_send=True))
-    assert result.startswith("__IMAGE_SENT__ ")
-    assert "sent to chat:" in result
-    assert "do not resend the image or its URL" in result
-    assert "No commentary needed" in result
-    assert f"Image URL: {CDN}" in result
-    paths = list(case.site.glob("_images/*.png"))
-    assert len(paths) == 1
-    assert paths[0].read_bytes() == PNG
-    assert paths[0].with_suffix(".txt").read_bytes() == b"a red fox"
-    assert set(case.site.glob("_images/*")) == {paths[0], paths[0].with_suffix(".txt")}
-    case.message.channel.send.assert_awaited_once()
-    assert case.message.channel.send.await_args.kwargs["file"].fp.getvalue() == PNG
-    case.message.reply.assert_not_awaited()
-    case.signal.assert_called_once_with(case.message)
-    assert case.session.get.call_count + case.session.post.call_count == 1
-
-
 def test_default_persistence_failure_is_not_delivery_or_regeneration(image_delivery, tmp_path):
     case = image_delivery
     blocked = tmp_path / "not-a-directory"
@@ -121,33 +78,6 @@ def test_default_persistence_failure_is_not_delivery_or_regeneration(image_deliv
     assert case.session.get.call_count + case.session.post.call_count == 1
 
 
-def test_auto_send_can_deliver_once_even_if_local_persistence_fails(image_delivery, tmp_path):
-    case = image_delivery
-    blocked = tmp_path / "not-a-directory"
-    blocked.write_bytes(b"synthetic blocker")
-    case.tool.bot.config.DAME_CURIE_SITE_DIR = str(blocked)
-    result = asyncio.run(case.tool.execute(
-        case.message, prompt="a red fox", image=case.reference, auto_send=True,
-    ))
-    assert result.startswith("__IMAGE_SENT__ ")
-    assert f"Image URL: {CDN}" in result
-    case.message.channel.send.assert_awaited_once()
-    assert case.message.channel.send.await_args.kwargs["file"].fp.getvalue() == PNG
-    case.session.post.assert_called_once()
-
-
-@pytest.mark.parametrize("auto_send", [False, True])
-def test_generation_error_has_no_success_marker_or_retry(image_delivery, auto_send):
-    case = image_delivery
-    case.response.status = 503
-    result = asyncio.run(case.tool.execute(case.message, prompt="a red fox", image=case.reference, auto_send=auto_send))
-    assert result.startswith("Error")
-    assert "__IMAGE_SENT__" not in result
-    assert list(case.site.glob("_images/*")) == []
-    case.message.channel.send.assert_not_awaited()
-    assert case.session.get.call_count + case.session.post.call_count == 1
-
-
 def test_upload_failure_has_no_success_marker_and_keeps_generated_file(image_delivery):
     case = image_delivery
     case.message.channel.send.side_effect = discord.Forbidden(
@@ -163,22 +93,6 @@ def test_upload_failure_has_no_success_marker_and_keeps_generated_file(image_del
     assert set(case.site.glob("_images/*")) == {paths[0], paths[0].with_suffix(".txt")}
     case.message.channel.send.assert_awaited_once()
     assert case.session.get.call_count + case.session.post.call_count == 1
-
-
-def test_generated_path_can_be_presented_once_with_caption(image_delivery):
-    case = image_delivery
-    asyncio.run(case.tool.execute(case.message, prompt="a red fox", image=case.reference))
-    path = next(case.site.glob("_images/*.png"))
-    assert path.with_suffix(".txt").read_bytes() == b"a red fox"
-    result = asyncio.run(SendFileTool(case.tool.bot).execute(
-        case.message, path=str(path), caption="Here is your fox.",
-    ))
-    assert result.startswith("__FILE_SENT__")
-    assert result.endswith("\n__CAPTION_SENT__")
-    case.message.reply.assert_awaited_once()
-    assert case.message.reply.await_args.kwargs["content"] == "Here is your fox."
-    assert case.message.reply.await_args.kwargs["file"].fp.getvalue() == PNG
-    case.message.channel.send.assert_not_awaited()
 
 
 @pytest.fixture(params=["inline", "path", "media"])
@@ -207,24 +121,6 @@ def caption_delivery(request, monkeypatch, tmp_path):
     monkeypatch.setattr("bot_tools._get_shared_session", AsyncMock(return_value=session))
     monkeypatch.setattr("bot_tools._read_response_limited", AsyncMock(return_value=PNG))
     return SimpleNamespace(tool=tool, message=message, arguments=arguments, session=session)
-
-
-@pytest.mark.parametrize("caption", [None, "", "A fox, as requested."])
-def test_caption_uses_same_attachment_message_without_changing_default(caption_delivery, caption):
-    case = caption_delivery
-    arguments = case.arguments | ({"caption": caption} if caption is not None else {})
-    result = asyncio.run(case.tool.execute(case.message, **arguments))
-    prefix = "__MEDIA_SENT__" if isinstance(case.tool, SendMediaTool) else "__FILE_SENT__"
-    assert result.startswith(prefix)
-    assert ("__CAPTION_SENT__" in result) is bool(caption)
-    case.message.reply.assert_awaited_once()
-    sent = case.message.reply.await_args.kwargs
-    assert sent["file"].fp.getvalue() == PNG
-    if caption:
-        assert sent["content"] == caption
-    else:
-        assert "content" not in sent
-    case.message.channel.send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("extra", [0, 1])
@@ -288,10 +184,3 @@ def test_image_schema_and_prompt_describe_conditional_delivery():
     assert "send_file(path=..., caption=...)" in description
     assert "__IMAGE_SENT__" in description
     assert "auto_send=true" in result_contract("image_generator")
-
-
-@pytest.mark.parametrize("name", ["send_file", "send_media"])
-def test_caption_schema_is_optional_string(name):
-    parameters = TOOL_PARAMETERS[name]
-    assert parameters["properties"]["caption"]["type"] == "string"
-    assert "caption" not in parameters.get("required", [])

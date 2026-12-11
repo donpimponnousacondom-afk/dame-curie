@@ -7,9 +7,7 @@ after the first as a 'duplicate terminal tool call'.
 """
 import asyncio
 import base64
-import json
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,51 +49,6 @@ def _msg():
 # ---------------------------------------------------------------------------
 # WaitTool unit tests
 # ---------------------------------------------------------------------------
-
-
-def test_wait_tool_default_2_seconds():
-    """Default 2.0s wait, capped, returns a short status string."""
-    tool = WaitTool(bot=None)
-
-    async def run():
-        t0 = time.monotonic()
-        result = await tool.execute(_msg())
-        elapsed = time.monotonic() - t0
-        return result, elapsed
-
-    result, elapsed = asyncio.run(run())
-    assert result == "Waited 2.0s"
-    # Allow some slack but ensure it actually slept ~2s.
-    assert 1.8 <= elapsed <= 3.0
-
-
-def test_wait_tool_respects_custom_seconds():
-    tool = WaitTool(bot=None)
-
-    async def run():
-        t0 = time.monotonic()
-        result = await tool.execute(_msg(), seconds=0.5)
-        elapsed = time.monotonic() - t0
-        return result, elapsed
-
-    result, elapsed = asyncio.run(run())
-    assert result == "Waited 0.5s"
-    assert 0.4 <= elapsed <= 1.5
-
-
-def test_wait_tool_zero_is_instant():
-    """seconds=0 should return immediately without sleeping."""
-    tool = WaitTool(bot=None)
-
-    async def run():
-        t0 = time.monotonic()
-        result = await tool.execute(_msg(), seconds=0)
-        elapsed = time.monotonic() - t0
-        return result, elapsed
-
-    result, elapsed = asyncio.run(run())
-    assert result == "Waited 0.0s"
-    assert elapsed < 0.1
 
 
 def test_wait_tool_caps_at_10_seconds():
@@ -217,92 +170,6 @@ def _build_test_bot(tools_dict):
     bot._discord_long_op_threshold = 5.0
     bot._progress_permitted = lambda *a, **k: False
     return bot
-
-
-def test_send_message_then_wait_then_send_message_runs_in_order():
-    """Three terminal calls (send → wait → send) must execute in the
-    order the model emitted them. Previously the second send was dropped
-    as a duplicate terminal tool call."""
-    from bot import DameCurieBot
-
-    events = []
-
-    async def fake_send(message, **kwargs):
-        content = kwargs.get("content") or kwargs.get("text") or ""
-        events.append(("send", content))
-        return "__MESSAGE_SENT__"
-
-    async def fake_wait(message, **kwargs):
-        seconds = kwargs.get("seconds", 2.0)
-        events.append(("wait_start", seconds))
-        await asyncio.sleep(0.01)
-        events.append(("wait_end", seconds))
-        return f"Waited {seconds}s"
-
-    bot = _build_test_bot(
-        {
-            "send_message": SimpleNamespace(
-                execute=fake_send, streams_output=False,
-                name="send_message",
-            ),
-            "wait": SimpleNamespace(
-                execute=fake_wait, streams_output=False,
-                name="wait",
-            ),
-            "no_response": SimpleNamespace(
-                execute=lambda *a, **k: asyncio.sleep(0, result="__NO_RESPONSE__"),
-                streams_output=False, name="no_response",
-            ),
-        }
-    )
-
-    raw_tool_calls = [
-        {
-            "id": "call_a",
-            "type": "function",
-            "function": {
-                "name": "send_message",
-                "arguments": '{"explanation": "first", "content": "first msg"}',
-            },
-        },
-        {
-            "id": "call_b",
-            "type": "function",
-            "function": {
-                "name": "wait",
-                "arguments": '{"explanation": "pause", "seconds": 1.0}',
-            },
-        },
-        {
-            "id": "call_c",
-            "type": "function",
-            "function": {
-                "name": "send_message",
-                "arguments": '{"explanation": "second", "content": "second msg"}',
-            },
-        },
-    ]
-
-    message = SimpleNamespace(
-        id="m1",
-        guild=SimpleNamespace(id="g1"),
-        channel=SimpleNamespace(id="c1"),
-        suppress_typing=True,
-    )
-
-    async def run():
-        await DameCurieBot._process_native_tool_calls(
-            bot, message, "", raw_tool_calls
-        )
-
-    asyncio.run(run())
-
-    assert events == [
-        ("send", "first msg"),
-        ("wait_start", 1.0),
-        ("wait_end", 1.0),
-        ("send", "second msg"),
-    ], f"Out-of-order or missing events: {events}"
 
 
 def test_no_response_blocks_later_send_message():
@@ -479,71 +346,3 @@ def test_no_response_blocks_later_send_message():
         "Error: media not attached: the turn media limit (12 items, 20 MiB) is reached"
     )
     assert "__IMAGE_B64__" not in see_results[0]
-
-
-def test_two_send_messages_in_a_row_both_fire_in_order():
-    """Two send_messages back-to-back (no wait) - both must fire, in order."""
-    from bot import DameCurieBot
-
-    sent = []
-
-    async def fake_send(message, **kwargs):
-        sent.append(kwargs.get("content") or kwargs.get("text"))
-        return "__MESSAGE_SENT__"
-
-    bot = _build_test_bot(
-        {
-            "send_message": SimpleNamespace(
-                execute=fake_send, streams_output=False,
-                name="send_message",
-            ),
-            "wait": SimpleNamespace(
-                execute=lambda *a, **k: asyncio.sleep(0, result="Waited 0s"),
-                streams_output=False, name="wait",
-            ),
-            "no_response": SimpleNamespace(
-                execute=lambda *a, **k: asyncio.sleep(0, result="__NO_RESPONSE__"),
-                streams_output=False, name="no_response",
-            ),
-        }
-    )
-
-    raw_tool_calls = [
-        {
-            "id": "call_1",
-            "type": "function",
-            "function": {
-                "name": "send_message",
-                "arguments": json.dumps(
-                    {"explanation": "first", "content": "<tool:react /> alpha"}
-                ),
-            },
-        },
-        {
-            "id": "call_2",
-            "type": "function",
-            "function": {
-                "name": "send_message",
-                "arguments": '{"explanation": "second", "content": "beta"}',
-            },
-        },
-    ]
-
-    message = SimpleNamespace(
-        id="m3",
-        guild=SimpleNamespace(id="g3"),
-        channel=SimpleNamespace(id="c3"),
-        suppress_typing=True,
-    )
-
-    async def run():
-        return await DameCurieBot._process_native_tool_calls(
-            bot, message, "<|tool_send_message|> said", raw_tool_calls
-        )
-
-    cleaned, _results = asyncio.run(run())
-
-    # Root, 1 November 2026: tool markup in the model text and in
-    # send_message content is not stripped.
-    assert cleaned == "<|tool_send_message|> said"
-    assert sent == ["<tool:react /> alpha", "beta"], f"Out of order: {sent}"

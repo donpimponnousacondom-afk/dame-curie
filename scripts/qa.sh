@@ -37,7 +37,7 @@ git -C "$repo" archive "$tree" | sudo -n runuser -u "$account" -- env XDG_RUNTIM
     git -c user.name=qa -c user.email=qa@qa.invalid add -A
     git -c user.name=qa -c user.email=qa@qa.invalid commit -qm qa
     python -B -m pytest -o addopts=-ra -q --tb=short --show-capture=no -p no:cacheprovider \
-      --ignore=tests/test_streaming.py --ignore=tests/test_streaming_primary.py $selection" >"$out" 2>&1
+      $selection" >"$out" 2>&1
 code=$?
 echo "exit=$code" >>"$out"
 exit "$code"

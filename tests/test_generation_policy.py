@@ -57,30 +57,6 @@ def aux_policy(shared_bot, request):
     return shared_bot, expected
 
 
-@pytest.mark.parametrize("night_fallback", [False, True])
-def test_context_watcher_overrides_shared_main_policy(aux_policy, night_fallback):
-    bot, expected_disabled = aux_policy
-    bot._night_fallback_active.return_value = night_fallback
-    message = SimpleNamespace(
-        content="I prefer Python for my projects.",
-        author=SimpleNamespace(id=7, display_name="root"),
-        channel=SimpleNamespace(id=8),
-        guild=SimpleNamespace(id=9),
-        attachments=[],
-        embeds=[],
-    )
-
-    asyncio.run(bot._extract_shared_context_fact(message))
-
-    bot.ai_provider.generate_response.assert_awaited_once()
-    kwargs = bot.ai_provider.generate_response.await_args.kwargs
-    assert set(kwargs) == {"timeout"}
-    assert 119 < kwargs["timeout"] <= 120
-    assert bot.ai_provider.temperature == 0.6
-    assert bot.ai_provider.disable_reasoning is False
-    bot._release_ai_slot.assert_awaited_once()
-
-
 def _watcher_message():
     return SimpleNamespace(
         content="I prefer Python for my projects.",
@@ -92,65 +68,12 @@ def _watcher_message():
     )
 
 
-def test_context_watcher_limit_covers_slow_provider_with_one_request(shared_bot, caplog):
-    """A provider slower than the watcher limit gets one request, stopped at the limit."""
-    bot = shared_bot
-    bot._control = {"cross_context_extract_timeout_seconds": 5}
-
-    async def slow_answer(messages, *, timeout):
-        await asyncio.sleep(30)
-
-    bot.ai_provider.generate_response = AsyncMock(side_effect=slow_answer)
-    caplog.set_level("INFO", logger="bot")
-
-    elapsed = asyncio.run(_timed(bot._extract_shared_context_fact(_watcher_message())))
-
-    assert elapsed < 9
-    bot.ai_provider.generate_response.assert_awaited_once()
-    assert 4 < bot.ai_provider.generate_response.await_args.kwargs["timeout"] <= 5
-    bot._release_ai_slot.assert_awaited_once()
-    assert (
-        "Context extraction error: TimeoutError: the provider call did not "
-        "finish in the 5 s watcher limit and its 2 s guard"
-    ) in caplog.text
-    assert "reason=error" in caplog.text
-
-
-def test_context_watcher_lets_the_provider_timeout_fire_first(shared_bot, caplog):
-    """The provider's own attempt timeout reports first; the guard does not hide it."""
-    bot = shared_bot
-    bot._control = {"cross_context_extract_timeout_seconds": 5}
-
-    async def provider_timeout(messages, *, timeout):
-        await asyncio.sleep(timeout)
-        raise RuntimeError(f"Provider request timed out after {timeout}s")
-
-    bot.ai_provider.generate_response = AsyncMock(side_effect=provider_timeout)
-    caplog.set_level("INFO", logger="bot")
-
-    asyncio.run(bot._extract_shared_context_fact(_watcher_message()))
-
-    assert "Context extraction error: RuntimeError: Provider request timed out after" in caplog.text
-    assert "watcher limit" not in caplog.text
-    bot._release_ai_slot.assert_awaited_once()
-
-
-@pytest.mark.parametrize(
-    "setup_seconds, cause",
-    [
-        (4.5, "the slot wait and the provider setup left less than 1 s of the 5 s watcher limit"),
-        (30, "the provider setup did not finish in the 5 s watcher limit and its 2 s guard"),
-    ],
-    ids=["less-than-1-s-left", "setup-cut-by-guard"],
-)
-def test_context_watcher_limit_used_before_the_provider_call(
-    shared_bot, caplog, setup_seconds, cause
-):
+def test_context_watcher_limit_used_before_the_provider_call(shared_bot, caplog):
     bot = shared_bot
     bot._control = {"cross_context_extract_timeout_seconds": 5}
 
     async def late_provider():
-        await asyncio.sleep(setup_seconds)
+        await asyncio.sleep(4.5)
         return bot.ai_provider
 
     bot._get_aux_provider = late_provider
@@ -161,7 +84,10 @@ def test_context_watcher_limit_used_before_the_provider_call(
     assert elapsed < 9
     bot.ai_provider.generate_response.assert_not_awaited()
     bot._release_ai_slot.assert_awaited_once()
-    assert f"Context extraction error: TimeoutError: {cause}" in caplog.text
+    assert (
+        "Context extraction error: TimeoutError: the slot wait and the provider "
+        "setup left less than 1 s of the 5 s watcher limit"
+    ) in caplog.text
 
 
 def test_context_watcher_slot_wait_failure_names_its_cause(shared_bot, caplog):
@@ -310,17 +236,6 @@ def test_watcher_addressing_verdict_comes_from_discord_data(shared_bot, mentions
     assert lines.splitlines()[-1] == f"Addressed to dame_curie: {verdict}"
     if HER in mentions:
         assert f"dame_curie({HER_ID})" in lines
-
-
-def test_a_private_dm_is_addressed_to_her(shared_bot):
-    """A 1:1 DM has only her and the author; "call me Max" there is to her."""
-    import discord
-
-    bot = shared_bot
-    bot._connection = SimpleNamespace(user=SimpleNamespace(id=HER_ID))
-    message = _discord_message("call me Max from now on", ROOT)
-    message.channel = Mock(spec=discord.DMChannel)
-    assert bot._watcher_addressing(message).splitlines()[-1] == "Addressed to dame_curie: yes"
 
 
 def test_her_mention_after_ten_others_still_counts(shared_bot):

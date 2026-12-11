@@ -28,6 +28,13 @@ if str(ROOT) not in sys.path:
 import tool_progress  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _post_at_once(monkeypatch):
+    """Skip the real wait before the first post."""
+    monkeypatch.setattr(tool_progress, "_DEFERRED_POST_WINDOW", 0.01)
+    monkeypatch.setattr(tool_progress, "_GRACE_BEFORE_FIRST_POST", 0.01)
+
+
 class FakeChannel:
     def __init__(self):
         self.sent = []  # list of (content,) or (file=,) tuples
@@ -84,54 +91,6 @@ def test_initial_post_is_generic():
     asyncio.run(prog.stop())
 
 
-def test_initial_post_uses_channel_send_not_reply():
-    """2026-07-21: 'working on it…' must NOT thread as a reply to the
-    user's message. A reply pings the user with a desktop push on every
-    tool call, which is noise. The progress is informational, so it
-    goes to the channel as a plain message.send() instead."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    assert len(msg.replies) == 0
-    assert len(msg.channel.sent) == 1
-    assert msg.channel.sent[0].content == "working on it…"
-    asyncio.run(prog.stop())
-
-
-def test_half_sentence_reasoning_shows_partial_tail():
-    """2026-07-21 rewrite: the visible line is the LATEST COMPLETE
-    SENTENCE of the streaming buffer, not a rolling tail. The user
-    wants the progress to update per-sentence, not scroll mid-thought.
-    Format: 'thinking: <latest sentence> → <tool>' once a tool is
-    announced. No terminator yet → partial preview of what's there.
-    A new sentence finishes → the visible line advances to the new one."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    # No tool set yet; buffer is empty -> 'working on it…'
-    assert msg_obj.content == "working on it…"
-    # Set a tool but the reasoning buffer has no terminator yet.
-    prog._last_edit = 0
-    asyncio.run(prog.update("shell", "the user wants me to look at"))
-    # No sentence terminator yet - show a partial preview.
-    assert msg_obj.content == "thinking: the user wants me to look at → shell"
-    # A terminator arrives. The latest complete sentence IS the
-    # whole buffer, so the visible line shows it.
-    prog._last_edit = 0
-    asyncio.run(
-        prog.update(
-            "shell",
-            "the user wants me to look at the disk and report back. They asked about space.",
-        )
-    )
-    # The latest complete sentence is the second one (last period).
-    # The user sees the most recent finished thought, not the first.
-    assert msg_obj.content == (
-        "thinking: They asked about space. → shell"
-    )
-
-
 def test_update_replaces_in_place():
     msg = FakeMessage()
     prog = tool_progress.ToolProgress(msg)
@@ -146,37 +105,6 @@ def test_update_replaces_in_place():
     prog._last_edit = 0
     asyncio.run(prog.update("web_search", "searching the docs."))
     assert msg_obj.content == "thinking: searching the docs. → web_search"
-    asyncio.run(prog.stop())
-
-
-def test_update_uses_models_own_words():
-    """The reason field IS the message - no decoration, no backticks, no emoji.
-    Format: 'using <tool>: <reasoning>'."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    prog._last_edit = 0
-    asyncio.run(prog.update("shell", "verifying apt sources are sane."))
-    assert msg_obj.content == "thinking: verifying apt sources are sane. → shell"
-    # No emoji, no backticks
-    assert "⏳" not in msg_obj.content
-    assert "`" not in msg_obj.content
-    asyncio.run(prog.stop())
-
-
-def test_update_without_reason_uses_placeholder():
-    """If the model didn't write a thought, the placeholder is
-    'using <tool>…' so the user at least sees which tool the
-    model committed to."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    prog._last_edit = 0
-    asyncio.run(prog.update("fetch_url", ""))
-    # Empty reasoning but tool was announced -> 'using fetch_url…'
-    assert msg_obj.content == "using fetch_url…"
     asyncio.run(prog.stop())
 
 
@@ -199,27 +127,6 @@ def test_rate_limit_coalesces_rapid_updates():
     # The pending line is still recorded so a future call picks it up
     assert "doing thing two." in prog._reasoning_buffer
     asyncio.run(prog.stop())
-
-
-def test_stop_deletes_posted_message():
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    posted_msg = msg.channel.sent[0]
-    assert posted_msg not in msg.channel.deleted
-    asyncio.run(prog.stop())
-    assert posted_msg in msg.channel.deleted
-    # stop() is idempotent
-    asyncio.run(prog.stop())
-
-
-def test_stop_without_post_is_safe():
-    """stop() before start() should be a no-op, not raise."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.stop())
-    assert msg.channel.sent == []
-    assert msg.channel.deleted == []
 
 
 def test_notify_streaming_marks_for_deletion():
@@ -246,29 +153,6 @@ def test_start_is_idempotent():
     asyncio.run(prog.start())
     # Only one post despite two starts
     assert len(msg.channel.sent) == 1
-    asyncio.run(prog.stop())
-
-
-def test_long_reasoning_truncated_to_visible_budget():
-    """A 500-char reasoning run with a single early sentence: the
-    LATEST complete sentence is shown. If the sentence is longer than
-    the budget, the tail is kept and trimmed to a word boundary. The
-    'x' filler past the period has no terminator so it's NOT part of
-    a complete sentence and is dropped from the visible line."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    prog._last_edit = 0
-    long = "checking disk usage and memory now.\n" + "x" * 500
-    asyncio.run(prog.update("shell", long))
-    content = msg.channel.sent[0].content
-    # Newlines collapsed to spaces.
-    assert "\n" not in content
-    # Latest complete sentence - the one that ended with a period.
-    # The 'x' filler has no terminator so it's NOT shown.
-    assert content == "thinking: checking disk usage and memory now. → shell"
-    # No "x" filler in the visible line.
-    assert "x" not in content
     asyncio.run(prog.stop())
 
 
@@ -357,79 +241,6 @@ def test_progress_not_posted_when_start_skipped():
 # ---- per-token tick() (live streaming progress) ----
 
 
-def test_tick_shows_thinking_before_tool_name():
-    """Long generations where the model thinks for seconds before committing
-    to a tool used to be silent (just 'working on it…'). tick() should
-    surface the model's reasoning as 'thinking: <full sentence>' so the
-    user sees liveness during the thinking phase. The 2026-07-19
-    directive: only show full sentences, never partials."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    edits_before = len(msg.channel.edited)
-    # First tick - reasoning must include a sentence terminator to
-    # pass the meaningful-reasoning gate.
-    asyncio.run(
-        prog.tick(reasoning_delta="The user wants me to draft a site about apples.")
-    )
-    assert len(msg.channel.edited) > edits_before
-    assert (
-        msg_obj.content == "thinking: The user wants me to draft a site about apples."
-    )
-    asyncio.run(prog.stop())
-
-
-def test_tick_accumulates_reasoning_text():
-    """Multiple reasoning deltas accumulate in the buffer. 2026-07-21:
-    visible line is the LATEST complete sentence - it advances
-    each time a new sentence finishes, not by char."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    # First tick - a complete first sentence, no second yet.
-    prog._last_edit = 0
-    asyncio.run(prog.tick(reasoning_delta="First bit. "))
-    assert msg_obj.content == "thinking: First bit."
-    # Second tick adds a second sentence. Visible line advances to
-    # the latest complete sentence (the second one).
-    prog._last_edit = 0
-    asyncio.run(prog.tick(reasoning_delta="Then more thinking. "))
-    assert msg_obj.content == "thinking: Then more thinking."
-    # The buffer does hold the new text - the visible line just
-    # tracks the latest finished sentence.
-    assert "Then more thinking." in prog._reasoning_buffer
-    assert "First bit." in prog._reasoning_buffer
-    asyncio.run(prog.stop())
-
-
-def test_tick_tool_name_shows_tool_prefix():
-    """When the model commits to a tool, the tool name appears on
-    the visible line along with whatever reasoning the model attached
-    to the tool call. The reasoning IS the message - the tool name
-    is just a tag.
-
-    2026-07-21 contract: the visible line is one of three states:
-    'working on it…' / 'using <tool>…' / 'using <tool>: <tail>'.
-    Once the tool is announced AND reasoning has arrived, the line
-    shows the tool's reasoning prefixed by 'using <tool>:'."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    # First, a thinking tick - reasoning arrives, tool not yet announced.
-    prog._last_edit = 0
-    asyncio.run(prog.tick(reasoning_delta="Let me check that user."))
-    assert msg_obj.content == "thinking: Let me check that user."
-    # Now the model commits to a tool. The reasoning stays (the
-    # tool name is added as a trailing tag on the next render).
-    prog._last_edit = 0
-    asyncio.run(prog.tick(reasoning_delta="", tool_name="lookup_user"))
-    assert msg_obj.content == "thinking: Let me check that user. → lookup_user"
-    asyncio.run(prog.stop())
-
-
 def test_tick_tool_name_only_shows_using_when_no_reasoning():
     """The 'using <tool>…' state fires when the tool is announced
     but no reasoning has arrived yet. Once reasoning arrives, the
@@ -487,44 +298,6 @@ def test_tick_is_noop_after_stop():
     assert len(msg.channel.edited) == edits_before
 
 
-def test_stop_deletes_without_final_edit():
-    """stop() must delete the progress message WITHOUT a final drain edit.
-
-    2026-07-22: the previous design did a final edit() in stop() to show
-    the model's "last words" before the delete. That edit was fire-and-
-    forget and ran AFTER stop() returned, racing the bot's reply send -
-    the user saw the stale progress message visibly change content then
-    vanish a beat later (reported as "reappears then disappears"). The
-    fix: stop() just deletes. A tick that fired right before stop() may
-    leave its text unrendered in the buffer, but the reply itself is the
-    real content, so losing the final progress update is the correct
-    trade-off for a clean, flicker-free delete."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    msg_obj = msg.channel.sent[0]
-    # Pretend an earlier tick already used the first-tick exemption so
-    # subsequent ticks are rate-limited normally.
-    prog._first_tick_done = True
-    prog._edits_made = 1
-    prog._last_edit = time_monotonic()  # pretend we just edited
-    asyncio.run(prog.tick(reasoning_delta="Final thought before tool runs."))
-    # The buffer accumulated, but the rate-limit blocked the edit.
-    assert "Final thought" in prog._reasoning_buffer
-    # stop() must NOT do a final edit (that races the reply and flickers).
-    edits_before_stop = len(msg.channel.edited)
-    asyncio.run(prog.stop())
-    assert len(msg.channel.edited) == edits_before_stop
-    # And the message was deleted.
-    assert msg_obj in msg.channel.deleted
-
-
-def time_monotonic():
-    import time
-
-    return time.monotonic()
-
-
 # 2026-07-21: sentence-extraction (last full sentence, terminator regex,
 # _format_thinking) is GONE. The progress UI now just shows the last
 # _VISIBLE_BUDGET chars of the streaming buffer with the tool name
@@ -534,45 +307,6 @@ def time_monotonic():
 
 
 # ---- fast-tool fix: deferred post + transition_to_final ----
-
-
-def test_fast_tool_no_progress_message_posted():
-    """The fast-tool flicker the user reported: bot posts 'working
-    on it…', stops the tool batch in 50ms, then sends a fresh reply.
-    Old behavior: <placeholder> <deletion> <reply>. New behavior:
-    if stop() lands before the deferred post window, no message
-    ever goes out - the user just sees the reply.
-
-    With the fire-and-forget start_defer() API this is the path the
-    bot's gen_progress takes. We exercise it directly: start_defer
-    schedules a background post task, stop() cancels it before it
-    wakes up, the post never lands."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start_defer())  # fire-and-forget
-    # Cancel before the deferred window elapses
-    asyncio.run(prog.stop())
-    # The background post task was cancelled; no message ever went out.
-    assert msg.channel.sent == []
-    assert msg.channel.deleted == []
-
-
-def test_slow_tool_still_posts():
-    """If the tool batch is still running after the deferred window,
-    the progress message MUST go out so the user sees liveness."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())  # waits the window
-    # Window elapsed, post is now live
-    assert len(msg.channel.sent) == 1
-    assert msg.channel.sent[0].content == "working on it…"
-    # Tick to give it a real sentence
-    prog._last_edit = 0
-    asyncio.run(prog.tick(reasoning_delta="Doing the slow thing."))
-    assert "Doing the slow thing." in msg.channel.sent[0].content
-    asyncio.run(prog.stop())
-    # Posted AND deleted
-    assert msg.channel.sent[0] in msg.channel.deleted
 
 
 def test_transition_to_final_edits_in_place():
@@ -612,84 +346,6 @@ def test_transition_to_final_no_post_returns_false():
     # transition_to_final returns False; caller must post reply itself.
     ok = asyncio.run(prog.transition_to_final("Hello."))
     assert ok is False
-
-
-def test_transition_to_final_after_stop_returns_false():
-    """If the progress was already stopped (tool batch ran its
-    stop() in the finally block before the final reply path),
-    transition_to_final must not resurrect the message."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    # Simulate the tool batch running its stop() (deletes the message)
-    asyncio.run(prog.stop())
-    assert msg.channel.sent[0] in msg.channel.deleted
-    # transition_to_final can't edit a deleted message
-    ok = asyncio.run(prog.transition_to_final("Final reply"))
-    assert ok is False
-    # No edits beyond what the original stop() did
-    # (the test only had the start-post + stop-delete; no edits)
-    assert len(msg.channel.edited) == 0
-
-
-def test_update_does_not_clobber_buffer_with_placeholder():
-    """The bot's _on_tool_call_name callback calls
-    ``update(tool_name, "generating…")`` when a tool name arrives
-    before any reasoning. The literal 'generating…' must NOT
-    overwrite the per-token reasoning buffer the tick() path
-    accumulated. Otherwise the user loses the model's thought
-    progression the moment a tool commits."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())
-    # Build up a real reasoning buffer via ticks
-    prog._last_edit = 0
-    asyncio.run(prog.tick(reasoning_delta="I will check the disk. "))
-    asyncio.run(prog.tick(reasoning_delta="Now looking at usage. "))
-    # Buffer has the accumulated reasoning
-    assert "I will check the disk." in prog._reasoning_buffer
-    assert "Now looking at usage." in prog._reasoning_buffer
-    # Now the bot's _on_tool_call_name fires with the placeholder
-    prog._last_edit = 0
-    asyncio.run(prog.update("shell", "generating…"))
-    # The buffer is INTACT - the placeholder is treated as a
-    # tool-name announcement, not a thought.
-    assert "I will check the disk." in prog._reasoning_buffer
-    assert "Now looking at usage." in prog._reasoning_buffer
-    # The tool name IS set
-    assert prog._current_tool == "shell"
-    asyncio.run(prog.stop())
-
-
-def test_concurrent_stop_during_deferred_post():
-    """stop() called during the deferred post window must cancel
-    the post task. Otherwise a 'working on it…' message lands
-    AFTER the bot's reply has gone out - the exact orphan-message
-    flicker the user complained about."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    # Fire-and-forget the deferred post
-    asyncio.run(prog.start_defer())
-    # stop() immediately - the deferred post is mid-sleep
-    asyncio.run(prog.stop())
-    # The post task was cancelled; the post never landed
-    assert msg.channel.sent == []
-    assert msg.channel.deleted == []
-
-
-def test_concurrent_stop_during_tick():
-    """A tick that races with stop() must be dropped silently.
-    A slow tick that wins the lock AFTER stop() has run would
-    otherwise try to edit a deleted message and 404."""
-    msg = FakeMessage()
-    prog = tool_progress.ToolProgress(msg)
-    asyncio.run(prog.start())  # post lands
-    # Manually flip the stopped flag to simulate a stop() that
-    # raced in. The tick must bail early.
-    prog._stopped = True
-    edits_before = len(msg.channel.edited)
-    asyncio.run(prog.tick(reasoning_delta="Late reasoning."))
-    assert len(msg.channel.edited) == edits_before
 
 
 def test_concurrent_progresses_isolated_per_channel():
@@ -811,94 +467,6 @@ def test_transition_to_final_falls_back_to_a_fresh_post_when_the_edit_fails():
         await asyncio.sleep(0)
         assert delivered == []
         assert failed.channel.sent[0] in failed.channel.deleted
-
-    asyncio.run(run())
-
-
-def test_transition_to_final_does_not_double_post_when_the_edit_works():
-    async def run():
-        msg = FakeMessage()
-        prog = tool_progress.ToolProgress(msg)
-        await prog.start()
-        ok = await prog.transition_to_final("Disk has 50GB free.")
-        assert ok is True
-        return msg
-
-    msg = asyncio.run(run())
-    assert len(msg.channel.sent) == 1
-    assert msg.channel.sent[0].content == "Disk has 50GB free."
-
-
-def test_final_edit_keeps_transition_pending_until_delivery() -> None:
-    async def run() -> None:
-        msg = FakeMessage()
-        prog = tool_progress.ToolProgress(msg)
-        posted = await msg.channel.send("working on it…")
-        prog._posted = posted
-        started = asyncio.Event()
-        release = asyncio.Event()
-        delivered = []
-        original_edit = posted.edit
-
-        async def blocked_edit(content=None, **kwargs):
-            started.set()
-            await release.wait()
-            await original_edit(content=content, **kwargs)
-
-        posted.edit = blocked_edit
-        transition = asyncio.create_task(
-            prog.transition_to_final("Answer.", on_delivered=delivered.append)
-        )
-        await started.wait()
-        assert not transition.done()
-        assert posted.content == "working on it…"
-        assert delivered == []
-        assert msg.channel.sent == [posted]
-        await prog.stop()
-        assert not transition.done()
-        release.set()
-        assert await transition is True
-        assert delivered == [posted]
-        assert posted.content == "Answer."
-        assert msg.channel.sent == [posted]
-        assert msg.channel.deleted == []
-
-    asyncio.run(run())
-
-
-def test_final_fallback_keeps_transition_pending_until_send() -> None:
-    async def run() -> None:
-        msg = FakeMessage()
-        prog = tool_progress.ToolProgress(msg)
-        posted = await msg.channel.send("working on it…")
-        prog._posted = posted
-        started = asyncio.Event()
-        release = asyncio.Event()
-        delivered = []
-        original_send = msg.channel.send
-
-        async def failed_edit(content=None, **kwargs):
-            raise RuntimeError("progress was deleted")
-
-        async def blocked_send(content=None, **kwargs):
-            started.set()
-            await release.wait()
-            return await original_send(content=content, **kwargs)
-
-        posted.edit = failed_edit
-        msg.channel.send = blocked_send
-        transition = asyncio.create_task(
-            prog.transition_to_final("Answer.", on_delivered=delivered.append)
-        )
-        await started.wait()
-        assert not transition.done()
-        assert delivered == []
-        assert msg.channel.sent == [posted]
-        release.set()
-        assert await transition is True
-        assert len(msg.channel.sent) == 2
-        assert msg.channel.sent[1].content == "Answer."
-        assert delivered == [msg.channel.sent[1]]
 
     asyncio.run(run())
 

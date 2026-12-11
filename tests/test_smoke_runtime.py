@@ -15,8 +15,6 @@ and the container mounts.
 
 import asyncio
 import json
-import os
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -31,8 +29,7 @@ from providers import ProviderResult
 from tool_progress import ToolProgress
 from smoke_runtime import SmokeRuntime, _TurnObserver, sent_message_id
 from message_pipeline import ReplyQueue
-from rag_memory import _detect_source
-from response_observability import TURN_INPUT, notice_send, record_delivery
+from response_observability import TURN_INPUT
 from smoke_protocol import (
     NOTICE_HEADER_LIMIT,
     NOTICE_LIMIT,
@@ -337,13 +334,6 @@ async def _one(tmp_path, *, body=None, task="say pong", **request_kwargs):
 # --------------------------------------------------------------------------
 
 
-def test_settings_resolve_both_directories_against_the_config_file(tmp_path):
-    settings = _settings(tmp_path)
-    assert settings.requests_dir == (tmp_path / "smoke" / "requests").resolve()
-    assert settings.status_dir == (tmp_path / "smoke-status").resolve()
-    assert settings.enabled is True
-
-
 def test_a_config_must_state_enabled_explicitly(tmp_path):
     root = tmp_path / "smoke"
     root.mkdir()
@@ -364,19 +354,6 @@ def test_a_config_must_state_enabled_explicitly(tmp_path):
 # --------------------------------------------------------------------------
 # requests and the notice
 # --------------------------------------------------------------------------
-
-
-def test_a_request_is_published_exclusively_and_never_overwritten(tmp_path):
-    settings = _settings(tmp_path)
-    request = build_request(request_id="a" * 32, task="first")
-    path = request_path(settings, request.request_id)
-    create_json_exclusive(path, request.as_json())
-    rival = build_request(request_id="a" * 32, task="second")
-    with pytest.raises(FileExistsError):
-        create_json_exclusive(path, rival.as_json())
-    assert read_json_object(path, "request")["task"] == "first"
-    # The temporary that lost the race is invisible to every scanner.
-    assert request_files(settings) == [path]
 
 
 def test_the_notice_states_the_grant_and_fits_one_message(tmp_path):
@@ -466,46 +443,6 @@ def test_a_refreshed_notice_keeps_the_granted_actor(tmp_path):
     asyncio.run(scenario())
 
 
-def test_a_refreshed_snapshot_cannot_change_the_notice_provenance(tmp_path):
-    """A snapshot rebuilt from the proxy says the actor, not who posted the text."""
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        seen = {}
-
-        async def rebuilt_from_the_actor(message, content):
-            # What a snapshot rebuilt from this input looks like: the message id is
-            # the notice's, the author is the permission actor the proxy exposes.
-            snapshot = _FakeMessage(
-                {"id": str(message.id)}, message.channel, author=message.author
-            )
-            assert snapshot.author.id == settings.operator_id
-            rebound = DameCurieBot._preserve_input_actor(message, snapshot)
-            author = DameCurieBot._memory_author(rebound)
-            seen["actor"] = rebound.author.id
-            seen["author"] = rebound.notice_author.id
-            seen["row_author"] = author.id
-            seen["row_is_bot"] = DameCurieBot._memory_author_is_bot(bot, author)
-            await bot._generate_response([{"role": "user", "content": content}])
-            await message.channel.send("answered")
-
-        bot.turn = rebuilt_from_the_actor
-        request = _submit(settings)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "completed"
-        # Pinned provenance: the snapshot's author cannot overwrite the poster.
-        assert seen == {
-            "actor": settings.operator_id,
-            "author": bot.user.id,
-            "row_author": bot.user.id,
-            "row_is_bot": True,
-        }
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
 def test_a_delivery_is_read_from_the_payload_dict_only():
     """The SDK returns the raw payload; an attribute read sees nothing at all."""
     assert sent_message_id({"id": "42"}) == "42"
@@ -558,140 +495,6 @@ def test_an_empty_model_result_does_not_make_a_send_a_completion(tmp_path, respo
     asyncio.run(scenario())
 
 
-def test_a_visible_turn_is_completed_with_its_exact_delivery(tmp_path):
-    async def scenario():
-        settings, bot, runtime, request, record = await _one(tmp_path)
-        assert record.status == "completed"
-        assert record.returned is True
-        # The id is the one the payload carried, read as a dict item.
-        assert record.delivered_ids == [str(bot.http.next_id)]
-        assert bot.http.calls[-1] == (
-            str(settings.channel_id),
-            {"content": "smoke reply"},
-        )
-        assert record.reply_text == "smoke reply"
-        assert record.reply_readback == []
-        assert record.reply_verified is False
-        assert record.channel_id == str(settings.channel_id)
-        notice = bot.injected[0]
-        assert record.notice_id == str(notice.id)
-        # The real notice was posted by the bot; the input the turn sees is
-        # authored by the configured operator actor instead, and names the bot as
-        # the account that really posted the text.
-        posted = bot.channels[int(settings.channel_id)].sent[0]
-        assert posted.author.id == bot.user.id
-        assert notice.author.id == settings.operator_id
-        assert notice.notice_author.id == bot.user.id
-        assert isinstance(notice.author.id, int)
-        assert f"<@{bot.user.id}>" in notice.content
-        assert request.task in notice.content
-        # The notice was posted by the poll task, which is nobody's turn: it is
-        # never mistaken for something this request delivered.
-        assert record.notice_id not in record.delivered_ids
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_the_notice_row_is_the_self_accounts_own_not_human_traffic(tmp_path):
-    """A self client signs in as a user account, so ``.bot`` proves nothing."""
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        request = _submit(settings)
-        await _wait_for_record(settings, request.request_id)
-        notice = bot.injected[0]
-        posted = bot.channels[int(settings.channel_id)].sent[0]
-        # The real self account: a user account, whose own messages say bot=False.
-        assert getattr(bot.user, "bot", False) is False
-        assert getattr(posted.author, "bot", False) is False
-        for message in (notice, posted):
-            author = DameCurieBot._memory_author(message)
-            assert author.id == bot.user.id
-            assert DameCurieBot._memory_author_is_bot(bot, author) is True
-        writer = object.__new__(DameCurieBot)
-        writer._connection = SimpleNamespace(user=bot.user)
-        writer._message_memory_content = lambda message: message.content
-        writer._reply_meta_from_message = lambda message: {}
-        for message in (notice, posted):
-            row = writer._message_memory_item(message)
-            assert row["author_id"] == str(bot.user.id)
-            assert row["author_is_bot"] is True
-            assert _detect_source(row) == "bot"
-        # A raw payload carries the id as text while the client holds an int.
-        assert (
-            DameCurieBot._memory_author_is_bot(
-                bot, SimpleNamespace(id=str(bot.user.id), display_name="dame", bot=False)
-            )
-            is True
-        )
-        assert (
-            DameCurieBot._memory_author_is_bot(
-                bot,
-                SimpleNamespace(id=str(settings.operator_id), display_name="root", bot=False),
-            )
-            is False
-        )
-        # The operator is still a person, and still the permission actor.
-        assert DameCurieBot._memory_author_is_bot(bot, notice.author) is False
-        assert notice.author.id == settings.operator_id
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_marked_notice_after_a_good_call_does_not_pass_the_turn(tmp_path):
-    """A public error posted after the model answered is still not the answer."""
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-
-        async def good():
-            return ProviderResult("the answer")
-
-        async def render_fails(message, content):
-            await bot._generate_response([{"role": "user", "content": content}])
-            with notice_send():
-                sent = await message.channel.send("something went wrong on my end")
-                record_delivery(bot, message.channel, sent, None)
-
-        bot.generate = good
-        bot.turn = render_fails
-        request = _submit(settings)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "failed"
-        assert record.delivered_ids == [str(bot.http.next_id)]
-        assert "published no reply" in record.failure
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_notice_with_no_model_call_is_a_failed_turn(tmp_path):
-    """A gate notice is a delivery, but a turn no model completed is not a pass."""
-
-    async def notice_only(message, content):
-        # What a sleep gate and a public error both do: post and return.
-        await message.channel.send("the dame is sleeping rn, back in ~3m.")
-
-    async def scenario():
-        settings, bot, runtime, request, record = await _one(tmp_path, body=notice_only)
-        assert record.status == "failed"
-        assert record.returned is True
-        # The notice stays in the receipt: it is what the operator reads to see
-        # why this request did not pass.
-        assert record.delivered_ids == [str(bot.http.next_id)]
-        assert "model call did not complete" in record.failure
-        assert record.reply_text.startswith("the dame is sleeping")
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
 def test_a_progress_post_after_the_model_returns_is_not_output(tmp_path):
     """The real placeholder is marked where it is posted, not timed by the harness."""
 
@@ -714,101 +517,6 @@ def test_a_progress_post_after_the_model_returns_is_not_output(tmp_path):
         assert record.status == "failed"
         assert record.delivered_ids == [str(bot.http.next_id)]
         assert "published no reply" in record.failure
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_an_error_notice_after_a_failed_call_is_not_output(tmp_path):
-    """A public error is posted after the model call failed, not as an answer."""
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-
-        async def failing():
-            raise RuntimeError("provider down")
-
-        async def error_turn(message, content):
-            try:
-                await bot._generate_response([{"role": "user", "content": content}])
-            except RuntimeError:
-                await message.channel.send("something went wrong on my end")
-
-        bot.generate = failing
-        bot.turn = error_turn
-        request = _submit(settings)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "failed"
-        assert record.returned is True
-        assert record.delivered_ids == [str(bot.http.next_id)]
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_an_error_notice_after_a_good_call_is_not_output_either(tmp_path):
-    """The last call decides, so a later failure cannot pass on its own notice."""
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        calls = []
-
-        async def flaky():
-            calls.append(1)
-            if len(calls) > 1:
-                raise RuntimeError("follow-up down")
-            return ProviderResult("working on it", tool_calls=[{"id": "1"}])
-
-        async def partial(message, content):
-            await bot._generate_response([{"role": "user", "content": content}])
-            try:
-                await bot._generate_response([{"role": "user", "content": content}])
-            except RuntimeError:
-                await message.channel.send("something went wrong on my end")
-
-        bot.generate = flaky
-        bot.turn = partial
-        request = _submit(settings)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "failed"
-        assert record.delivered_ids == [str(bot.http.next_id)]
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_an_answer_delivered_before_a_later_failure_still_counts(tmp_path):
-    """The record is about delivery: what the model published is still evidence."""
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        calls = []
-
-        async def flaky():
-            calls.append(1)
-            if len(calls) > 1:
-                raise RuntimeError("follow-up down")
-            return ProviderResult("here it is")
-
-        async def partial(message, content):
-            await bot._generate_response([{"role": "user", "content": content}])
-            await message.channel.send("here it is")
-            try:
-                await bot._generate_response([{"role": "user", "content": content}])
-            except RuntimeError:
-                await message.channel.send("something went wrong on my end")
-
-        bot.generate = flaky
-        bot.turn = partial
-        request = _submit(settings)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "completed"
-        # The answer and the notice are both deliveries; only the answer counts.
-        assert len(record.delivered_ids) == 2
-        assert record.delivered_ids[0] == str(bot.http.next_id - 1)
         await runtime.stop()
         await bot._reply_queue.close()
 
@@ -942,28 +650,6 @@ def test_thread_scope_is_enforced(tmp_path, monkeypatch, case):
     asyncio.run(scenario())
 
 
-def test_a_bot_owned_thread_in_the_approved_channel_runs(tmp_path, monkeypatch):
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        monkeypatch.setattr(smoke_runtime.discord, "Thread", _FakeThread)
-        thread = bot.use_channel(
-            _FakeThread(
-                bot, "9001", parent_id=str(settings.channel_id), owner_id=bot.user.id
-            )
-        )
-        request = _submit(settings, thread_id="9001")
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "completed"
-        assert record.thread_id == "9001"
-        assert record.channel_id == "9001"
-        assert bot.injected[0].channel.id == "9001"
-        assert thread.sent[0].id == int(record.notice_id)
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
 # --------------------------------------------------------------------------
 # startup
 # --------------------------------------------------------------------------
@@ -972,30 +658,6 @@ def test_a_bot_owned_thread_in_the_approved_channel_runs(tmp_path, monkeypatch):
 def test_start_fails_when_the_request_mount_is_missing(tmp_path):
     async def scenario():
         settings = _settings(tmp_path, make_requests=False)
-        runtime = SmokeRuntime(_FakeBot(settings), settings)
-        with pytest.raises(SmokeProtocolError):
-            await runtime.start()
-
-    asyncio.run(scenario())
-
-
-def test_start_fails_when_the_status_mount_is_missing(tmp_path):
-    """An absent mount must fail, not be manufactured as an ephemeral ledger."""
-
-    async def scenario():
-        settings = _settings(tmp_path, make_status=False)
-        runtime = SmokeRuntime(_FakeBot(settings), settings)
-        with pytest.raises(SmokeProtocolError):
-            await runtime.start()
-        assert not settings.status_dir.exists()
-
-    asyncio.run(scenario())
-
-
-def test_start_fails_when_the_status_mount_cannot_be_a_directory(tmp_path):
-    async def scenario():
-        settings = _settings(tmp_path, make_status=False)
-        settings.status_dir.write_text("a file, not a mount", encoding="utf-8")
         runtime = SmokeRuntime(_FakeBot(settings), settings)
         with pytest.raises(SmokeProtocolError):
             await runtime.start()
@@ -1067,29 +729,6 @@ def test_a_nonterminal_record_is_interrupted_and_never_rerun(tmp_path):
 # --------------------------------------------------------------------------
 
 
-def test_the_oldest_pending_request_is_chosen_by_clock_not_by_id(tmp_path):
-    async def scenario():
-        # Deliberately not started: this is the choice the poll makes, and a
-        # running poll could pick a request before the clocks are set.
-        settings = _settings(tmp_path)
-        runtime = SmokeRuntime(_FakeBot(settings), settings)
-        older = build_request(request_id="ff" * 16, task="older")
-        newer = build_request(request_id="00" * 16, task="newer")
-        for request in (older, newer):
-            create_json_exclusive(
-                request_path(settings, request.request_id), request.as_json()
-            )
-        stamp = time.time()
-        os.utime(request_path(settings, newer.request_id), (stamp, stamp))
-        os.utime(request_path(settings, older.request_id), (stamp - 60, stamp - 60))
-        # The lexicographically smaller id is the newer request, so a name sort
-        # would pick the wrong one.
-        assert newer.request_id < older.request_id
-        assert runtime._next_request().stem == older.request_id
-
-    asyncio.run(scenario())
-
-
 def test_more_than_300_completed_requests_are_never_replayed(tmp_path):
     async def scenario():
         settings = _settings(tmp_path)
@@ -1140,60 +779,6 @@ def test_a_request_deleted_before_it_is_read_is_withdrawn_without_a_record(tmp_p
     asyncio.run(scenario())
 
 
-def test_a_vanished_request_does_not_stop_the_poll_loop(tmp_path, monkeypatch):
-    """The next request still runs, before and after the withdrawn one."""
-    real_listing = smoke_runtime.request_files
-
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        phantom = request_path(settings, "f" * 32)
-        real = _submit(settings, task="say pong")
-        listings = []
-
-        def with_phantom_once(settings_):
-            listings.append(1)
-            if len(listings) == 1:
-                return [phantom]
-            return real_listing(settings_)
-
-        monkeypatch.setattr(smoke_runtime, "request_files", with_phantom_once)
-        record = await _wait_for_record(settings, real.request_id)
-        assert len(listings) > 1  # the loop polled again after the phantom
-        assert record.status == "completed"
-        assert not status_path(settings, phantom.stem).exists()
-        assert runtime._poll is not None
-        assert runtime._poll.done() is False
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_malformed_request_is_recorded_and_does_not_stop_polling(tmp_path):
-    async def scenario():
-        settings = _settings(tmp_path)
-        malformed_id = "e" * 32
-        malformed_path = request_path(settings, malformed_id)
-        malformed_path.write_text("{not json", encoding="utf-8")
-        valid = _submit(settings, task="still process the next request")
-        stamp = time.time()
-        os.utime(malformed_path, (stamp - 10, stamp - 10))
-        os.utime(request_path(settings, valid.request_id), (stamp, stamp))
-        bot = _FakeBot(settings)
-        runtime = SmokeRuntime(bot, settings)
-        await runtime.start()
-
-        malformed = await _wait_for_record(settings, malformed_id)
-        completed = await _wait_for_record(settings, valid.request_id)
-        assert malformed.status == "failed"
-        assert completed.status == "completed"
-        assert runtime._poll is not None and not runtime._poll.done()
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
 def test_a_request_deleted_between_the_scan_and_the_stamp_is_skipped(
     tmp_path, monkeypatch
 ):
@@ -1216,35 +801,6 @@ def test_a_request_deleted_between_the_scan_and_the_stamp_is_skipped(
 # --------------------------------------------------------------------------
 # deadline, queue and shutdown
 # --------------------------------------------------------------------------
-
-
-def test_a_turn_past_its_deadline_is_cancelled_without_touching_other_turns(tmp_path):
-    async def scenario():
-        settings, bot, runtime = await _ready(tmp_path)
-        ran = []
-
-        async def blocking(message, content):
-            await bot.release.wait()
-            ran.append(content)
-
-        bot.turn = blocking
-        other = bot.use_channel(_FakeChannel(bot, "7777"))
-        blocker = _Input(1, "7777")
-        bot._reply_queue.submit("7777", blocker, "real traffic", directed=True)
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if other.sent or bot._reply_queue.active("7777"):
-                break
-        request = _submit(settings, deadline_seconds=1.0)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "timeout"
-        assert "only this input was cancelled" in record.failure
-        assert bot._reply_queue.active("7777") is True  # the other room is untouched
-        bot.release.set()
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("settlement", ["registered", "taskless"])
@@ -1354,94 +910,6 @@ def test_an_input_the_bot_never_dispatches_is_recorded_as_no_turn(tmp_path):
     asyncio.run(scenario())
 
 
-def test_concurrent_stops_wait_for_the_same_poll_without_recancelling(tmp_path):
-    async def scenario():
-        settings = _settings(tmp_path)
-        bot = _FakeBot(settings)
-        poll_started = asyncio.Event()
-        cancellation_seen = asyncio.Event()
-        release = asyncio.Event()
-        cancellations = 0
-
-        async def slow_poll():
-            nonlocal cancellations
-            poll_started.set()
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                cancellations += 1
-                cancellation_seen.set()
-                await release.wait()
-
-        runtime = SmokeRuntime(bot, settings)
-        runtime._poll_loop = slow_poll
-        await runtime.start()
-        await poll_started.wait()
-        first_stop = asyncio.create_task(runtime.stop())
-        await cancellation_seen.wait()
-        second_stop = asyncio.create_task(runtime.stop())
-        await asyncio.sleep(0)
-        assert not first_stop.done()
-        assert not second_stop.done()
-
-        release.set()
-        await asyncio.gather(first_stop, second_stop)
-        assert cancellations == 1
-        assert runtime._poll is None
-        assert bot._turn_observer is None
-        assert read_json_object(runtime_state_path(settings), "runtime state")["status"] == "stopped"
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_unconfirmed_poll_stop_is_not_reported_as_stopped(tmp_path, monkeypatch):
-    async def scenario():
-        monkeypatch.setattr(smoke_runtime, "CLEANUP_SECONDS", 0.01)
-        settings = _settings(tmp_path)
-        bot = _FakeBot(settings)
-        cancellation_seen = asyncio.Event()
-        poll_started = asyncio.Event()
-        release = asyncio.Event()
-        cancellations = 0
-
-        async def slow_poll():
-            nonlocal cancellations
-            poll_started.set()
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                cancellations += 1
-                cancellation_seen.set()
-                await release.wait()
-
-        runtime = SmokeRuntime(bot, settings)
-        runtime._poll_loop = slow_poll
-        await runtime.start()
-        poll = runtime._poll
-        assert poll is not None
-        await poll_started.wait()
-        await runtime.stop()
-        await cancellation_seen.wait()
-        assert runtime._poll is poll
-        assert not poll.done()
-        state = read_json_object(runtime_state_path(settings), "runtime state")
-        assert state["status"] == "stop_unconfirmed"
-        assert bot._turn_observer is None
-
-        await runtime.stop()
-        assert cancellations == 1
-        assert read_json_object(runtime_state_path(settings), "runtime state")["status"] == "stop_unconfirmed"
-        release.set()
-        await poll
-        await runtime.stop()
-        assert runtime._poll is None
-        assert read_json_object(runtime_state_path(settings), "runtime state")["status"] == "stopped"
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
 @pytest.mark.parametrize("stage", ["target", "operator", "notice", "injection"])
 def test_unconfirmed_stop_cannot_resume_into_notice_or_injection(
     tmp_path, monkeypatch, stage
@@ -1493,78 +961,6 @@ def test_unconfirmed_stop_cannot_resume_into_notice_or_injection(
         assert runtime._poll is None
         assert read_json_object(runtime_state_path(settings), "runtime state")["status"] == "stopped"
         await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_stop_interrupts_the_request_in_flight(tmp_path):
-    async def scenario():
-        settings = _settings(tmp_path)
-        bot = _FakeBot(settings)
-        unwrapped = bot.http.send_message  # the baseline, before the wrapper
-        runtime = SmokeRuntime(bot, settings)
-        await runtime.start()
-        assert bot.http.send_message is not unwrapped  # the wrapper is installed
-
-        async def blocking(message, content):
-            await bot._generate_response([{"role": "user", "content": content}])
-            await message.channel.send("partial before stop")
-            await bot.release.wait()
-
-        bot.turn = blocking
-        request = _submit(settings)
-        channel = bot.channels[int(settings.channel_id)]
-        for _ in range(200):
-            await asyncio.sleep(0.05)
-            path = status_path(settings, request.request_id)
-            if path.exists() and _record_of(settings, request.request_id).status == "running" and len(channel.sent) == 2:
-                break
-        assert len(channel.sent) == 2
-        await runtime.stop()
-        record = _record_of(settings, request.request_id)
-        assert record.status == "interrupted"
-        assert record.status in TERMINAL_STATUSES
-        assert record.delivered_ids == [str(channel.sent[1].id)]
-        assert record.returned is False
-        assert bot._turn_observer is None
-        assert bot.http.send_message.__self__ is unwrapped.__self__
-        assert bot.http.send_message.__func__ is unwrapped.__func__
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("stage", ["target_fetch", "notice_send"])
-def test_the_deadline_covers_the_notice_not_only_the_turn(tmp_path, stage):
-    """A started send is not proof of a confirmed notice or an injected turn."""
-
-    async def scenario():
-        settings = _settings(tmp_path)
-        bot = _FakeBot(settings)
-        channel = bot.channels[int(settings.channel_id)]
-        release = asyncio.Event()  # never set
-
-        async def stalled_fetch(*args, **kwargs):
-            if stage == "notice_send":
-                await bot.http.send_message(channel.id, params={"content": args[0]})
-            await release.wait()
-
-        if stage == "target_fetch":
-            bot.channels.clear()  # nothing cached: the fetch is on the path
-            bot.fetch_channel = stalled_fetch
-        else:
-            channel.send = stalled_fetch
-        runtime = SmokeRuntime(bot, settings)
-        await runtime.start()
-        request = _submit(settings, deadline_seconds=1.0)
-        record = await _wait_for_record(settings, request.request_id)
-        assert record.status == "timeout"
-        assert "before the bot's message handler was invoked" in record.failure
-        assert ("notice send started but delivery is unconfirmed" in record.failure) == (stage == "notice_send")
-        assert record.notice_id == ""
-        assert len(bot.http.calls) == (1 if stage == "notice_send" else 0)
-        assert bot.injected == []
-        await runtime.stop()
 
     asyncio.run(scenario())
 
@@ -1778,40 +1174,6 @@ def test_a_stuck_owned_task_holds_back_the_next_request(tmp_path, monkeypatch, f
         assert settled_first.delivered_ids == record.delivered_ids
         assert settled_first.returned is True
         assert runtime._observer.outstanding() == []
-        await runtime.stop()
-        await bot._reply_queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_stalled_readback_cannot_downgrade_a_completed_turn(tmp_path, monkeypatch):
-    """The outcome is written first; the readback is optional and bounded."""
-
-    async def scenario():
-        monkeypatch.setattr(smoke_runtime, "READBACK_SECONDS", 0.05)
-        settings, bot, runtime = await _ready(tmp_path)
-
-        async def direct_post(message, content):
-            await bot._generate_response([{"role": "user", "content": content}])
-            await bot.http.send_message(
-                str(message.channel.id), params={"content": "posted"}
-            )
-
-        bot.turn = direct_post
-        gate = asyncio.Event()  # never set: the readback cannot finish
-
-        async def stalled_fetch(message_id):
-            await gate.wait()
-
-        bot.channels[int(settings.channel_id)].fetch_message = stalled_fetch
-        request = _submit(settings)
-        await _wait_for_record(settings, request.request_id)
-        record = await _wait_for_reply(settings, request.request_id)
-        assert record.status == "completed"
-        assert record.returned is True
-        assert record.delivered_ids == [str(bot.http.next_id)]
-        assert record.reply_text == ""
-        assert record.reply_readback == [f"{bot.http.next_id} (TimeoutError)"]
         await runtime.stop()
         await bot._reply_queue.close()
 

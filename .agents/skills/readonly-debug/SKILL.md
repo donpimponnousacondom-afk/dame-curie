@@ -36,7 +36,7 @@ There is no dashboard, API, local site server or socket bridge to probe. Do not 
 
 ## Image and request triage
 
-Read `bot_tools.py` (`ImageRequestLog`, `_image_generation_request`, `_native_image_request`), `error_reporting.py`, the tool dispatch in `bot.py` and `tests/test_image_request_logging.py` as needed.
+Read `bot_tools.py` (`ImageRequestLog`, `_image_generation_request`, `_native_image_request`), `error_reporting.py` and the tool dispatch in `bot.py` as needed.
 
 1. Correlate `Image request start` and `done` by `request_id`, not by proximity. Concurrent calls can finish in reverse order.
 2. Safe summary fields: request ID, tool, protocol and operation, requested model, sanitized endpoint, status, `elapsed_ms`, image bytes and format, `error_type`, `incident_id`. Inspect prompt text only when the assignment requires it.

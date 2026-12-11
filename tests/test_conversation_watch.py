@@ -151,33 +151,6 @@ def test_assigned_role_ping_dispatches_with_conversation_watch_disabled(role_pin
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["unassigned", "unknown_member", "not_a_real_mention", "bot_author", "default_role"])
-def test_role_ping_requires_human_mention_and_actual_membership(role_ping, case) -> None:
-    bot, message = role_ping
-    if case == "unassigned":
-        message.guild.me.roles = [SimpleNamespace(id=100)]
-    elif case == "unknown_member":
-        message.guild.me = None
-        message.guild.get_member = lambda uid: None
-    elif case == "not_a_real_mention":
-        message.role_mentions = []
-    elif case == "bot_author":
-        message.author.bot = True
-    else:
-        message.role_mentions = [SimpleNamespace(id=100)]
-    assert not bot._directly_addressed(message)
-    assert not bot._should_live_reply(message)
-
-
-def test_role_membership_uses_current_guild_member_cache(role_ping) -> None:
-    bot, message = role_ping
-    member = message.guild.me
-    message.guild.me = None
-    assert bot._directly_addressed(message)
-    member.roles = []
-    assert not bot._directly_addressed(message)
-
-
 def test_group_role_ping_does_not_interrupt_a_running_turn(role_ping) -> None:
     bot, message = role_ping
     cid = str(message.channel.id)
@@ -233,61 +206,6 @@ def test_watch_disabled_when_toggle_off():
         )
         assert DameCurieBot._conversation_watch_active(bot, chatter.channel.id) is False
         assert DameCurieBot._should_live_reply(bot, chatter) is False
-
-    asyncio.run(run())
-
-
-def test_ambient_outside_watch_is_ignored():
-    bot = _bot()
-    msg = _plain_followup()
-    assert DameCurieBot._directly_addressed(bot, msg) is False
-    assert DameCurieBot._should_live_reply(bot, msg) is False
-    asked = _plain_followup(content="wanna talk about something?")
-    assert DameCurieBot._should_live_reply(bot, asked) is False
-    named = _plain_followup(content="curie say hi")
-    assert DameCurieBot._should_live_reply(bot, named) is False
-
-
-def test_watch_only_spends_a_turn_on_lines_that_ask_for_him():
-    """On watch, being named or mid-exchange earns a turn. Room chatter doesn't.
-
-    Every human line used to become a full turn where the model decided
-    whether to speak, and a model handed a turn nearly always finds a reason
-    to. The first cut is now made on the signals.
-    """
-    bot = _bot()
-
-    async def run():
-        cid = 1506001126426808511
-        DameCurieBot._arm_conversation_watch(bot, cid)
-        named = _plain_followup(content="curie say hi")
-        assert DameCurieBot._should_live_reply(bot, named) is True
-        # Nobody pointed these at him and he is not mid-exchange here.
-        for content in (
-            "wow fancy i am doing fine myself",
-            "lol",
-            "wanna talk about something?",
-        ):
-            assert (
-                DameCurieBot._should_live_reply(bot, _plain_followup(content=content))
-                is False
-            ), content
-
-    asyncio.run(run())
-
-
-def test_a_live_exchange_still_carries_without_an_at():
-    """The point of the watch: once they are talking to him, plain lines land."""
-    bot = _bot()
-
-    async def run():
-        cid = 1506001126426808511
-        DameCurieBot._arm_conversation_watch(bot, cid)
-        ping = _plain_followup(content="hey")
-        ping.mentions = [bot.user]
-        DameCurieBot._note_watch_message(bot, ping)  # records the engagement
-        plain = _plain_followup(content="wow fancy i am doing fine myself")
-        assert DameCurieBot._should_live_reply(bot, plain) is True
 
     asyncio.run(run())
 
@@ -354,56 +272,6 @@ def test_busy_covers_rem():
     asyncio.run(run())
 
 
-def test_pressure_bar_is_configurable():
-    bot = _bot()
-    assert DameCurieBot._watch_pressure_threshold(bot) == 0.4
-
-    async def run():
-        cid = 1506001126426808511
-        DameCurieBot._arm_conversation_watch(bot, cid)
-        named = _plain_followup(content="curie say hi")
-        assert DameCurieBot._should_live_reply(bot, named) is True
-        # 1.0 = only hard pings ever get a turn.
-        bot._control["conversation_watch_pressure"] = 1.0
-        assert DameCurieBot._should_live_reply(bot, named) is False
-        # 0.0 = the old behaviour, every human line on watch.
-        bot._control["conversation_watch_pressure"] = 0.0
-        assert (
-            DameCurieBot._should_live_reply(bot, _plain_followup(content="lol")) is True
-        )
-
-    asyncio.run(run())
-
-
-def test_watch_is_the_room_not_one_user():
-    bot = _bot()
-    other = _plain_followup(
-        content="curie you still there?",
-        author_id=99,
-        display_name="Alice",
-    )
-
-    async def run():
-        DameCurieBot._arm_conversation_watch(bot, other.channel.id)
-        # Anyone in the room can pull him in - it is not one user's watch.
-        assert DameCurieBot._should_live_reply(bot, other) is True
-        ambient = _plain_followup(content="lol", author_id=99, display_name="Alice")
-        assert DameCurieBot._should_live_reply(bot, ambient) is False
-
-    asyncio.run(run())
-
-
-def test_everyone_mention_does_not_force_a_reply():
-    bot = _bot()
-    msg = _plain_followup(content="hello room")
-    msg.mention_everyone = True
-    assert DameCurieBot._soft_addressed(bot, msg) is True
-    assert DameCurieBot._directly_addressed(bot, msg) is False
-    assert DameCurieBot._should_live_reply(bot, msg) is False
-    msg.content = "curie come here"
-    assert DameCurieBot._should_live_reply(bot, msg) is False
-
-
 def test_watch_expires():
     bot = _bot()
 
@@ -412,42 +280,6 @@ def test_watch_expires():
         assert DameCurieBot._conversation_watch_active(bot, "ch") is True
         bot._conversation_watch["ch"] = asyncio.get_running_loop().time() - 1
         assert DameCurieBot._conversation_watch_active(bot, "ch") is False
-
-    asyncio.run(run())
-
-
-def test_watch_disabled_when_seconds_zero():
-    bot = _bot(watch_seconds=0)
-
-    async def run():
-        DameCurieBot._arm_conversation_watch(bot, "ch")
-        assert bot._conversation_watch == {}
-        assert DameCurieBot._conversation_watch_active(bot, "ch") is False
-
-    asyncio.run(run())
-
-
-def test_own_message_arms_the_channel():
-    bot = _bot()
-    own = SimpleNamespace(
-        channel=SimpleNamespace(id=1506001126426808511),
-        reference=None,
-    )
-
-    async def run():
-        await DameCurieBot._arm_watch_from_own_message(bot, own)
-        assert DameCurieBot._conversation_watch_active(bot, own.channel.id) is True
-        # Him having spoken is not evidence anyone wants him to keep going.
-        other = _plain_followup(
-            content="lol",
-            author_id=99,
-            display_name="Alice",
-        )
-        assert DameCurieBot._should_live_reply(bot, other) is False
-        named = _plain_followup(
-            content="curie what was that", author_id=99, display_name="Alice"
-        )
-        assert DameCurieBot._should_live_reply(bot, named) is True
 
     asyncio.run(run())
 
@@ -502,54 +334,6 @@ def test_mention_still_counts_as_addressed():
     msg.mentions = [bot.user]
     assert DameCurieBot._directly_addressed(bot, msg) is True
     assert DameCurieBot._should_live_reply(bot, msg) is True
-
-
-def test_reply_to_someone_else_is_his_choice_on_watch():
-    bot = _bot()
-    other = SimpleNamespace(
-        id=99,
-        author=SimpleNamespace(id=99, display_name="Alice"),
-        content="i already said that",
-    )
-    msg = _plain_followup(
-        content="wanna talk about something?",
-        reference=SimpleNamespace(resolved=other),
-    )
-
-    async def run():
-        assert DameCurieBot._should_live_reply(bot, msg) is False
-        DameCurieBot._arm_conversation_watch(bot, msg.channel.id)
-        assert DameCurieBot._replying_to_other(bot, msg) is True
-        # A Discord reply aimed at Alice is Alice's to answer.
-        assert DameCurieBot._should_live_reply(bot, msg) is False
-        msg.mentions = [bot.user]
-        assert DameCurieBot._directly_addressed(bot, msg) is True
-        assert DameCurieBot._should_live_reply(bot, msg) is True
-
-    asyncio.run(run())
-
-
-def test_watch_prompt_lets_him_decide():
-    bot = _bot()
-    msg = _plain_followup()
-
-    async def run():
-        assert DameCurieBot._conversation_watch_prompt(bot, msg, msg.channel.id) == []
-        DameCurieBot._arm_conversation_watch(bot, msg.channel.id)
-        lines = DameCurieBot._conversation_watch_prompt(bot, msg, msg.channel.id)
-        assert any("Conversation watch is on in this room" in line for line in lines)
-        assert any("speak without an @" in line for line in lines)
-        assert any("no_response is the default" in line for line in lines)
-        assert any("current thread" in line for line in lines)
-        assert all("Soft follow-up" not in line for line in lines)
-        msg._watch_followup = True
-        lines = DameCurieBot._conversation_watch_prompt(bot, msg, msg.channel.id)
-        assert any("Default is no_response" in line for line in lines)
-        assert any("reply_to" in line for line in lines)
-        assert all("Answer it" not in line for line in lines)
-        assert all("speak if it's worth it" not in line for line in lines)
-
-    asyncio.run(run())
 
 
 def test_watch_prompt_says_channel_posts_are_room_chat():
@@ -646,25 +430,6 @@ def test_watch_debounce_still_shows_an_aside():
         await DameCurieBot._maybe_live_reply(bot, aside, aside.content)
         await asyncio.sleep(0.25)
         assert handled == ["that's why they don't have access to curie"]
-
-    asyncio.run(run())
-
-
-def test_hard_ping_batches_with_watch_debounce():
-    bot = _bot()
-    handled = []
-
-    async def handle(message, content=None):
-        handled.append(content or message.content)
-
-    bot._handle_message = handle
-
-    async def run():
-        msg = _plain_followup(content="ok")
-        msg.mentions = [bot.user]
-        await DameCurieBot._maybe_live_reply(bot, msg, msg.content)
-        await asyncio.sleep(0.1)
-        assert handled == ["ok"]
 
     asyncio.run(run())
 

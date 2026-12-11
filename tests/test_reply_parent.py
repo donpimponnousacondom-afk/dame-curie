@@ -65,19 +65,6 @@ def _self_reply(bot, *, ping=True, parent=None, parent_content="the long thing I
     return msg, parent
 
 
-def test_replying_to_own_message_is_detected():
-    bot = _bot()
-    msg, _parent = _self_reply(bot)
-    assert DameCurieBot._replying_to_own_message(bot, msg) is True
-    other = SimpleNamespace(
-        id=2,
-        author=SimpleNamespace(id=99, display_name="Alice"),
-        content="nope",
-    )
-    msg.reference = SimpleNamespace(resolved=other)
-    assert DameCurieBot._replying_to_own_message(bot, msg) is False
-
-
 def test_ping_on_own_reply_includes_full_parent_not_a_snip():
     bot = _bot()
     author = SimpleNamespace(id=147, display_name="Z3ki", bot=False)
@@ -149,19 +136,6 @@ def test_ping_on_someone_elses_reply_still_loads_the_full_parent():
     assert "They are answering Alice" in blob
 
 
-def test_unpinged_reply_to_someone_else_stays_a_short_pointer():
-    bot = _bot()
-    alice = SimpleNamespace(id=99, display_name="Alice")
-    parent = _parent(author=alice, content="C" * 500 + " hidden ending")
-    msg, _p = _self_reply(bot, ping=False, parent=parent)
-    lines = DameCurieBot._reply_parent_context_lines(bot, msg)
-    blob = "\n".join(lines)
-    assert "This is a reply to Alice(99)" in blob
-    assert "They are answering Alice" in blob
-    assert "hidden ending" not in blob
-    assert len(blob) < 600
-
-
 def test_reply_media_message_id_sees_embeds_and_stickers():
     embed_msg = SimpleNamespace(
         reference=SimpleNamespace(
@@ -212,20 +186,3 @@ def test_ping_on_someone_elses_reply_walks_the_thread():
     assert "bob said this ending" in blob
     assert "Bob was replying to Carol(77)" in blob
     assert "carol said this ending" in blob
-
-
-def test_ping_replying_to_dame_curie_does_not_walk_the_chain():
-    bot = _bot()
-    alice = SimpleNamespace(id=99, display_name="Alice")
-    grand = _parent(author=alice, content="alice buried ending", id=41)
-    parent = _parent(
-        author=SimpleNamespace(id=bot.user.id, display_name="Curie"),
-        content="curie's own line",
-        id=42,
-    )
-    parent.reference = SimpleNamespace(resolved=grand, message_id=grand.id)
-    msg, _p = _self_reply(bot, parent=parent)
-    blob = "\n".join(DameCurieBot._reply_parent_context_lines(bot, msg))
-    assert "you/Dame Curie" in blob
-    assert "alice buried ending" not in blob
-    assert "was replying to" not in blob

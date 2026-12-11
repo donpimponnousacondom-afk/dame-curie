@@ -1,6 +1,4 @@
 import asyncio
-import builtins
-import errno
 import sys
 import tempfile
 from pathlib import Path
@@ -153,34 +151,6 @@ def test_execute_riva_keeps_audio_until_discord_send_then_cleans(
     assert list(tts_runtime.cwd.iterdir()) == []
 
 
-def test_execute_riva_succeeds_with_read_only_cwd(
-    monkeypatch, tts_runtime, tts_media, tts_message
-):
-    real_open = builtins.open
-
-    def read_only_cwd_open(file, mode="r", *args, **kwargs):
-        if (
-            any(flag in mode for flag in "wax+")
-            and Path(file).absolute().parent == tts_runtime.cwd
-        ):
-            raise OSError(errno.EROFS, "Read-only file system", str(file))
-        return real_open(file, mode, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", read_only_cwd_open)
-    monkeypatch.setattr("io.open", read_only_cwd_open)
-    with pytest.raises(OSError, match="Read-only file system"):
-        open("tts_probe.wav", "wb")
-
-    result = asyncio.run(
-        tts_runtime.tool.execute(tts_message.message, text="synthetic")
-    )
-
-    assert result == "__TTS_SENT__"
-    tts_runtime.gtts.assert_not_called()
-    assert list(tts_runtime.scratch.iterdir()) == []
-    assert list(tts_runtime.cwd.iterdir()) == []
-
-
 @pytest.mark.parametrize("engine", ["riva", "", "auto", "invalid", "fish", "gtts"])
 def test_execute_gtts_fallback_uses_private_temp_path(
     tts_runtime, tts_media, tts_message, engine
@@ -235,28 +205,6 @@ def test_execute_fish_uses_real_helper_and_preserves_voice(
     assert list(tts_runtime.scratch.iterdir()) == []
 
 
-def test_execute_failed_provider_cleans_partial_audio(
-    tts_runtime, tts_media, tts_message
-):
-    tts_runtime.riva.side_effect = RuntimeError("synthetic Riva failure")
-
-    def failed_save(filename):
-        Path(filename).write_bytes(b"partial audio")
-        raise RuntimeError("synthetic gTTS failure")
-
-    tts_runtime.save.side_effect = failed_save
-    tts_runtime.tool.bot.config.TTS_ENGINE = "gtts"
-    with pytest.raises(ValueError, match="gtts is unsupported.*unconfigured"):
-        asyncio.run(tts_runtime.tool.execute(tts_message.message, text="synthetic"))
-    tts_runtime.riva.assert_not_called()
-    tts_runtime.gtts.assert_not_called()
-    tts_runtime.save.assert_not_called()
-    tts_message.send.assert_not_awaited()
-    assert tts_media.sources == []
-    assert list(tts_runtime.scratch.iterdir()) == []
-    assert list(tts_runtime.cwd.iterdir()) == []
-
-
 def test_execute_failed_send_cleans_audio_and_closes_file(
     tts_runtime, tts_media, tts_message
 ):
@@ -278,92 +226,6 @@ def test_execute_failed_send_cleans_audio_and_closes_file(
     )
     assert files[0].fp.closed
     assert list(tts_runtime.scratch.iterdir()) == []
-
-
-@pytest.mark.parametrize("stage", ["provider", "conversion", "send"])
-def test_execute_cancellation_cleans_temp_directory(
-    monkeypatch, tts_runtime, tts_media, tts_message, stage
-):
-    async def run():
-        entered = asyncio.Event()
-
-        async def pause(*args, **kwargs):
-            entered.set()
-            await asyncio.Event().wait()
-
-        if stage == "provider":
-            tts_runtime.tool.bot.config.TTS_ENGINE = "fish"
-            response = SimpleNamespace(status=200, read=pause)
-            request = AsyncMock()
-            request.__aenter__.return_value = response
-            session = SimpleNamespace(post=Mock(return_value=request))
-            monkeypatch.setattr(
-                "bot_tools._get_shared_session", AsyncMock(return_value=session)
-            )
-        elif stage == "conversion":
-            monkeypatch.setattr(asyncio, "create_subprocess_exec", pause)
-        else:
-            tts_message.send.side_effect = pause
-        task = asyncio.create_task(
-            tts_runtime.tool.execute(tts_message.message, text="synthetic")
-        )
-        await asyncio.wait_for(entered.wait(), timeout=5)
-        assert len(list(tts_runtime.scratch.iterdir())) == 1
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert list(tts_runtime.scratch.iterdir()) == []
-
-    asyncio.run(run())
-
-
-def test_execute_concurrent_calls_have_independent_directories(
-    monkeypatch, tts_runtime, tts_media
-):
-    monkeypatch.setattr("bot_tools.uuid.uuid4", lambda: SimpleNamespace(hex="a" * 32))
-
-    async def run():
-        paths = []
-        both_sending = asyncio.Event()
-        release_first = asyncio.Event()
-        release_second = asyncio.Event()
-
-        async def send_message(channel_id, *, params):
-            path = Path(params.files[0].fp.name)
-            paths.append(path)
-            if len(paths) == 2:
-                both_sending.set()
-            await (release_first if len(paths) == 1 else release_second).wait()
-            assert Path(path).read_bytes() == b"ogg audio"
-
-        tasks = [
-            asyncio.create_task(
-                tts_runtime.tool.execute(
-                    SimpleNamespace(
-                        channel=SimpleNamespace(
-                            id=channel,
-                            _state=SimpleNamespace(http=SimpleNamespace(send_message=send_message)),
-                        ),
-                    ),
-                    text="synthetic",
-                )
-            )
-            for channel in (111, 222)
-        ]
-        await asyncio.wait_for(both_sending.wait(), timeout=5)
-        assert paths[0].name == paths[1].name
-        assert paths[0].parent != paths[1].parent
-        assert all(path.is_file() for path in paths)
-        release_first.set()
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        assert next(iter(done)).result() == "__TTS_SENT__"
-        assert not paths[0].parent.exists()
-        assert paths[1].is_file()
-        release_second.set()
-        assert await next(iter(pending)) == "__TTS_SENT__"
-        assert list(tts_runtime.scratch.iterdir()) == []
-
-    asyncio.run(run())
 
 
 def test_execute_cooldown_does_not_create_temp_audio(

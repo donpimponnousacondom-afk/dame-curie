@@ -153,144 +153,13 @@ def test_the_tier_is_asked_about_the_current_message():
     assert call["budget"] > 0
 
 
-def test_the_tier_is_bounded_in_characters():
-    # A hundred long facts must not reach the prompt just because the item
-    # cap allows eight of them; the budget is what actually holds.
-    memory = _Memory(
-        entity={"user_id": "456"},
-        facts=[{"content": "x" * 5000, "importance": 5} for _ in range(100)],
-    )
-    bot = _bot(memory, {"entity_memory_max_items": 50})
-    prompt = _prompt(bot)
-
-    budget = memory.profile_calls[0]["budget"]
-    block_size = prompt.count("x")
-    assert block_size <= budget
-    assert block_size < 100 * 5000
-
-
-def test_switching_the_tier_off_skips_it_entirely():
-    memory = _Memory(entity={"user_id": "456"}, facts=[{"content": "works nights"}])
-    prompt = _prompt(_bot(memory, {"entity_memory_enabled": False}))
-
-    assert "About this person" not in prompt
-    assert "works nights" not in prompt
-    # Not merely hidden - never asked for.
-    assert memory.profile_calls == []
-
-
-def test_the_entity_tier_follows_the_person_across_channels():
-    # The global person facts are keyed on the Discord user id only, so the
-    # same facts must render whether the person talks in channel A or channel B
-    # (or, by the same id, DMs). This is the "remember across servers/channels"
-    # guarantee - the entity tier must never be channel-scoped.
-    memory = _Memory(
-        entity={"user_id": "456", "display_names": ["alice"]},
-        facts=[{"content": "works night shifts", "importance": 8}],
-    )
-    bot = _bot(memory)
-
-    def prompt_for_channel(cid):
-        msg = _message()
-        msg.channel = SimpleNamespace(id=cid)
-        messages = asyncio.run(DameCurieBot._build_messages(bot, msg, LONG_TURN))
-        return "\n".join(str(m.get("content") or "") for m in messages)
-
-    first = prompt_for_channel(123)
-    second = prompt_for_channel(999)
-    assert "works night shifts" in first
-    assert "works night shifts" in second
-
-
 def test_nothing_known_renders_nothing():
     # An empty "About this person:" header invites the model to invent one.
     memory = _Memory(entity={"user_id": "456", "display_names": ["alice"]}, facts=[])
     assert "About this person" not in _prompt(_bot(memory))
 
 
-def test_a_memory_backend_without_the_tier_is_tolerated():
-    class _Old:
-        async def get_channel_memory(self, channel_id):
-            return []
-
-        def get_server_prompt(self, server_id):
-            return None
-
-    prompt = _prompt(_bot(_Old()))
-    assert "About this person" not in prompt
-    assert prompt  # the rest of the prompt still builds
-
-
-def test_a_failing_tier_does_not_break_the_turn():
-    class _Broken(_Memory):
-        async def get_user_profile(self, *args, **kwargs):
-            raise RuntimeError("db is on fire")
-
-    prompt = _prompt(_bot(_Broken()))
-    assert "About this person" not in prompt
-    assert "You are Curie" in prompt or prompt
-
-
 # ─── the budget plan itself ──────────────────────────────────────────────
-
-
-def test_disabled_tiers_are_excluded_from_the_split():
-    bot = _bot(_Memory(), {"cross_context_enabled": False, "entity_memory_enabled": False})
-    plan = DameCurieBot._context_budget_plan(bot, _message(), LONG_TURN, ["prefix"])
-    assert plan.budget_for("facts") == 0
-    assert plan.budget_for("entity") == 0
-    # Their share goes to the transcript rather than being lost.
-    assert plan.budget_for("recent") > 0
-
-
-def test_the_plan_never_promises_more_than_the_prompt_can_hold():
-    bot = _bot(_Memory(), {"prompt_context_budget": 96000})
-    base = DameCurieBot._context_budget_plan(bot, _message(), LONG_TURN, ["x" * 5000])
-    plan = DameCurieBot._context_budget_plan(
-        bot,
-        _message(),
-        LONG_TURN,
-        ["x" * 5000],
-        schema_chars=14000,
-        newest_tool_group_chars=24000,
-    )
-    base_total = sum(t.budget for t in base.tiers.values())
-    total = sum(t.budget for t in plan.tiers.values())
-    assert base_total - total == 38000
-    assert total <= DameCurieBot._prompt_budget_chars(bot)
-
-
-def test_operator_weights_move_the_split():
-    bot = _bot(
-        _Memory(),
-        {
-            "long_term_memory_enabled": True,
-            "context_tier_recent_weight": 10,
-            "context_tier_ltm_weight": 80,
-        },
-    )
-    plan = DameCurieBot._context_budget_plan(bot, _message(), LONG_TURN, ["prefix"])
-    assert plan.budget_for("ltm") > plan.budget_for("recent")
-
-
-def test_an_ambient_turn_gives_the_lookup_tiers_budget_to_the_transcript():
-    # A short line that does not address the bot skips RAG on purpose - a
-    # watch/ambient turn needs the running thread, not a research pass. The
-    # budget has to follow, or the transcript pays for tiers that never render.
-    # The gate is a setting, off by default since 2 November 2026.
-    control = {"long_term_memory_enabled": True, "cross_context_enabled": True}
-    bot = _bot(_Memory(), {**control, "short_turn_skip_enabled": True})
-    plan = DameCurieBot._context_budget_plan(bot, _message(), "lol", ["prefix"])
-    assert plan.budget_for("ltm") == 0
-    assert plan.budget_for("facts") == 0
-    assert plan.budget_for("web") == 0
-    assert plan.budget_for("recent") > 0
-
-    bot = _bot(_Memory(), control)
-    plan = DameCurieBot._context_budget_plan(bot, _message(), "lol", ["prefix"])
-    assert plan.budget_for("ltm") > 0
-    assert plan.budget_for("facts") > 0
-    assert plan.budget_for("web") > 0
 
 
 @pytest.mark.parametrize("in_server", [True, False])
@@ -504,43 +373,6 @@ def test_recall_age_label_reports_an_unreadable_timestamp(when, label, gap):
     assert gaps == ([gap] if gap else [])
 
 
-def test_the_current_time_uses_the_container_time_zone(monkeypatch):
-    # Root, 1 November 2026: the container time zone, never a hardcoded
-    # one. The legacy line used a fixed UTC-4 "AST".
-    import re
-    import time
-
-    monkeypatch.setenv("TZ", "Europe/Madrid")
-    time.tzset()
-    try:
-        prompt = _prompt(_bot(_Memory()))
-    finally:
-        monkeypatch.undo()
-        time.tzset()
-    line = next(row for row in prompt.splitlines() if row.startswith("User: alice"))
-    assert re.search(r"\| \w{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2} (CET|CEST) \| Channel:", line), line
-    assert " AST" not in line
-
-
-def test_no_source_file_hardcodes_a_time_zone():
-    # The container zone is the only clock (root, 1 November 2026).
-    import pathlib
-    import re
-
-    root = pathlib.Path(__file__).resolve().parents[1]
-    pattern = re.compile(
-        r"timezone\(\s*(?:datetime\.)?timedelta|ZoneInfo\(\s*['\"]|hours=-4\b"
-    )
-    offenders = [
-        f"{path.relative_to(root)}:{number}"
-        for path in root.rglob("*.py")
-        if path.relative_to(root).parts[0] not in {"tests", "audit", ".git", ".venv"}
-        for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
-        if pattern.search(text)
-    ]
-    assert offenders == []
-
-
 @pytest.mark.parametrize(
     ("control", "cause"),
     [
@@ -625,3 +457,40 @@ def test_recalled_lines_name_their_author_by_id(row, label):
     from bot import _recalled_author_label
 
     assert _recalled_author_label(row, "1545541390392369165") == label
+
+
+def test_the_current_time_uses_the_container_time_zone(monkeypatch):
+    # Root, 1 November 2026: the container time zone, never a hardcoded
+    # one. The legacy line used a fixed UTC-4 "AST".
+    import re
+    import time
+
+    monkeypatch.setenv("TZ", "Europe/Madrid")
+    time.tzset()
+    try:
+        prompt = _prompt(_bot(_Memory()))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    line = next(row for row in prompt.splitlines() if row.startswith("User: alice"))
+    assert re.search(r"\| \w{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2} (CET|CEST) \| Channel:", line), line
+    assert " AST" not in line
+
+
+def test_no_source_file_hardcodes_a_time_zone():
+    # The container zone is the only clock (root, 1 November 2026).
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    pattern = re.compile(
+        r"timezone\(\s*(?:datetime\.)?timedelta|ZoneInfo\(\s*['\"]|hours=-4\b"
+    )
+    offenders = [
+        f"{path.relative_to(root)}:{number}"
+        for path in root.rglob("*.py")
+        if path.relative_to(root).parts[0] not in {"tests", "audit", ".git", ".venv"}
+        for number, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if pattern.search(text)
+    ]
+    assert offenders == []

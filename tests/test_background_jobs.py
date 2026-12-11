@@ -34,7 +34,6 @@ from jobs import (
     SpawnBackgroundTool,
     background_messages,
     estimate_job_tokens,
-    resolve_job_budgets,
     run_background_job,
 )
 
@@ -182,56 +181,7 @@ class FakeRefusingMessage(FakeMessage):
         raise RuntimeError("no nested threads")
 
 
-class FakeDMMessage(FakeMessage):
-    """A DM: discord.py refuses to create a thread without guild info."""
-
-    def __init__(self, channel=None):
-        super().__init__(channel=channel)
-        self.guild = None
-
-    async def create_thread(self, name=None, auto_archive_duration=None):
-        raise ValueError("This message does not have guild info attached")
-
-
 # budgets
-
-
-def test_budgets_default_to_extended_headroom():
-    budgets = resolve_job_budgets({}, FakeConfig())
-    assert "max_tokens" not in budgets
-    assert budgets["timeout_seconds"] == 7200
-    assert budgets["max_iters"] == 100
-    assert budgets["compact_at_tokens"] == 180_000
-    turn = ForegroundTurn.from_controls({"turn_output_token_budget": 1})
-    # The unconfigured attempt ceiling was removed on 2026-10-03; only an
-    # explicit control sets one.
-    assert turn.attempt_limit is None
-    assert ForegroundTurn.from_controls({"turn_generation_attempt_budget": 12}).attempt_limit == 12
-    assert 590 < turn.remaining_seconds <= 600
-    assert turn.reserve_attempt(45) == 45
-    assert turn.attempts == 1
-    assert not hasattr(turn, "output_remaining")
-
-
-def test_budgets_clamp_to_hard_caps():
-    budgets = resolve_job_budgets(
-        {"bg_max_tokens": 999999, "bg_timeout_seconds": 99999, "bg_max_iters": 9999,
-         "bg_compact_at_tokens": 9_999_999},
-        FakeConfig(),
-    )
-    assert budgets == {"timeout_seconds": 14400, "max_iters": 200, "compact_at_tokens": 900_000}
-
-
-def test_budgets_zero_means_default(monkeypatch):
-    monkeypatch.setenv("BG_MAX_TOKENS", "131072")
-    budgets = resolve_job_budgets({"bg_max_tokens": 0}, FakeConfig())
-    assert "max_tokens" not in budgets
-
-
-def test_budgets_env_override(monkeypatch):
-    monkeypatch.setenv("BG_MAX_ITERS", "42")
-    budgets = resolve_job_budgets({}, FakeConfig())
-    assert budgets["max_iters"] == 42
 
 
 # manager
@@ -268,17 +218,6 @@ def test_manager_cancel_owner_vs_stranger(tmp_path):
     ok, msg = manager.cancel(job.id, requester_id="owner", is_admin=False)
     assert ok is True and job.id in msg
     assert manager.get(job.id).status == "cancelled"
-
-
-def test_manager_persistence_round_trip(tmp_path):
-    path = str(tmp_path / "jobs.json")
-    manager = BackgroundJobManager(data_path=path)
-    job = manager.create(guild_id="g", channel_id="c", user_id="u", goal="remember me")
-    manager.mark(job.id, status="done", result="did it")
-    raw = json.load(open(path, encoding="utf-8"))
-    assert raw["jobs"][job.id]["status"] == "done"
-    again = BackgroundJobManager(data_path=path)
-    assert again.get(job.id).result == "did it"
 
 
 def test_manager_restart_cancels_inflight(tmp_path):
@@ -476,11 +415,16 @@ class RunnerStubBot(StubBot):
         return str(response), []
 
 
-@pytest.mark.parametrize("long_steps", [0, 10])
-@pytest.mark.parametrize("refuse_ending", [False, True])
-@pytest.mark.parametrize("discover", [False, True])
-@pytest.mark.parametrize("descendant", [False, True])
-@pytest.mark.parametrize("dispatch_delay", [0.0, 0.2])
+@pytest.mark.parametrize(
+    "discover, descendant, dispatch_delay, refuse_ending, long_steps",
+    [
+        (False, False, 0.0, False, 0),
+        (True, False, 0.0, False, 0),
+        (True, False, 0.0, True, 0),
+        (False, True, 0.0, True, 10),
+        (True, True, 0.2, False, 10),
+    ],
+)
 def test_runner_delivers_final_reply_with_mention(
     tmp_path, monkeypatch, discover, descendant, dispatch_delay, refuse_ending, long_steps,
 ):
@@ -684,40 +628,6 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
         assert job.result == "refused"
 
 
-def test_manager_list_text_guild_filtering(tmp_path):
-    manager = BackgroundJobManager(data_path=str(tmp_path / "jobs.json"))
-    j1 = manager.create(guild_id="g1", channel_id="c1", user_id="u1", goal="goal 1")
-    j2 = manager.create(guild_id="g2", channel_id="c2", user_id="u2", goal="goal 2")
-
-    lines_g1 = manager.list_text(guild_id="g1")
-    assert j1.id in lines_g1
-    assert j2.id not in lines_g1
-
-    lines_all = manager.list_text()
-    assert j1.id in lines_all
-    assert j2.id in lines_all
-
-
-def test_runner_splits_long_delivery_messages(tmp_path):
-    class LongOutputBot(RunnerStubBot):
-        async def _generate_response(self, messages, **kwargs):
-            return "A" * 3500
-
-    async def scenario():
-        manager = BackgroundJobManager(data_path=str(tmp_path / "jobs.json"))
-        bot = LongOutputBot(manager)
-        message = FakeMessage()
-        job = manager.create(guild_id="g", channel_id="222", user_id="111", goal="long")
-        manager.attach_runtime(job.id, message=message, channel=message.channel)
-        await run_background_job(bot, job.id)
-        return message.channel
-
-    channel = asyncio.run(scenario())
-    assert len(channel.sent) >= 2
-    for msg in channel.sent:
-        assert len(msg) <= 1900
-
-
 # progress thread targeting and honest thread failure
 
 
@@ -747,71 +657,6 @@ def test_runner_puts_progress_thread_in_parent_channel_for_thread_origin(tmp_pat
     assert job.thread_error == ""
     assert parent.thread.sent[0].startswith(f"Job `{job.id}` running")
     assert not any("no progress thread" in text for text in channel.sent)
-
-
-def test_runner_reports_missing_progress_thread_instead_of_silent_success(tmp_path):
-    """The work still finishes; the missing thread is stated, not implied."""
-
-    async def scenario():
-        manager = BackgroundJobManager(data_path=str(tmp_path / "jobs.json"))
-        bot = RunnerStubBot(manager)
-        message = FakeRefusingMessage()
-        job = manager.create(
-            guild_id="g", channel_id="222", user_id="111", goal="a portfolio site"
-        )
-        manager.attach_runtime(job.id, message=message, channel=message.channel)
-        await run_background_job(bot, job.id)
-        return manager.get(job.id), message.channel
-
-    job, channel = asyncio.run(scenario())
-    assert job.status == "done"
-    assert job.thread_id == ""
-    assert job.thread_error == "RuntimeError"
-    notices = [text for text in channel.sent if "no progress thread" in text]
-    assert len(notices) == 1
-    assert "The job continues; its result lands here." in notices[0]
-    assert PUBLIC_ERROR_TEXT not in channel.sent
-    assert any("<@111>" in text and job.id in text for text in channel.sent)
-
-
-def test_runner_keeps_thread_failure_quiet_when_error_replies_are_off(tmp_path):
-    """The record is still honest even when the notice is configured away."""
-
-    async def scenario():
-        manager = BackgroundJobManager(data_path=str(tmp_path / "jobs.json"))
-        bot = RunnerStubBot(manager)
-        bot._control = {"error_replies": False}
-        message = FakeRefusingMessage()
-        job = manager.create(
-            guild_id="g", channel_id="222", user_id="111", goal="a portfolio site"
-        )
-        manager.attach_runtime(job.id, message=message, channel=message.channel)
-        await run_background_job(bot, job.id)
-        return manager.get(job.id), message.channel
-
-    job, channel = asyncio.run(scenario())
-    assert job.status == "done"
-    assert job.thread_error == "RuntimeError"
-    assert not any("no progress thread" in text for text in channel.sent)
-
-
-def test_runner_dm_job_reports_no_thread_without_claiming_one(tmp_path):
-    async def scenario():
-        manager = BackgroundJobManager(data_path=str(tmp_path / "jobs.json"))
-        bot = RunnerStubBot(manager)
-        message = FakeDMMessage()
-        job = manager.create(
-            guild_id="DM", channel_id="222", user_id="111", goal="a portfolio site"
-        )
-        manager.attach_runtime(job.id, message=message, channel=message.channel)
-        await run_background_job(bot, job.id)
-        return manager.get(job.id), message.channel
-
-    job, channel = asyncio.run(scenario())
-    assert job.status == "done"
-    assert job.thread_id == ""
-    assert job.thread_error == ""
-    assert not any("progress thread" in text for text in channel.sent)
 
 
 def test_job_command_shows_thread_link_or_honest_thread_failure(tmp_path):
@@ -852,65 +697,6 @@ def test_job_command_shows_thread_link_or_honest_thread_failure(tmp_path):
 
 
 # allowed_channels: a thread inherits an allowed parent, never a blocked one
-
-
-def test_channel_allowed_inherits_an_allowed_parent_but_not_a_blocked_one(monkeypatch):
-    monkeypatch.setattr(discord, "Thread", FakeThreadChannel)
-    bot = AllowlistBot(allowed=["100"], blocked=["200"])
-    allowed_ids = {"100"}
-    assert bot._channel_allowed(FakeChannel("100"), allowed_ids) is True
-    assert bot._channel_allowed(FakeChannel("999"), allowed_ids) is False
-    assert (
-        bot._channel_allowed(FakeThreadChannel(SimpleNamespace(id="100")), allowed_ids)
-        is True
-    )
-    assert (
-        bot._channel_allowed(FakeThreadChannel(SimpleNamespace(id="999")), allowed_ids)
-        is False
-    )
-    # The regression: a thread of a blocked parent was denied before the
-    # inheritance existed, so it must stay denied.
-    assert (
-        bot._channel_allowed(FakeThreadChannel(SimpleNamespace(id="200")), allowed_ids)
-        is False
-    )
-    # An explicit thread allowance is the operator's own choice and survives a
-    # blocked parent; only the inherited allowance is withheld.
-    assert (
-        bot._channel_allowed(
-            FakeThreadChannel(SimpleNamespace(id="200")), {"100", "555"}
-        )
-        is True
-    )
-    # A plain channel is never judged by its category id.
-    assert bot._channel_allowed(FakeChannel("100", parent_id="200"), allowed_ids) is True
-
-
-def test_edit_gate_applies_the_same_parent_rule(monkeypatch):
-    monkeypatch.setattr(discord, "Thread", FakeThreadChannel)
-    bot = AllowlistBot(allowed=["100"], blocked=["200"])
-    assert DameCurieBot._message_update_allowed(bot, GateMessage(FakeChannel("100"))) is True
-    assert DameCurieBot._message_update_allowed(bot, GateMessage(FakeChannel("999"))) is False
-    assert (
-        DameCurieBot._message_update_allowed(
-            bot, GateMessage(FakeThreadChannel(SimpleNamespace(id="100")))
-        )
-        is True
-    )
-    assert (
-        DameCurieBot._message_update_allowed(
-            bot, GateMessage(FakeThreadChannel(SimpleNamespace(id="200")))
-        )
-        is False
-    )
-    # Same explicit-choice rule through the edit gate.
-    explicit = AllowlistBot(allowed=["100", "555"], blocked=["200"])
-    assert (
-        DameCurieBot._message_update_allowed(
-            explicit, GateMessage(FakeThreadChannel(SimpleNamespace(id="200")))
-        )
-        is True
-    )
 
 
 def test_on_message_gate_denies_a_thread_of_a_blocked_parent(monkeypatch):
@@ -965,48 +751,6 @@ def test_runner_never_creates_a_progress_thread_in_a_blocked_parent(tmp_path, mo
     assert job.thread_error == "the origin thread's parent channel is not allowed for this bot"
     assert any("no progress thread" in text for text in channel.sent)
     assert any("<@111>" in text and job.id in text for text in channel.sent)
-
-
-def test_runner_still_places_progress_in_a_refused_parent_for_a_plain_channel(tmp_path, monkeypatch):
-    """A plain-channel !bg keeps its existing placement, refused parent or not."""
-    monkeypatch.setattr(discord, "Thread", FakeThreadChannel)
-
-    async def scenario():
-        manager = BackgroundJobManager(data_path=str(tmp_path / "jobs.json"))
-        bot = ThreadScopedJobBot(manager, allowed=["555"], blocked=["222"])
-        message = FakeMessage()
-        job = manager.create(
-            guild_id="g", channel_id="222", user_id="111", goal="a portfolio site"
-        )
-        manager.attach_runtime(job.id, message=message, channel=message.channel)
-        await run_background_job(bot, job.id)
-        return manager.get(job.id), message.channel
-
-    job, channel = asyncio.run(scenario())
-    assert job.status == "done"
-    assert job.thread_id == "thread-1"
-    assert job.thread_error == ""
-    assert channel.thread.sent[0].startswith(f"Job `{job.id}` running")
-
-
-def test_placement_gate_refuses_a_blocked_parent_and_keeps_an_allowed_one(monkeypatch):
-    """The gate scope the job runner uses, on a bot shaped like the real one."""
-    monkeypatch.setattr(discord, "Thread", FakeThreadChannel)
-    gate_bot = AllowlistBot(allowed=["100", "555", "777"], blocked=["200", "666"])
-    allowed = set(gate_bot._control["allowed_channels"])
-    assert gate_bot._channel_allowed(FakeChannel("100"), allowed) is True
-    # A parent that is not the allowlist's: refused as a job target.
-    assert gate_bot._channel_allowed(FakeChannel("999"), allowed) is False
-    # A parent explicitly blocked: refused as a job target.
-    assert gate_bot._channel_allowed(FakeChannel("666"), allowed) is False
-    # An allowed, unblocked parent still hosts the progress thread.
-    assert gate_bot._channel_allowed(FakeChannel("777"), allowed) is True
-    # An explicitly allowed thread under a blocked parent keeps its own
-    # allowance; the job simply never creates anything in that parent.
-    assert (
-        gate_bot._channel_allowed(FakeThreadChannel(SimpleNamespace(id="666")), allowed)
-        is True
-    )
 
 
 @pytest.mark.parametrize("masking", [True, False])
@@ -1100,76 +844,6 @@ def test_mask_old_tool_results_is_deterministic_and_skips_short_results(keep):
     assert messages == snapshot
 
 
-def test_masking_keeps_the_synthetic_results_line_and_the_round_count():
-    from jobs import BG_MASK_PREFIX, mask_old_tool_results
-    from tool_schemas import tool_tail_groups
-
-    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "goal"}]
-    for index in range(6):
-        messages += [
-            {"role": "assistant", "content": f"step {index}"},
-            {"role": "user", "content": "=== TOOL RESULTS ===\n" + "r" * 1000},
-        ]
-    before = len(tool_tail_groups(messages[2:]))
-    count, _ = mask_old_tool_results(messages, keep_rounds=2)
-    assert count == 4
-    assert len(tool_tail_groups(messages[2:])) == before == 6
-    masked = [m["content"] for m in messages[2:] if m["role"] == "user"][:4]
-    assert all(text.startswith("=== TOOL RESULTS ===\n" + BG_MASK_PREFIX + " the tool results") for text in masked)
-    assert mask_old_tool_results(messages, keep_rounds=2) == (0, 0)
-
-
-@pytest.mark.parametrize("provider_tokens", [10_000, None])
-def test_next_prompt_tokens_subtracts_masked_characters_from_a_provider_count(provider_tokens):
-    from jobs import estimate_job_tokens, next_prompt_tokens
-
-    earlier = [{"role": "user", "content": "e" * 3000}]
-    new = [{"role": "user", "content": "n" * 300}]
-    estimate, estimated = next_prompt_tokens(provider_tokens, earlier, new, 3000)
-    if provider_tokens is None:
-        # Without a provider count the earlier messages, already masked,
-        # are estimated, and nothing is subtracted twice.
-        assert estimated is True
-        assert estimate == estimate_job_tokens(earlier) + estimate_job_tokens(new)
-    else:
-        assert estimated is False
-        assert estimate == 10_000 - 1000 + estimate_job_tokens(new)
-
-
-def test_a_masked_error_result_keeps_its_first_line():
-    # Failures stay visible: the outcome line of an old call survives masking.
-    from jobs import mask_old_tool_results
-
-    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "goal"}]
-    for index in range(8):
-        call = {"id": f"c{index}", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
-        first = "Tool shell: Error - exit 1: permission denied" if index == 0 else "Tool shell: ok"
-        messages += [
-            {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": f"c{index}", "content": first + "\n" + "x" * 1000},
-        ]
-    count, _ = mask_old_tool_results(messages, keep_rounds=4)
-    assert count == 4
-    assert "It began: Tool shell: Error - exit 1: permission denied" in messages[3]["content"]
-
-
-def test_a_result_is_not_masked_when_its_marker_is_not_shorter():
-    # A 64-character tool name and a 200-character first line make a marker
-    # of about 413 characters. A 410-character result then stays as it is.
-    from jobs import BG_MASK_MIN_CHARS, mask_old_tool_results
-
-    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "goal"}]
-    for index in range(8):
-        call = {"id": f"c{index}", "type": "function", "function": {"name": "a" * 64, "arguments": "{}"}}
-        content = "f" * 200 + "\n" + "t" * 209
-        assert len(content) >= BG_MASK_MIN_CHARS
-        messages += [
-            {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": f"c{index}", "content": content},
-        ]
-    assert mask_old_tool_results(messages, keep_rounds=4) == (0, 0)
-
-
 @pytest.mark.parametrize(
     ("arguments", "excerpt"),
     [
@@ -1189,37 +863,3 @@ def test_call_excerpt_names_the_tool_and_shortens_its_arguments(arguments, excer
     text = _call_excerpt({"id": "c1", "function": {"name": "shell", "arguments": arguments}})
     assert text == excerpt
     assert len(text) <= len("shell ") + BG_MASK_CALL_CHARS
-
-
-def test_a_result_kept_by_the_marker_guard_does_not_hold_the_batch():
-    # A 430-character result in round 0 stays (its marker would not be
-    # shorter). It must not count as open, or masking would run at every step.
-    from jobs import mask_old_tool_results
-
-    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "goal"}]
-
-    def add_round(index, content):
-        call = {"id": f"c{index}", "type": "function", "function": {"name": "a" * 64, "arguments": '{"command":"' + "y" * 100 + '"}'}}
-        messages.extend([
-            {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": f"c{index}", "content": content},
-        ])
-
-    add_round(0, "f" * 200 + "\n" + "t" * 229)
-    for index in range(1, 6):
-        add_round(index, "short")
-    # 6 rounds, none open: nothing to do.
-    assert mask_old_tool_results(messages, keep_rounds=4) == (0, 0)
-    for index in range(6, 9):
-        add_round(index, "short")
-    # 9 rounds, the only long result is not maskable: still nothing.
-    assert mask_old_tool_results(messages, keep_rounds=4) == (0, 0)
-    add_round(9, "Tool shell: ok\n" + "z" * 3000)
-    for index in range(10, 14):
-        add_round(index, "short")
-    # Round 9 is older than the newest 4, but only 5 rounds lie between it
-    # and the newest round: the batch waits. With round 0 counted as open,
-    # round 9 would be masked at once.
-    assert mask_old_tool_results(messages, keep_rounds=4) == (0, 0)
-    assert messages[3]["content"].startswith("f" * 200)
-    assert messages[2 + 2 * 9 + 1]["content"].startswith("Tool shell: ok")

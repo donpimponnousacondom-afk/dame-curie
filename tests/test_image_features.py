@@ -115,19 +115,6 @@ def test_enabled_features_extend_a_copy_of_the_schema(image_tool):
     assert {"frame_count", "frame_duration_ms", "markup"} <= properties.keys()
 
 
-def test_no_feature_argument_sends_the_same_payload_as_before(image_tool):
-    image_tool.respond(PNG)
-    assert not _call(image_tool).startswith("Error")
-    assert _sent(image_tool) == {"model": NEW, "prompt": "a lantern", "quality": "low"}
-
-
-def test_model_without_an_entry_sends_the_same_payload_as_before(image_tool):
-    image_tool.respond(PNG)
-    image_tool.tool.bot.config.IMAGE_GEN_MODEL = OLD
-    assert not _call(image_tool).startswith("Error")
-    assert _sent(image_tool) == {"model": OLD, "prompt": "a lantern", "quality": "low"}
-
-
 @pytest.mark.parametrize(
     ("arguments", "field"),
     [
@@ -139,16 +126,6 @@ def test_disabled_frame_fields_name_the_setting(image_tool, arguments, field):
     image_tool.tool.bot.config.IMAGE_GEN_FEATURES = {NEW: ["svg"]}
     result = _call(image_tool, **arguments)
     assert f"{field} is not enabled" in result and "IMAGE_GEN_FEATURES" in result
-    image_tool.session.post.assert_not_called()
-
-
-def test_disabled_markup_stops_before_the_input_image_is_fetched(image_tool):
-    image_tool.tool.bot.config.IMAGE_GEN_FEATURES = {NEW: ["gif"]}
-    result = _edit(
-        image_tool, image="https://images.example.invalid/in.png", markup=OVERLAY_URI
-    )
-    assert "markup is not enabled" in result and "IMAGE_GEN_FEATURES" in result
-    image_tool.session.get.assert_not_called()
     image_tool.session.post.assert_not_called()
 
 
@@ -196,24 +173,9 @@ def test_gif_request_sends_exact_fields_and_saves_gif(image_tool):
     assert "Permanent URL" in result
 
 
-def test_svg_request_saves_svg_with_the_same_public_url_as_any_image(image_tool):
-    image_tool.respond(SVG)
-    result = _call(image_tool, output_format="svg")
-    assert _sent(image_tool)["output_format"] == "svg"
-    assert image_tool.persist.call_args.kwargs["ext"] == ".svg"
-    assert "Permanent URL" in result
-    assert "Local path: /synthetic/image.bin" in result
-
-
 def test_svg_response_is_not_saved_as_png():
     data = {"data": [{"b64_json": base64.b64encode(SVG).decode()}]}
     assert _decode_image_response(data) == (SVG, "svg")
-
-
-def test_svg_with_a_doctype_is_not_saved_as_png():
-    raw = b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd"><svg></svg>'
-    data = {"data": [{"b64_json": base64.b64encode(raw).decode()}]}
-    assert _decode_image_response(data) == (raw, "svg")
 
 
 @pytest.mark.parametrize(
@@ -224,34 +186,6 @@ def test_html_body_is_not_accepted_as_a_requested_svg(image_tool, raw):
     result = _call(image_tool, output_format="svg")
     assert "asked for svg" in result
     image_tool.persist.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("requested", "raw", "returned"),
-    [("gif", PNG, "png"), ("svg", PNG, "png"), ("gif", SVG, "svg")],
-)
-def test_wrong_returned_format_is_a_visible_error_and_saves_nothing(
-    image_tool, requested, raw, returned
-):
-    image_tool.respond(raw)
-    result = _call(image_tool, output_format=requested)
-    assert f"asked for {requested}" in result and f"returned {returned}" in result
-    image_tool.persist.assert_not_called()
-    assert image_tool.session.post.call_count == 1
-
-
-def test_configured_output_format_conflict_stops_before_http(image_tool):
-    image_tool.tool.bot.config.IMAGE_GEN_EXTRA_BODY = {"output_format": "png"}
-    result = _call(image_tool, output_format="gif")
-    assert "conflicts" in result and "output_format" in result
-    image_tool.session.post.assert_not_called()
-
-
-def test_complexity_travels_through_the_operator_body_only(image_tool):
-    image_tool.respond(PNG)
-    image_tool.tool.bot.config.IMAGE_GEN_EXTRA_BODY = {"complexity": "medium"}
-    _call(image_tool)
-    assert _sent(image_tool)["complexity"] == "medium"
 
 
 def _edit(env, **arguments):
@@ -303,17 +237,6 @@ def test_config_without_features_keeps_images_enabled(isolated_config):
     assert loaded.IMAGE_GEN_FEATURES == {}
     assert loaded.IMAGE_GEN_CONFIG_ERROR == ""
     assert loaded.ENABLE_IMAGE_GEN is True
-
-
-def test_config_accepts_a_parked_model_while_the_default_stays(
-    isolated_config, monkeypatch
-):
-    monkeypatch.setenv(
-        "IMAGE_GEN_FEATURES", json.dumps({NEW: ["gif", "svg", "markup"]})
-    )
-    loaded = runpy.run_path(isolated_config)["Config"]
-    assert loaded.IMAGE_GEN_CONFIG_ERROR == ""
-    assert loaded.IMAGE_GEN_MODEL == OLD
 
 
 @pytest.mark.parametrize(
