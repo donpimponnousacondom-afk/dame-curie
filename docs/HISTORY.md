@@ -25,6 +25,7 @@ Dated milestones and the Git references that recover retired material. Historica
 | 11 December 2026 | Root: the blacklist takes servers, categories, channels and threads. Nothing from such a place reaches her code. It replaces the hardcoded channel name `crazyshit`. |
 | 11 December 2026 | Root: her memory has no boundaries between DMs, groups, channels and servers. She decides what she shares where. Root accepts the risk in this experimental version. Do not add memory scopes or privacy limits. |
 | 11 December 2026 | Root: remove the test bloat before new work. |
+| 11 December 2026 | Root: try Parallel (`parallel.ai`, 5 dollars per month) as a second search tool. `web_search` stays as it is. Root decides later which one stays. |
 
 ## Recovery references
 

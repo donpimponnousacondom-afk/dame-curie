@@ -354,6 +354,7 @@ KNOWN_TOOLS = [
     "guide",
     "spawn_background",
     "web_search",
+    "parallel_search",
     "no_response",
     "shell",
     "site_status",

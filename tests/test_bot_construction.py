@@ -50,6 +50,7 @@ def protect(event, args):
 
 sys.addaudithook(protect)
 from bot import DameCurieBot
+from error_reporting import redact_sensitive_text
 
 
 async def construct():
@@ -69,6 +70,10 @@ async def construct():
     assert instance.user is None
     assert '_close_blacklisted_routes' in instance.http.request.__qualname__
     assert instance.command_prefix == os.environ['COMMAND_PREFIX']
+    key = os.environ['DAME_CURIE_PARALLEL_API_KEY']
+    assert ('parallel_search' in instance.tools) is bool(key)
+    assert 'web_search' in instance.tools
+    assert not key or key not in redact_sensitive_text(key)
     assert instance.ai_provider._session is None
     assert not instance.ai_provider.available
     assert not instance.memory._embed_tasks
@@ -119,6 +124,7 @@ def test_actual_bot_constructor_keeps_state_outside_read_only_source(
         "DAME_CURIE_PROMPTS_DIR": str(state / "prompts") if external_prompts else "",
         "DISCORD_TOKEN": "synthetic-constructor-token-never-used",
         "COMMAND_PREFIX": command_prefix,
+        "DAME_CURIE_PARALLEL_API_KEY": "synthetic-parallel-key" if external_prompts else "",
         "DAME_CURIE_ADMIN_PASSWORD": "synthetic-constructor-password-never-used",
         "OPENAI_BASE_URL": "http://127.0.0.1:9/v1",
         "OPENAI_MODEL": "synthetic-no-network-model",

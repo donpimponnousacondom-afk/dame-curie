@@ -54,7 +54,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "send_message", "react", "search_messages", "lookup_user", "web_search",
-        "fetch_url", "shell", "image_generator", "see_image", "see_video",
+        "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
 )
@@ -432,6 +432,24 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         },
         ["query"],
     ),
+    "parallel_search": _obj(
+        {
+            "objective": _str(
+                "The search goal in one standalone sentence. Name the key entity or topic."
+            ),
+            "search_queries": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 3,
+                "description": (
+                    "1 to 3 keyword queries of 3 to 6 words. Name the key entity or topic in each. "
+                    "Vary names, synonyms or angles. No sentences and no site: operators."
+                ),
+            },
+        },
+        ["objective", "search_queries"],
+    ),
     "send_message": _obj(
         {
             "channel_id": _str(
@@ -669,6 +687,7 @@ RESULT_TOOL_NAMES: frozenset[str] = frozenset(
         "list_servers",
         "guide",
         "web_search",
+        "parallel_search",
         "fetch_url",
         "see_image",
         "see_video",

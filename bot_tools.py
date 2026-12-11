@@ -4331,6 +4331,65 @@ class WebSearchTool(Tool):
             return f"Error searching: {e}"
 
 
+class ParallelSearchTool(Tool):
+    """Search the web with the Parallel Search API."""
+
+    URL = "https://api.parallel.ai/v1/search"
+    TIMEOUT_S = 30
+    # One tool round keeps 24,000 characters. The titles and links need the rest.
+    MAX_CHARS = 20_000
+
+    def get_description(self):
+        return (
+            "Search the live web with Parallel. One call gives the relevant text of up to "
+            "10 pages. Prefer it to web_search. Use web_search when this tool fails. "
+            "Params: objective (required), search_queries (required list)."
+        )
+
+    async def execute(
+        self,
+        message: Message,
+        objective: str | None = None,
+        search_queries: list[str] | None = None,
+        **kwargs,
+    ) -> str:
+        session = await _get_shared_session()
+        try:
+            async with session.post(
+                self.URL,
+                json={
+                    "objective": objective,
+                    "search_queries": search_queries,
+                    "mode": "fast",
+                    "max_chars_total": self.MAX_CHARS,
+                },
+                headers={"x-api-key": self.bot.config.PARALLEL_API_KEY},
+                timeout=aiohttp.ClientTimeout(total=self.TIMEOUT_S),
+                allow_redirects=False,
+            ) as response:
+                body = await response.text()
+            if response.status != 200:
+                return tool_failure(
+                    "tool.parallel_search",
+                    f"Error: Parallel returned status {response.status}: {redact_sensitive_text(body)}",
+                    details=body,
+                )
+            data = json.loads(body)
+        except (TimeoutError, aiohttp.ClientError, json.JSONDecodeError) as exc:
+            return tool_failure(
+                "tool.parallel_search",
+                f"Error: Parallel search failed: {type(exc).__name__}: {exc}",
+                exception=exc,
+            )
+        blocks = [f"Warning from Parallel: {item['message']}" for item in data.get("warnings") or []]
+        for number, hit in enumerate(data["results"], 1):
+            date = f" (published {hit['publish_date']})" if hit.get("publish_date") else ""
+            blocks.append("\n".join([f"{number}. {hit.get('title') or 'No title'}{date}", hit["url"], *hit["excerpts"]]))
+        if not data["results"]:
+            blocks.append("No results found.")
+        return "\n\n".join(blocks)
+
+
 @contextlib.asynccontextmanager
 async def _tool_reply_typing(bot, message):
     """Use the bot's send-time typing helper when present; otherwise no-op."""
