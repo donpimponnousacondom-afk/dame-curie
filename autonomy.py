@@ -55,7 +55,7 @@ from typing import Any, ClassVar, cast
 
 import discord
 
-from error_reporting import capture_incident
+from error_reporting import capture_incident, describe_failure, redact_sensitive_text
 from control_defaults import (
     DEFAULT_CONTROL,
 )  # noqa: E402
@@ -704,6 +704,9 @@ def _action_feedback_line(entry: dict, *, now: datetime | None = None) -> str:
     when = _context_time(entry.get("timestamp"), now=now)
     kind = str(entry.get("action_kind") or "unknown")
     result = str(entry.get("result") or "?")
+    if entry.get("error"):
+        # Root, 13 December 2026: the next tick sees why an action failed.
+        result += f" ({' '.join(redact_sensitive_text(str(entry['error'])).split())[:300]})"
     target = str(entry.get("target") or "")
     summary = str(entry.get("content_summary") or "").replace("\n", " ")[:180]
     if kind == "do_nothing":
@@ -1490,7 +1493,8 @@ class AutonomyEngine:
                     await self.store.patch_state(
                         {
                             "last_tick_duration": round(duration, 2),
-                            "last_error": str(e)[:2000],
+                            # An exception without a message still names its type.
+                            "last_error": (str(e) or f"{type(e).__name__} (no message)")[:2000],
                         }
                     )
                     return {"skipped": False, "error": str(e), "duration": duration}
@@ -2112,6 +2116,25 @@ class AutonomyEngine:
 
         # 6. Recent autonomy actions + validation failures (feedback loop)
         action_feedback = []
+        # Include validation failures from last tick so LLM learns. They come
+        # first: a cut keeps the end, which holds the newest actions.
+        if self._last_validation_failures:
+            action_feedback.append(
+                "YOUR ACTIONS THAT WERE REJECTED LAST TICK (do NOT repeat these):\n"
+                + "\n".join(f"- {f}" for f in self._last_validation_failures)
+            )
+        try:
+            last_error = (await self.store.load_state()).get("last_error")
+            if last_error:
+                # Root, 13 December 2026: the next tick sees why the last one failed.
+                sections.append(
+                    "=== YOUR PREVIOUS TICK FAILED ===\n"
+                    + " ".join(redact_sensitive_text(str(last_error)).split())[:1000]
+                )
+        except Exception as e:
+            cause = describe_failure(e)
+            logger.warning("Could not load the autonomy state: %s", cause)
+            sections.append(f"=== YOUR PREVIOUS TICK ===\n(the autonomy state could not be loaded: {cause})")
         try:
             log_entries = await self.store.load_log()
             recent = log_entries[-10:] if log_entries else []
@@ -2122,22 +2145,17 @@ class AutonomyEngine:
                 ]
                 action_feedback.append("\n".join(action_lines))
         except Exception as e:
-            # Feedback section is optional; the tick still runs without it.
-            logger.debug("Could not build action feedback: %s", e)
+            cause = describe_failure(e)
+            logger.warning("Could not build action feedback: %s", cause)
+            action_feedback.append(f"(your recent actions could not be loaded: {cause})")
 
-        # Include validation failures from last tick so LLM learns
-        if self._last_validation_failures:
-            action_feedback.append(
-                "YOUR ACTIONS THAT WERE REJECTED LAST TICK (do NOT repeat these):\n"
-                + "\n".join(f"- {f}" for f in self._last_validation_failures)
-            )
 
         if action_feedback:
+            # The newest actions and their errors stay when the section is cut.
+            header = "=== YOUR RECENT ACTIONS ===\n"
             sections.append(
-                _truncate(
-                    "=== YOUR RECENT ACTIONS ===\n" + "\n\n".join(action_feedback),
-                    CTX_BUDGET_RECENT_ACTIONS,
-                )
+                header
+                + _truncate_keep_tail("\n\n".join(action_feedback), CTX_BUDGET_RECENT_ACTIONS - len(header))
             )
 
         # 6. Engagement tracking (did anyone react to or reply to your posts?)

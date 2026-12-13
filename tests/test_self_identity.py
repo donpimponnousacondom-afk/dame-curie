@@ -8,6 +8,7 @@ the guild member object every call - not cached on the bot.
 
 import asyncio
 from types import SimpleNamespace
+from error_reporting import FailureNotices
 
 from bot import (
     DameCurieBot,
@@ -31,6 +32,7 @@ class FakeMemory:
 
 def _bot(memory=None):
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
             "base_personality": "test",

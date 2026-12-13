@@ -14,7 +14,7 @@ import pytest
 
 from control_defaults import SERVER_PROMPT_MAX_BYTES
 from bot import DameCurieBot
-from error_reporting import PUBLIC_ERROR_TEXT
+from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from job_routing import JobProvider, parse_background_request
 from tool_schemas import TOOL_PARAMETERS
 from turn_budget import (
@@ -99,6 +99,7 @@ class StubBot:
     def __init__(self, manager):
         self.bg_jobs = manager
         self._control = {}
+        self._failure_notices = FailureNotices()
         self.config = FakeConfig()
         self.memory = SimpleNamespace(get_server_prompt=lambda server_id: None)
         self._get_personality = lambda: "Synthetic personality"
@@ -537,7 +538,7 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     class BrokenBot(RunnerStubBot):
         async def _generate_response(self, messages, **kwargs):
             if failure in {"generation", "catalog"}:
-                raise RuntimeError("provider down")
+                raise RuntimeError("provider down api_key=sk-live-123")
             return await super()._generate_response(messages, **kwargs)
 
     async def scenario():
@@ -601,7 +602,22 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     assert job.status == "error"
     assert job.finished_at > 0
     assert channel.sent == [PUBLIC_ERROR_TEXT]
+    # Root, 13 December 2026: her next prompt in the origin channel names the cause.
+    notices = bot._failure_notices.pending("222")[1]
+    assert f"- Background job {job.id} failed: " in notices
+    assert "sk-live-123" not in notices
+    if failure == "generation":
+        # One copy of the exception text, so the notice limit keeps the type.
+        assert "failed: generation failed at step 1. Cause: RuntimeError: provider down" in notices
+        assert notices.count("provider down") == 1
+    if failure == "unresolved":
+        assert f"- Background job {job.id} failed: the job stopped. Cause: RuntimeError: the job reached" in notices
+    thread_clause = (
+        " The job thread got an error reply." if PUBLIC_ERROR_TEXT in channel.thread.sent else ""
+    )
+    assert notices.endswith("The channel got an error reply." + thread_clause)
     if failure in {"deadline", "expired"}:
+        assert thread_clause
         assert job.progress == "Foreground turn deadline expired"
         assert job.result == ""
         assert bot.dispatch_events == (["started", "settled"] if failure == "deadline" else [])

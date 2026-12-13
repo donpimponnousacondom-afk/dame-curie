@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from bot import DameCurieBot, ToolCircuitBreaker
+from error_reporting import FailureNotices
 
 
 class _Memory:
@@ -67,6 +68,7 @@ def _bot(memory, control=None):
     base.update(control or {})
     bot = SimpleNamespace(
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
+        _failure_notices=FailureNotices(),
         _control=base,
         _drugged_until={},
         _guild_emojis={},

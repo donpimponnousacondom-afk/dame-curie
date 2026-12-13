@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from error_reporting import FailureNotices
 
 import pytest
 
@@ -22,6 +23,7 @@ class Memory:
 
 def make_bot(rows=None):
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
             "base_personality": "test", "cross_context_enabled": False,

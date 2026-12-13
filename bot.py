@@ -21,7 +21,7 @@ import tempfile
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -324,10 +324,14 @@ from provider_reload import (
 from provider_settings import PROVIDER_FIELDS
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
+    FAILURE_NOTICE_HEADER,
+    FailureNotices,
     IncidentLoggingHandler,
     capture_incident,
     configure_incident_store,
+    describe_failure,
     incident_context,
+    redact_sensitive_text,
 )
 from operator_commands import (  # noqa: E402
     PRIVATE_ERROR_REPORT_MARKER,
@@ -1766,6 +1770,7 @@ class DameCurieBot(commands.Bot):
         self._tool_breaker = ToolCircuitBreaker(
             failure_threshold=5, recovery_seconds=30
         )
+        self._failure_notices = FailureNotices()
         self._token_tracker = TokenBudgetTracker(
             daily_budget=_safe_int(
                 os.environ.get("DAME_CURIE_DAILY_TOKEN_BUDGET", "500000"), 500000
@@ -11296,6 +11301,59 @@ class DameCurieBot(commands.Bot):
         )
         return False
 
+    def _record_failure(
+        self,
+        message,
+        what: str,
+        exception: BaseException | None,
+        *,
+        replied: bool | None,
+        media: list[dict] | None = None,
+    ) -> None:
+        """Keep a failed reply for her next prompt in that channel.
+
+        Root, 13 December 2026: she gets the exact cause of every failure,
+        so she can work out the problem in the next rounds.
+        """
+        text = f"Your reply to message {message.id} failed: {what}."
+        if exception is not None:
+            text += f" Cause: {describe_failure(exception)}."
+        if media:
+            names = ", ".join(
+                f"{item.get('filename') or 'unnamed'} ({item.get('mime_type') or 'unknown type'})"
+                for item in media
+            )
+            text += f" The request carried this media: {names}."
+        if replied is not None:
+            text += " The channel got an error reply." if replied else " The channel got no error reply."
+        self._failure_notices.record(str(message.channel.id), text)
+
+    async def _report_turn_failure(
+        self,
+        message,
+        what: str,
+        exception: BaseException | None,
+        send: Callable[[], Awaitable[object]],
+        *,
+        media: list[dict] | None = None,
+    ) -> bool:
+        """Send the public notice, then keep her notice with the real outcome.
+
+        The notice is kept also when the send raises; the exception then
+        continues to the caller.
+        """
+        replied = False
+        try:
+            if self._control.get("error_replies", True):
+                with notice_send():
+                    await send()
+                replied = True
+        finally:
+            DameCurieBot._record_failure(
+                self, message, what, exception, replied=replied, media=media
+            )
+        return replied
+
     async def _handle_message(self, message, content: str | None = None):
         turn = ForegroundTurn.from_controls(self._control)
         token = set_foreground_turn(turn)
@@ -11315,12 +11373,22 @@ class DameCurieBot(commands.Bot):
             finally:
                 reset_foreground_turn(token)
                 self._flush_deferred_context_extraction(str(message.channel.id))
-        if timed_out and self._control.get("error_replies", True):
-            with notice_send():
-                await message.channel.send(
+        if timed_out:
+            logger.warning(
+                "Foreground turn deadline of %s seconds expired in channel %s",
+                turn.deadline_seconds, message.channel.id,
+            )
+            await DameCurieBot._report_turn_failure(
+                self,
+                message,
+                f"the foreground turn deadline of {turn.deadline_seconds} seconds expired",
+                None,
+                media=turn.request_media,
+                send=lambda: message.channel.send(
                     "This response exceeded the foreground turn deadline. No further model requests were made.",
                     allowed_mentions=discord.AllowedMentions.none(),
-                )
+                ),
+            )
 
     async def _handle_message_inner(self, message, content: str | None = None):
         turn = current_foreground_turn()
@@ -11564,6 +11632,9 @@ class DameCurieBot(commands.Bot):
                 active_media.append(item)
                 active_media_keys.add(key)
         media_summary = self._format_media_summary(media, active_media)
+        if turn is not None:
+            # The outer deadline handler names this media in her notice.
+            turn.request_media = active_media
         if media_error:
             # Root, 1 December 2026: she sees why the files, embeds and
             # linked media of this message are missing from her prompt.
@@ -11782,21 +11853,30 @@ class DameCurieBot(commands.Bot):
                 self._active_request_user.pop(channel_id, None)
             self._end_inflight_context(turn_context)
             await self._exit_live_typing(live_typing)
-            if self._control.get("error_replies", True):
-                with notice_send():
-                    await message.channel.send(
-                        str(e), allowed_mentions=discord.AllowedMentions.none()
-                    )
+            public_text = str(e)
+            if await DameCurieBot._report_turn_failure(
+                self, message, "the prompt did not fit the prompt budget", e,
+                lambda: message.channel.send(
+                    public_text, allowed_mentions=discord.AllowedMentions.none()
+                ),
+                media=active_media,
+            ):
                 normal_reply_sent = True
             return
         except Exception as e:
-            logger.error(f"Failed to build messages: {e}\n{traceback.format_exc()}")
+            logger.error(
+                f"Failed to build messages in channel {channel_id}: {type(e).__name__}: {e}\n{traceback.format_exc()}"
+            )
             self._replying_channels.discard(channel_id)
             if self._active_requests.get(channel_id) is current_task:
                 self._active_requests.pop(channel_id, None)
                 self._active_request_user.pop(channel_id, None)
             self._end_inflight_context(turn_context)
             await self._exit_live_typing(live_typing)
+            DameCurieBot._record_failure(
+                self, message, "the harness could not build the prompt", e,
+                replied=False, media=active_media,
+            )
             return
         if pre_tool_results:
             # General pre-tool results (YouTube + auto current-info searches etc.)
@@ -11859,6 +11939,9 @@ class DameCurieBot(commands.Bot):
                 active_media_keys.add(key)
                 active_media_bytes += decoded_bytes
             active_media = youtube_media + active_media
+        if turn is not None:
+            # The late-edit refresh and the YouTube frames give a new list.
+            turn.request_media = active_media
 
         # Mark as in-flight only once we are about to do real LLM work (after
         # expensive pre-work like memory building + tool pre-invocation). This
@@ -12027,6 +12110,10 @@ class DameCurieBot(commands.Bot):
             except ProviderIncompleteResponseError as exc:
                 incomplete_error = exc
                 response = _format_incomplete_response(exc)
+                DameCurieBot._record_failure(
+                    self, message, "the provider response was incomplete", exc,
+                    replied=None, media=active_media,
+                )
             finally:
                 await self._release_ai_slot()
             native_calls = (
@@ -12059,14 +12146,22 @@ class DameCurieBot(commands.Bot):
                     details="Provider result had neither visible text nor native tool calls.",
                     context={"channel": channel_id, "message": str(message.id)},
                 )
-                if self._control.get("error_replies", True):
-                    try:
-                        with notice_send():
-                            await send_public_error(self, message.channel)
+                try:
+                    if await DameCurieBot._report_turn_failure(
+                        self, message,
+                        "the provider answered with no visible text and no tool calls", None,
+                        lambda: send_public_error(self, message.channel),
+                        media=active_media,
+                    ):
                         normal_reply_sent = True
-                    except discord.Forbidden as _exc:
-                        pass
+                except discord.HTTPException as exc:
+                    # Her notice is kept; a second notice from the outer
+                    # handler would report the same turn twice.
+                    logger.warning("Error reply could not be sent: %s", exc)
                 return
+            if incomplete_error is None and turn is not None:
+                # The model saw the pending failure notices in this request.
+                self._failure_notices.acknowledge(channel_id, turn.failure_notice_sequence)
             response = response or ""
             max_iters = (
                 0
@@ -12097,6 +12192,7 @@ class DameCurieBot(commands.Bot):
             update_refused = False
             tool_results: list[str] = []
             loop_end = ""
+            loop_end_error: BaseException | None = None
             # The provider text of the newest model response. The loop uses
             # it to detect an empty final answer and a repeated update.
             last_model_text = str(response or "")
@@ -12138,6 +12234,7 @@ class DameCurieBot(commands.Bot):
                         # update refuses the reply too. The log and, when
                         # Discord accepts it, the stop notice state the cause.
                         update_refused = True
+                        loop_end_error = exc
                         loop_end = f"the progress update could not be posted ({exc})"
                         logger.warning("Tool loop stopped: %s", loop_end)
                         break
@@ -12401,6 +12498,10 @@ class DameCurieBot(commands.Bot):
                     except ProviderIncompleteResponseError as exc:
                         incomplete_error = exc
                         response = _format_incomplete_response(exc)
+                        DameCurieBot._record_failure(
+                            self, message, "the provider response after the tools was incomplete", exc,
+                            replied=None, media=followup_media,
+                        )
                         response_metrics = exc.metrics
                         usage = self._usage_from(exc)
                         if usage:
@@ -12450,11 +12551,22 @@ class DameCurieBot(commands.Bot):
                 else:
                     last_model_text = str(response or "")
                     final_without_calls = True
+            loop_end_what = (
+                "the tool loop stopped: the progress update could not be posted"
+                if loop_end_error is not None
+                else f"the tool loop stopped: {redact_sensitive_text(loop_end)}"
+            )
             # Terminal silence only for explicit no_response (not TTS).
             if any(
                 tr.startswith("Tool no_response:") and "__NO_RESPONSE__" in tr
                 for tr in all_tool_results
             ):
+                if loop_end:
+                    # She chose silence; the stop still reaches her next prompt.
+                    DameCurieBot._record_failure(
+                        self, message, loop_end_what, loop_end_error,
+                        replied=False, media=active_media,
+                    )
                 # Feedback for the watch: repeated silence in a room shortens
                 # how long that room stays on watch at all.
                 with contextlib.suppress(Exception):
@@ -12463,13 +12575,16 @@ class DameCurieBot(commands.Bot):
                     message, all_tool_results, response, "no_response"
                 )
                 return
-            if loop_end and self._control.get("error_replies", True):
+            if loop_end:
                 try:
-                    with notice_send():
-                        await message.channel.send(
+                    await DameCurieBot._report_turn_failure(
+                        self, message, loop_end_what, loop_end_error,
+                        lambda: message.channel.send(
                             f"Stopped: {loop_end}.",
                             allowed_mentions=discord.AllowedMentions.none(),
-                        )
+                        ),
+                        media=active_media,
+                    )
                 except discord.HTTPException as exc:
                     logger.warning("Stop notice could not be sent: %s", exc)
             if update_refused:
@@ -12525,16 +12640,26 @@ class DameCurieBot(commands.Bot):
                 # response here was empty when the model returned it.
                 cause = "my final response was empty"
                 logger.warning("Turn ended with no reply in channel %s: %s", channel_id, cause)
-                if self._control.get("error_replies", True):
-                    try:
-                        with notice_send():
-                            await message.channel.send(
-                                f"No reply: {cause}.",
-                                allowed_mentions=discord.AllowedMentions.none(),
-                            )
+                def send_no_reply():
+                    return message.channel.send(
+                        f"No reply: {cause}.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+
+                try:
+                    if loop_end:
+                        # The stop notice above already names this turn's failure.
+                        if self._control.get("error_replies", True):
+                            with notice_send():
+                                await send_no_reply()
+                            normal_reply_sent = True
+                    elif await DameCurieBot._report_turn_failure(
+                        self, message, "your final response after the tools was empty", None,
+                        send_no_reply, media=active_media,
+                    ):
                         normal_reply_sent = True
-                    except discord.HTTPException as exc:
-                        logger.warning("No-reply notice could not be sent: %s", exc)
+                except discord.HTTPException as exc:
+                    logger.warning("No-reply notice could not be sent: %s", exc)
             if response:
                 await self._ensure_reasoning_trace(
                     message, all_tool_results, response, "reply"
@@ -12684,48 +12809,62 @@ class DameCurieBot(commands.Bot):
             raise
         except TurnBudgetExceeded as e:
             logger.warning("Foreground turn budget exhausted: %s", e)
-            if self._control.get("error_replies", True):
-                with notice_send():
-                    await message.channel.send(
-                        f"{e}. No additional provider attempt will be made.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
+            public_text = f"{e}. No additional provider attempt will be made."
+            if await DameCurieBot._report_turn_failure(
+                self, message, "the foreground turn budget ran out", e,
+                lambda: message.channel.send(
+                    public_text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                ),
+                media=active_media,
+            ):
                 normal_reply_sent = True
         except PromptBudgetExceeded as e:
             logger.warning("Prompt cannot fit the protected tool/input budget: %s", e)
-            if self._control.get("error_replies", True):
-                with notice_send():
-                    await message.channel.send(
-                        str(e), allowed_mentions=discord.AllowedMentions.none()
-                    )
+            public_text = str(e)
+            if await DameCurieBot._report_turn_failure(
+                self, message, "the prompt did not fit the prompt budget", e,
+                lambda: message.channel.send(
+                    public_text, allowed_mentions=discord.AllowedMentions.none()
+                ),
+                media=active_media,
+            ):
                 normal_reply_sent = True
         except ProviderUsageExhaustedError as e:
             logger.warning(f"Provider usage exhausted while handling message: {e}")
-            if self._control.get("error_replies", True):
-                try:
-                    with notice_send():
-                        await send_public_error(self, message.channel)
+            try:
+                if await DameCurieBot._report_turn_failure(
+                    self, message, "the provider reported exhausted usage", e,
+                    lambda: send_public_error(self, message.channel),
+                    media=active_media,
+                ):
                     normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+            except discord.Forbidden as _exc:
+                pass
         except ProviderEmptyResponseError as e:
             logger.warning("Provider returned no usable response: %s", e)
-            if self._control.get("error_replies", True):
-                try:
-                    with notice_send():
-                        await send_public_error(self, message.channel)
+            try:
+                if await DameCurieBot._report_turn_failure(
+                    self, message, "the provider returned no usable response", e,
+                    lambda: send_public_error(self, message.channel),
+                    media=active_media,
+                ):
                     normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+            except discord.Forbidden as _exc:
+                pass
         except Exception as e:
-            logger.error(f"Error handling message: {e}\n{traceback.format_exc()}")
-            if self._control.get("error_replies", True):
-                try:
-                    with notice_send():
-                        await send_public_error(self, message.channel)
+            logger.error(
+                f"Error handling message in channel {channel_id}: {type(e).__name__}: {e}\n{traceback.format_exc()}"
+            )
+            try:
+                if await DameCurieBot._report_turn_failure(
+                    self, message, "an error stopped the turn", e,
+                    lambda: send_public_error(self, message.channel),
+                    media=active_media,
+                ):
                     normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+            except discord.Forbidden as _exc:
+                pass
         finally:
             self._end_inflight_context(turn_context)
             await self._exit_live_typing(live_typing)
@@ -12936,7 +13075,7 @@ class DameCurieBot(commands.Bot):
                 f"Tool execution error for {name}: {e}\n{traceback.format_exc()}"
             )
             self._tool_breaker.record_failure(name)
-            result_text = f"Error - {e}"
+            result_text = f"Error - {describe_failure(e)}"
         # Record the reasoning the model gave for THIS tool call, attached to the
         # real action and its result. Swallowed failures (see record_explanation).
         await record_explanation(
@@ -14615,6 +14754,7 @@ class DameCurieBot(commands.Bot):
                         "Custom tool protocol:",
                         "Server-specific instructions:",
                         "The stored server prompt was omitted because it exceeds",
+                        FAILURE_NOTICE_HEADER,
                     )
                 )
             ):
@@ -15588,6 +15728,12 @@ class DameCurieBot(commands.Bot):
         # stronger position for the time/user line and the jailbreak block.
         if dynamic_parts:
             messages.append({"role": "system", "content": "\n\n".join(dynamic_parts)})
+        notice_sequence, notices = self._failure_notices.pending(channel_id)
+        if notices is not None:
+            messages.append({"role": "system", "content": notices})
+            notice_turn = current_foreground_turn()
+            if notice_turn is not None:
+                notice_turn.failure_notice_sequence = notice_sequence
         # The live message is appended as a final user turn below. The
         # historical channel turns above give the model full context of
         # who-said-what, but per the persona rules the bot only RESPONDS

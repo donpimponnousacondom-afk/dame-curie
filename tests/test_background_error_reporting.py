@@ -10,7 +10,7 @@ import pytest
 import error_reporting
 import jobs
 from autonomy import AutonomyEngine, GateVerdict, TOOL_OUTPUT_FEEDBACK_CHARS
-from error_reporting import PUBLIC_ERROR_TEXT
+from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from jobs import BackgroundJobManager, run_background_job
 from provider_telemetry import CallMetrics
 from providers import ProviderResult
@@ -36,6 +36,7 @@ class Channel:
 class JobBot:
     def __init__(self, manager, responses, dispatches=()):
         self.bg_jobs = manager
+        self._failure_notices = FailureNotices()
         self._control = {"footer_enabled": True, "footer_format": "MEASURED_FOOTER"}
         self.config = SimpleNamespace(OPENAI_MAX_TOKENS=8192)
         self.memory = SimpleNamespace(get_server_prompt=lambda server_id: None)
@@ -217,6 +218,49 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
     assert "DELIVERY TAIL" in incident.format_report()
     assert "FINAL OUTPUT TAIL" in incident.details
     assert incident.context["channel_id"] == "222"
+    notices = bot._failure_notices.pending("222")[1]
+    assert (
+        f"- Background job {job.id} failed: its finished answer could not be delivered. "
+        "Cause: RuntimeError: private Discord delivery explanation"
+    ) in notices
+    assert notices.endswith("The job thread got an error reply.")
+
+
+def test_a_failed_job_is_marked_before_its_error_replies(tmp_path, private_store):
+    """A cancel during a slow error reply cannot skip the failure notice."""
+    bot, job, message, thread = background(tmp_path, [RuntimeError("synthetic generation failure")])
+    replies = []
+
+    def watch(target, name):
+        post = target.send
+
+        async def send(text):
+            if text == PUBLIC_ERROR_TEXT:
+                replies.append((name, job.status))
+            return await post(text)
+
+        target.send = send
+
+    watch(message.channel, "channel")
+    watch(thread, "thread")
+    asyncio.run(run_background_job(bot, job.id))
+    assert replies == [("channel", "error"), ("thread", "error")]
+    assert message.channel.sent == [PUBLIC_ERROR_TEXT]
+    notices = bot._failure_notices.pending("222")[1]
+    assert "Cause: RuntimeError: synthetic generation failure." in notices
+    assert notices.endswith("The channel got an error reply. The job thread got an error reply.")
+
+
+def test_job_delivery_failure_without_a_thread_names_the_channel(tmp_path, metrics, private_store):
+    error = RuntimeError("synthetic delivery failure")
+    bot, job, message, thread = background(tmp_path, [ProviderResult("final", metrics=metrics)], channel_error=error)
+    del message.create_thread
+    asyncio.run(run_background_job(bot, job.id))
+    assert job.status == "error"
+    assert thread.sent == []
+    notices = bot._failure_notices.pending("222")[1]
+    assert "Cause: RuntimeError: synthetic delivery failure." in notices
+    assert notices.endswith("The channel got no error reply.")
 
 
 def test_job_thread_failure_is_private_without_additional_public_notice(private_store, caplog):
@@ -273,6 +317,14 @@ def test_job_listing_omits_private_failure_state(tmp_path):
     assert "private" not in listing
     assert job.progress == "private failure diagnostics"
     assert job.result == "private partial work"
+
+
+def test_an_autonomy_tick_failure_without_a_message_names_its_type(tmp_path, private_store):
+    engine, channel = autonomous(tmp_path)
+    engine.observe = AsyncMock(side_effect=TimeoutError())
+    engine.store.patch_state = AsyncMock()
+    asyncio.run(engine.tick())
+    assert engine.store.patch_state.call_args.args[0]["last_error"] == "TimeoutError (no message)"
 
 
 def test_job_cancellation_keeps_existing_notice_and_propagation(tmp_path, private_store):

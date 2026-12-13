@@ -13,6 +13,7 @@ import pytest
 from bot import DameCurieBot, TokenBudgetTracker
 from bot_tools import MoreToolsTool, SendFileTool, SendMessageTool
 from control_defaults import DEFAULT_CONTROL
+from error_reporting import FailureNotices
 from smoke_runtime import _NoticeInput
 from provider_telemetry import CallMetrics
 from providers import OpenAICompatibleProvider, ProviderIncompleteResponseError, ProviderResult
@@ -96,6 +97,7 @@ def foreground_bot():
         _current_progress_by_channel={},
         _last_bot_reply={},
         _token_tracker=TokenBudgetTracker(),
+        _failure_notices=FailureNotices(),
         _check_sleep_gate=AsyncMock(return_value=True),
         _begin_inflight_context=lambda message, content: {"message_ids": set()},
         _enter_live_typing=AsyncMock(),
@@ -393,7 +395,7 @@ def test_foreground_raw_update_preserves_file_and_final_reply(
         "incomplete_partial", "incomplete_truncated", "reasoning_only", "incomplete_empty",
         "configured_output_64000", "configured_output_omitted",
         "native_continuations_unlimited", "native_continuations_limited", "native_round_limit",
-        "attempts_exhausted",
+        "zero_rounds", "silent_round_limit", "attempts_exhausted",
         "deadline", "upstream_timeout", "cancelled",
     ],
 )
@@ -620,6 +622,22 @@ def test_real_foreground_handler_preserves_producing_call(
                 ProviderResult("", metrics=second),
             ]
             bot._generate_response = AsyncMock(side_effect=responses)
+        elif mode == "silent_round_limit":
+            bot._control["max_tool_iterations"] = 1
+            responses = [
+                ProviderResult(
+                    "", tool_calls=[tool_call("no_response"), tool_call("web_search", query="news")],
+                    metrics=first,
+                ),
+                ProviderResult("", tool_calls=[tool_call("web_search", query="more")], metrics=second),
+            ]
+            bot._generate_response = AsyncMock(side_effect=responses)
+        elif mode == "zero_rounds":
+            bot._control["max_tool_iterations"] = 0
+            responses = [
+                ProviderResult("", tool_calls=[tool_call("web_search", query="news")], metrics=first),
+            ]
+            bot._generate_response = AsyncMock(side_effect=responses)
         elif mode == "blank_followup":
             responses = [
                 ProviderResult("", tool_calls=[tool_call("web_search", query="news")], metrics=first),
@@ -743,6 +761,10 @@ def test_real_foreground_handler_preserves_producing_call(
                 "Stopped: the progress update could not be posted "
                 "(403 Forbidden (error code: 0): Missing Permissions)."
             ]
+            assert (
+                "failed: the tool loop stopped: the progress update could not be posted. "
+                "Cause: HTTPException: 403 Forbidden (error code: 0): Missing Permissions."
+            ) in bot._failure_notices.pending("100")[1]
             return
         if mode == "beside_final_send":
             # Text beside a final send_message is no update; the answer posts once.
@@ -772,6 +794,10 @@ def test_real_foreground_handler_preserves_producing_call(
             assert [sent.content for sent in message.channel.sent] == [
                 "No reply: my final response was empty.",
             ]
+            assert (
+                "- Your reply to message 7 failed: your final response after the tools was empty. "
+                "The channel got an error reply."
+            ) in bot._failure_notices.pending("100")[1]
             return
         if mode in ("limit_cleanup_empty", "cleanup_empty"):
             # Root, 1 November 2026: no cleanup removes injected context tags.
@@ -784,6 +810,26 @@ def test_real_foreground_handler_preserves_producing_call(
                 else "<system-reminder>internal</system-reminder>"
             )
             return
+        if mode == "silent_round_limit":
+            # She chose silence; the stop still reaches her next prompt.
+            assert bot._generate_response.await_count == 2
+            assert message.channel.sent == []
+            assert (
+                "failed: the tool loop stopped: the tool round limit (1) was reached with "
+                "1 tool call(s) not run. The channel got no error reply."
+            ) in bot._failure_notices.pending("100")[1]
+            return
+        if mode == "zero_rounds":
+            # The stop notice names the failure once; the empty reply only
+            # gets its public text.
+            assert [sent.content for sent in message.channel.sent] == [
+                "Stopped: the tool round limit (0) was reached with 1 tool call(s) not run.",
+                "No reply: my final response was empty.",
+            ]
+            notices = bot._failure_notices.pending("100")[1]
+            assert notices.count("- Your reply to message 7 failed") == 1
+            assert "failed: the tool loop stopped: the tool round limit (0) was reached" in notices
+            return
         if mode == "native_round_limit":
             # Four rounds run, the fifth response still asks for a tool: the
             # stop and the empty reply are both stated, not silent.
@@ -791,6 +837,10 @@ def test_real_foreground_handler_preserves_producing_call(
             assert [sent.content for sent in message.channel.sent] == [
                 "Stopped: the tool round limit (4) was reached with 1 tool call(s) not run.",
             ]
+            assert (
+                "failed: the tool loop stopped: the tool round limit (4) was reached"
+                in bot._failure_notices.pending("100")[1]
+            )
             return
         if mode in {"native_continuations_unlimited", "native_continuations_limited"}:
             expected_posts = 14 if mode == "native_continuations_unlimited" else 12
@@ -905,6 +955,10 @@ def test_real_foreground_handler_preserves_producing_call(
                 assert bot._token_tracker._total_tokens == 0
                 assert len(message.channel.sent) == 2
                 assert message.channel.sent[0].content.startswith("checking")
+                assert (
+                    "failed: the provider response after the tools was incomplete. "
+                    "Cause: ProviderIncompleteResponseError"
+                ) in bot._failure_notices.pending("100")[1]
                 sent = message.channel.sent[1]
                 assert sent.content.startswith("INCOMPLETE RESPONSE:")
                 assert "provider follow-up partial" in sent.content
@@ -933,6 +987,9 @@ def test_real_foreground_handler_preserves_producing_call(
                 assert "reasoning without a usable answer" in message.channel.sent[0].content
                 assert "private reasoning sentinel" not in message.channel.sent[0].content
                 assert message.channel.sent[0].content.endswith(FOOTER_MARKER)
+                notices = bot._failure_notices.pending("100")[1]
+                assert "failed: the provider response was incomplete. Cause: ProviderIncompleteResponseError" in notices
+                assert "private reasoning sentinel" not in notices
                 assert bot._delivery_measurements.lookup(
                     "100", str(message.channel.sent[0].id)
                 )[1] is first
@@ -1012,6 +1069,10 @@ def test_real_foreground_handler_preserves_producing_call(
                 "partial answer",
                 "No reply: my final response was empty.",
             ]
+            assert (
+                "- Your reply to message 7 failed: your final response after the tools was empty. "
+                "The channel got an error reply."
+            ) in bot._failure_notices.pending("100")[1]
             return
         if mode in {"configured_output_64000", "configured_output_omitted"}:
             call = bot._generate_response.call_args

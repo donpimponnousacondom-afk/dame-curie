@@ -1121,3 +1121,82 @@ def test_observe_raises_instead_of_wedging_when_context_hangs():
         raise AssertionError("observe() must raise when gather_context hangs")
 
     asyncio.run(scenario())
+
+
+def test_the_next_tick_names_why_the_previous_tick_failed(tmp_path):
+    """Root, 13 December 2026: the planner sees the cause of a failed tick."""
+
+    class Store:
+        async def load_goals(self):
+            return []
+
+        async def load_state(self):
+            return {"last_error": "Provider API error: 400:\n bad request api_key=sk-live-123"}
+
+        async def load_log(self):
+            return []
+
+    class RemLog:
+        async def drain_slice(self, since):
+            return []
+
+    bot = SimpleNamespace(
+        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
+        _auto_channels=set(),
+        _control={"bot_enabled": True},
+        tools={},
+        user=SimpleNamespace(id=42, display_name="Curie", name="Curie"),
+        guilds=[],
+        private_channels=[],
+        rem_log=RemLog(),
+        memory=None,
+        get_channel=lambda channel_id: None,
+        fetch_channel=None,
+    )
+    engine = AutonomyEngine(bot)
+    engine.store = Store()
+    context = asyncio.run(engine.gather_context())
+    assert "=== YOUR PREVIOUS TICK FAILED ===\nProvider API error: 400: bad request api_key=[REDACTED]" in context
+
+
+
+def test_the_newest_action_errors_stay_and_a_state_failure_is_named(tmp_path):
+    """Root, 13 December 2026: a cut keeps the newest actions; a bad state file is named."""
+
+    class Store:
+        async def load_goals(self):
+            return []
+
+        async def load_state(self):
+            raise OSError("state unreadable")
+
+        async def load_log(self):
+            return [
+                {"action_kind": "run_tool", "tool_called": f"tool{index}", "result": "error", "error": f"cause {index} " + "e" * 290}
+                for index in range(8)
+            ]
+
+    class RemLog:
+        async def drain_slice(self, since):
+            return []
+
+    bot = SimpleNamespace(
+        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
+        _auto_channels=set(),
+        _control={"bot_enabled": True},
+        tools={},
+        user=SimpleNamespace(id=42, display_name="Curie", name="Curie"),
+        guilds=[],
+        private_channels=[],
+        rem_log=RemLog(),
+        memory=None,
+        get_channel=lambda channel_id: None,
+        fetch_channel=None,
+    )
+    engine = AutonomyEngine(bot)
+    engine.store = Store()
+    # Older rejections come first, so a cut removes them before the newest action.
+    engine._last_validation_failures = ["synthetic rejected action " + "v" * 1100]
+    context = asyncio.run(engine.gather_context())
+    assert "(the autonomy state could not be loaded: OSError: state unreadable)" in context
+    assert "ran tool7:  -> error (cause 7 " in context

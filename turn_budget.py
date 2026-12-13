@@ -33,6 +33,9 @@ class ForegroundTurn:
     media_keys: set[str] = field(default_factory=set)
     media_bytes: int = 0
     media_count: int = 0
+    failure_notice_sequence: int = 0
+    deadline_seconds: int = 0
+    request_media: list[dict] = field(default_factory=list)
     _cleanup: Callable[[], Awaitable[None]] | None = None
 
     @classmethod
@@ -46,7 +49,7 @@ class ForegroundTurn:
                 raise ValueError("turn_generation_attempt_budget must be a positive integer when configured")
             attempts = value
         seconds = _positive_control(control.get("turn_deadline_seconds"), 600)
-        return cls(attempts, time.monotonic() + seconds)
+        return cls(attempts, time.monotonic() + seconds, deadline_seconds=seconds)
 
     @property
     def remaining_seconds(self) -> float:

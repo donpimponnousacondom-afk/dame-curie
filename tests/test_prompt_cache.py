@@ -10,6 +10,7 @@ them. These tests pin both, plus the size bounds on the tool-loop tail.
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from error_reporting import FailureNotices
 
 from bot import DameCurieBot, ToolCircuitBreaker, _format_context_timestamp
 from tool_schemas import trim_tool_tail
@@ -28,6 +29,7 @@ class FakeMemory:
 
 def _bot(memory):
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
             "base_personality": "test",
