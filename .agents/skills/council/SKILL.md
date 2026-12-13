@@ -22,14 +22,14 @@ Root names the members. Use these exact targets, at high effort:
 | Member | `providerInstanceId` | `model` | `options` |
 |---|---|---|---|
 | Claude Opus | `claudeAgent` | `claude-opus-5-5` | `{"effort":"high"}` |
-| GPT Sol | `codex` | `gpt-6.2-sol` | `{"reasoningEffort":"high"}` |
+| GPT Astra | `codex` | `gpt-6.3-astra` | `{"reasoningEffort":"high"}` |
 | Muse Wonder Full | `muse` | `muse-wonder-full-1.0` | `{"reasoningEffort":"high"}` |
 | Gemini Neon | `antigravity` | `gemini-4-neon` | `{"thought_level":"high"}` |
 
 - `muse-wonder-1.0` is a different model. So are the `-contributor` models and the `CLIProxyAPI/muse/...` models under the OpenCode provider. The `CLIProxyAPI/.../gemini-4-neon...` models under OpenCode are not the Neon member either. Do not use them.
 - Call `orchestrator_capabilities` once and check that each target exists.
 - Start one `delegate_task` per member in one response, with `role: "review"`, `mode: "async"` and no `isolation`. They read the shared checkout. Do not push or check out while they read it; the brief pins the SHA.
-- If a member is unavailable or a newer Sol exists, report it to root. Do not substitute a model. Do not merge without root's go.
+- If a member is unavailable or a newer Astra exists, report it to root. Do not substitute a model. Do not merge without root's go.
 - Do not poll a running delegate. Each round is new delegates, never a message to an old one.
 
 ## Progress
@@ -50,7 +50,7 @@ Root follows the council in the chat and compares the scores between sessions. S
 <p><b>[what is reviewed]</b> <span class="mut">head [short SHA], round [number], [returned] of [members] returned, CI [state, or leave out]</span></p>
 <div class="scroll"><table><thead><tr><th>Member</th><th>Round [newest]</th></tr></thead><tbody>
 <tr><th>Claude Opus 5.5</th><td><b class="ok">9/10 READY</b><small>[main finding or "no findings"]</small></td></tr>
-<tr><th>GPT Sol 6.2</th><td><b class="no">7/10 NOT READY</b><small>[main finding]</small></td></tr>
+<tr><th>GPT Astra 6.3</th><td><b class="no">7/10 NOT READY</b><small>[main finding]</small></td></tr>
 <tr><th>Muse Wonder Full 1.0</th><td><b class="run">Reviewing</b></td></tr>
 <tr><th>Gemini 4 Neon</th><td><b class="run">Reviewing</b></td></tr>
 </tbody></table></div>
@@ -61,7 +61,7 @@ Root follows the council in the chat and compares the scores between sessions. S
 
 ## Brief
 
-Give each member the same text (one exception: the strict text for Sol, below). Do not give it your verdict or another member's report.
+Give each member the same text (one exception: the strict text for a member that drifts, below). Do not give it your verdict or another member's report.
 
 > Independently review the pinned Dame Curie pull request. You are read-only: no edits, commits, checkouts, pushes, merges, runtime actions, provider calls, private-state reads or GitHub comments. No `pkill`, `killall` or other kill by pattern. Do the review yourself; start no agents.
 >
@@ -98,12 +98,12 @@ For a later round, add the earlier findings, what changed, and your objections w
 - Continue until all four say READY on the current head. If a member still objects after it has seen your evidence, root decides.
 - Fight scope creep. Repeated reviews grow a PR one cheap-looking fix at a time. Decline the rest with a written reason, and list them as follow-ups.
 
-## Scope drift, Sol first (root, 23 November 2026)
+## Scope drift (root, 23 November 2026)
 
-GPT Sol 6.2 leaves the scope: it reports new edge cases in each round that it did not report in its first two passes over the same code. On PR #53 it found real defects in the first rounds. Then its findings became smaller in each round, and root ruled the last three out of scope.
+A member can leave the scope: it reports new edge cases in each round that it did not report in its first two passes over the same code. GPT Sol 6.2 did this on PR #53 and later PRs. Root replaced it with GPT Astra 6.3 on 13 December 2026. The rule applies to each member.
 
 - The scope paragraph in the brief applies to all members from round 1.
-- From round 3 on, compare each Sol finding with the earlier heads. When Sol reports a finding in code that it reviewed before and did not report in its first two passes over that code, put this text at the top of the next brief for Sol. It is the only exception to the rule that all members get the same text:
+- From round 3 on, compare each finding with the earlier heads. When a member reports a finding in code that it reviewed before and did not report in its first two passes over that code, put this text at the top of the next brief for that member. It is the only exception to the rule that all members get the same text:
 
 > You reviewed this code in rounds [numbers] and did not report these findings: [list]. That costs a full round for each small case. Your scope is the diff and the acceptance list below, and nothing else. Review that scope thoroughly, once, and report everything in it now. Do not consider the whole world of things that could go wrong. For each finding, name the acceptance item, rule, boundary or earlier behaviour that it breaks, and a trigger that can happen in the described deployment. Without both, it is not a finding and it is not a reason for NOT READY.
 
@@ -122,7 +122,7 @@ Rounds: 2
 | Delegate | Round 1 | Round 2 |
 | --- | --- | --- |
 | Claude Opus 5.5 | 7/10 | 9/10 |
-| GPT Sol 6.2 | 8/10 | 10/10 |
+| GPT Astra 6.3 | 8/10 | 10/10 |
 | Muse Wonder Full 1.0 | 7/10 | 9/10 |
 | Gemini 4 Neon | 8/10 | 9/10 |
 ```
