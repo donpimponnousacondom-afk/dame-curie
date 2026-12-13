@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import io
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -189,6 +190,10 @@ def test_job_slot_failure_is_generic_even_after_output(tmp_path, metrics, privat
     assert headings[0].startswith(f"Job LLM slot wait failed at step {step}: TimeoutError: private slot wait detail x")
     assert headings[0].endswith(f"x SLOT TAIL. Job {job.id}.")
     assert len(headings[0]) < 1024
+    # The heading comes after the capture, so the incident keeps its job source and summary.
+    incident = private_store.get(0)
+    assert incident.source == "jobs"
+    assert incident.summary == ("Background LLM slot wait failed" if prior_success else "Background job failed")
     assert job.status == "error"
     assert message.channel.sent == [PUBLIC_ERROR_TEXT]
     assert job.result == ("partial work" if prior_success else "")
@@ -196,6 +201,22 @@ def test_job_slot_failure_is_generic_even_after_output(tmp_path, metrics, privat
     assert private_store.get(1) is None
     assert "SLOT TAIL" in private_store.get(0).format_report()
     assert not any("MEASURED_FOOTER" in text or "Finished." in text for text in thread.sent)
+
+
+def test_a_lone_surrogate_in_a_cause_is_escaped_for_the_log(tmp_path, metrics, capsys):
+    error = RuntimeError("delivery refused \ud800 here")
+    bot, job, message, thread = background(tmp_path, [ProviderResult("final", metrics=metrics)], channel_error=error)
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    handler = logging.StreamHandler(stream)
+    logging.getLogger("jobs").addHandler(handler)
+    try:
+        asyncio.run(run_background_job(bot, job.id))
+    finally:
+        logging.getLogger("jobs").removeHandler(handler)
+    stream.flush()
+    written = stream.buffer.getvalue().decode("utf-8")
+    assert f"Job delivery failed: RuntimeError: delivery refused \\ud800 here. Job {job.id}.\n" in written
+    assert "Logging error" not in capsys.readouterr().err
 
 
 def test_a_failed_tool_dispatch_logs_its_step_and_cause(tmp_path, caplog):
@@ -231,6 +252,7 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
     assert len(headings) == 1
     assert headings[0].startswith("Job delivery failed: RuntimeError: private Discord delivery explanation e")
     assert headings[0].endswith(f"e DELIVERY TAIL. Job {job.id}.")
+    headings[0].encode("utf-8")
     assert job.status == "error"
     assert job.result == final[:8000]
     assert message.channel.sent == []

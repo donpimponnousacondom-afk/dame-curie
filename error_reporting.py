@@ -431,6 +431,8 @@ def describe_failure(exception: BaseException) -> str:
     parts = []
     for item in _exception_chain(exception):
         text = " ".join(redact_sensitive_text(str(item)).split())
+        # The log stream cannot encode a lone surrogate.
+        text = text.encode("utf-8", "backslashreplace").decode("utf-8")
         parts.append(f"{type(item).__name__}: {text}" if text else f"{type(item).__name__} (no message)")
     return " <- caused by ".join(parts)
 

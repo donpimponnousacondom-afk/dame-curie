@@ -981,13 +981,15 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                         timeout=float(min(remaining, 600)), priority="background", key=job.channel_id
                     )
                 except Exception as exc:
-                    logger.warning("Job LLM slot wait failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
+                    # The heading comes after the capture, so the incident keeps its job summary.
                     if step == 0:
                         await _fail(f"still waiting on an LLM slot after 10m ({exc}).", exc)
+                        logger.warning("Job LLM slot wait failed at step 1: %s. Job %s.", bounded_notice(describe_failure(exc)), job.id)
                         return
                     terminal_failure = exc
                     failure_text = f"LLM slot wait failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background LLM slot wait failed", exception=exc, context=job_context | {"step": str(step + 1)})
+                    logger.warning("Job LLM slot wait failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
                     break
 
                 try:
