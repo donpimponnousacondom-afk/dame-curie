@@ -102,6 +102,52 @@ def test_a_deleted_reply_ancestor_is_named(snapshots):
     assert lines[-1] == "alice was replying to message 5, which was deleted."
 
 
+def test_a_deleted_ancestor_on_a_cached_copy_is_named():
+    """Chain 8, 7, 6, 5: only the cached copy of 7 knows that 5 was deleted."""
+    bot = _chain_bot(
+        _directly_addressed=lambda message: True,
+        _render_reply_parent=lambda message, parent: parent.content,
+    )
+    fetched_six = SimpleNamespace(
+        id=6,
+        author=SimpleNamespace(id=9, display_name="bob"),
+        content="fetched words",
+        reference=SimpleNamespace(message_id=5, resolved=_deleted(5)),
+        flags=None,
+    )
+    cached_seven = SimpleNamespace(
+        id=7,
+        author=SimpleNamespace(id=8, display_name="alice"),
+        content="seven",
+        reference=SimpleNamespace(message_id=6, resolved=fetched_six),
+        flags=None,
+    )
+    seven = SimpleNamespace(
+        id=7,
+        author=SimpleNamespace(id=8, display_name="alice"),
+        content="seven",
+        reference=SimpleNamespace(message_id=6, resolved=None),
+        flags=None,
+    )
+    edited_six = SimpleNamespace(
+        id=6,
+        author=SimpleNamespace(id=9, display_name="bob"),
+        content="edited words",
+        reference=SimpleNamespace(message_id=5, resolved=STALE),
+        flags=None,
+    )
+    bot._message_snapshots = {"5": STALE, "6": edited_six, "7": cached_seven}
+    message = SimpleNamespace(
+        author=SimpleNamespace(id=7),
+        reference=SimpleNamespace(message_id=7, resolved=seven),
+        flags=None,
+    )
+    lines = DameCurieBot._reply_parent_context_lines(bot, message)
+    assert "alice was replying to bob(9), who said:\nedited words" in lines
+    assert lines[-1] == "bob was replying to message 5, which was deleted."
+    assert not any("old words" in line for line in lines)
+
+
 def test_intake_fetches_a_missing_parent_once(mention_bot, app_message, caplog):
     fetched = []
 
