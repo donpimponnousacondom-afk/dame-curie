@@ -2631,6 +2631,9 @@ class DameCurieBot(commands.Bot):
             return None
         reference = getattr(message, "reference", None)
         resolved = getattr(reference, "resolved", None) if reference else None
+        if isinstance(resolved, discord.DeletedReferencedMessage):
+            # Discord reports the parent as deleted. A cached snapshot of it is stale.
+            return resolved
         message_id = getattr(reference, "message_id", None) if reference else None
         snapshot = (getattr(self, "_message_snapshots", None) or {}).get(
             str(message_id or getattr(resolved, "id", "") or "")
@@ -2669,25 +2672,22 @@ class DameCurieBot(commands.Bot):
         """
         if message is None or message_reference_is_forward(message):
             return ""
-        first = self._reply_parent(message)
-        if first is None:
-            ref = getattr(message, "reference", None)
-            mid = getattr(ref, "message_id", None) if ref else None
-            channel = getattr(message, "channel", None)
-            fetch = getattr(channel, "fetch_message", None)
-            if not mid or not callable(fetch):
-                return ""
+        ref = getattr(message, "reference", None)
+        mid = getattr(ref, "message_id", None) if ref else None
+        fetch = getattr(getattr(message, "channel", None), "fetch_message", None)
+        # _directly_addressed reads reference.resolved, so fetch it also when a snapshot exists.
+        if ref is not None and mid and getattr(ref, "resolved", None) is None and callable(fetch):
             try:
-                first = await fetch(int(mid))
-                if ref is not None:
-                    ref.resolved = first
+                ref.resolved = await fetch(int(mid))
             except Exception as e:
                 failure = (
                     f"The harness could not fetch reply parent {mid} ({describe_failure(e)}). "
                     "Its text and attachments could not be checked."
                 )
                 logger.warning(failure)
-                return failure
+                if self._reply_parent(message) is None:
+                    return failure
+        first = self._reply_parent(message)
         if first is None:
             return ""
         if not self._directly_addressed(message) or self._author_is_self(first):
@@ -6903,7 +6903,7 @@ class DameCurieBot(commands.Bot):
             )
         except Exception as e:
             failure = (
-                f"The harness could not save the voice transcript of {user.display_name}({user.id}) "
+                f"The harness could not save the voice transcript of {redact_sensitive_text(str(user.display_name))}({user.id}) "
                 f"to channel memory ({describe_failure(e)}). Channel history does not show it."
             )
             logger.warning(failure)
@@ -6927,7 +6927,7 @@ class DameCurieBot(commands.Bot):
             )
         except Exception as e:
             failure = (
-                f"The harness could not save your voice reply to {user.display_name}({user.id}) "
+                f"The harness could not save your voice reply to {redact_sensitive_text(str(user.display_name))}({user.id}) "
                 f"to channel memory ({describe_failure(e)}). Channel history does not show it."
             )
             logger.warning(failure)

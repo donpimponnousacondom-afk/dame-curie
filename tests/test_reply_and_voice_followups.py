@@ -21,6 +21,15 @@ def _deleted(message_id):
     )
 
 
+STALE = SimpleNamespace(
+    id=5,
+    author=SimpleNamespace(id=8, display_name="alice"),
+    content="old words",
+    reference=None,
+    flags=None,
+)
+
+
 def _chain_bot(**extra):
     bot = SimpleNamespace(user=SimpleNamespace(id=42), _message_snapshots={}, **extra)
     for name in (
@@ -33,8 +42,13 @@ def _chain_bot(**extra):
     return bot
 
 
-def test_a_deleted_reply_parent_is_named():
+@pytest.mark.parametrize(
+    "snapshots", [{}, {"5": STALE}], ids=["no-snapshot", "stale-snapshot"]
+)
+def test_a_deleted_reply_parent_is_named(snapshots):
     bot = _chain_bot(_directly_addressed=lambda message: True)
+    # Discord's deletion marker wins over a snapshot of the message before it was deleted.
+    bot._message_snapshots = snapshots
     message = SimpleNamespace(
         author=SimpleNamespace(id=7),
         reference=SimpleNamespace(message_id=5, resolved=_deleted(5)),
@@ -45,11 +59,15 @@ def test_a_deleted_reply_parent_is_named():
     ]
 
 
-def test_a_deleted_reply_ancestor_is_named():
+@pytest.mark.parametrize(
+    "snapshots", [{}, {"5": STALE}], ids=["no-snapshot", "stale-snapshot"]
+)
+def test_a_deleted_reply_ancestor_is_named(snapshots):
     bot = _chain_bot(
         _directly_addressed=lambda message: True,
         _render_reply_parent=lambda message, parent: "earlier words",
     )
+    bot._message_snapshots = snapshots
     parent = SimpleNamespace(
         id=6,
         author=SimpleNamespace(id=8, display_name="alice"),
@@ -94,6 +112,55 @@ def test_intake_fetches_a_missing_parent_once(mention_bot, app_message, caplog):
         "Unknown Message). Its text and attachments could not be checked."
     ]
     mention_bot._dispatch_reply.assert_called_once()
+
+
+def test_intake_resolves_a_reply_to_her_snapshot_message(mention_bot, app_message):
+    """A snapshot does not stop the fetch: _directly_addressed reads reference.resolved."""
+    hers = SimpleNamespace(
+        id=5, author=SimpleNamespace(id=mention_bot.user.id), content="her words"
+    )
+    fetched = []
+
+    async def fetch(message_id):
+        fetched.append(message_id)
+        return hers
+
+    app_message.author = SimpleNamespace(id=100000000000000002, bot=False)
+    app_message.content = "what did you mean"
+    app_message.reference = SimpleNamespace(message_id=5, resolved=None)
+    app_message.channel.fetch_message = fetch
+    app_message.flags = None
+    mention_bot._message_snapshots = {"5": hers}
+    for name in ("_reply_parent", "_ensure_reply_chain_resolved", "_author_is_self"):
+        setattr(mention_bot, name, getattr(DameCurieBot, name).__get__(mention_bot))
+    asyncio.run(DameCurieBot._ensure_reply_chain_resolved(mention_bot, app_message))
+    assert fetched == [5]
+    assert app_message.reference.resolved is hers
+    assert DameCurieBot._directly_addressed(mention_bot, app_message)
+
+
+def test_a_failed_fetch_with_a_snapshot_only_logs(caplog):
+    async def refuse(message_id):
+        raise discord.HTTPException(
+            SimpleNamespace(status=503, reason="Unavailable"), "busy"
+        )
+
+    bot = _chain_bot(_directly_addressed=lambda message: False)
+    bot._message_snapshots = {"5": STALE}
+    message = SimpleNamespace(
+        author=SimpleNamespace(id=7),
+        reference=SimpleNamespace(message_id=5, resolved=None),
+        channel=SimpleNamespace(fetch_message=refuse),
+        flags=None,
+    )
+    with caplog.at_level(logging.WARNING):
+        line = asyncio.run(DameCurieBot._ensure_reply_chain_resolved(bot, message))
+    # The snapshot still gives her the parent text, so her request gets no failure line.
+    assert line == ""
+    assert [record.getMessage() for record in caplog.records] == [
+        "The harness could not fetch reply parent 5 (HTTPException: 503 Unavailable (error code: 0): busy). "
+        "Its text and attachments could not be checked."
+    ]
 
 
 def test_intake_logs_a_failed_reply_chain(mention_bot, app_message, caplog):
@@ -142,18 +209,19 @@ def test_a_failed_voice_memory_write_reaches_her_next_prompt(failing):
         bot_name="Curie",
         _failure_notices=FailureNotices(),
     )
-    user = SimpleNamespace(id=9, display_name="root", bot=False)
+    user = SimpleNamespace(id=9, display_name="root api_key=sk-live-123", bot=False)
     asyncio.run(
         DameCurieBot._vc_record_memory(bot, None, "300", user, "hello", "hi back")
     )
     assert calls == ["[voice] hello", "hi back"]
     expected = (
-        "The harness could not save the voice transcript of root(9) to channel memory "
+        "The harness could not save the voice transcript of root api_key=[REDACTED](9) to channel memory "
         "(RuntimeError: disk full). Channel history does not show it."
         if failing == 0
-        else "The harness could not save your voice reply to root(9) to channel memory "
+        else "The harness could not save your voice reply to root api_key=[REDACTED](9) to channel memory "
         "(RuntimeError: disk full). Channel history does not show it."
     )
     notices = bot._failure_notices.pending("300")[1]
     assert f"\n- {expected}" in notices
     assert notices.count("disk full") == 1
+    assert "sk-live-123" not in notices
