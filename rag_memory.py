@@ -3175,6 +3175,7 @@ class RAGMemoryManager:
         # title three times (once from metadata, twice from the snippet) and
         # burned the snippet's char budget on repetition instead of the body.
         embedded: list[tuple[dict, np.ndarray | None, str]] = []
+        failed: list[str] = []
         for r in top:
             title = str(r.get("title") or "").strip()
             body = str(r.get("body") or "").strip()
@@ -3247,19 +3248,21 @@ class RAGMemoryManager:
                         ).fetchone()["c"]:
                             inserted += 1
                     except Exception as e:
-                        logger.debug(
-                            f"web_result insert skipped ({href[:60]}): {e}"
-                        )
+                        # Zero inserts also mean deduplication, so a failed row is raised below.
+                        failed.append(f"{href[:60]}: {type(e).__name__}: {e}")
                         continue
                 self._db.execute("COMMIT")
-            except Exception as e:
+            except Exception:
                 with contextlib.suppress(Exception):
                     self._db.execute("ROLLBACK")
-                logger.warning(f"store_web_results failed: {e}")
-                return 0
+                raise
         if inserted:
             logger.info(
                 f"store_web_results: {inserted} new rows for query={query!r}"
+            )
+        if failed:
+            raise RuntimeError(
+                f"{len(failed)} of {len(embedded)} web results were not saved. First: {failed[0]}"
             )
         return inserted
 

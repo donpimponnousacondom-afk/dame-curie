@@ -1539,14 +1539,23 @@ class ImageGeneratorTool(Tool):
         if sent_msg and sent_msg.attachments:
             cdn_url = sent_msg.attachments[0].url
 
-        await self.bot.memory.add_to_channel_memory(
-            str(message.channel.id),
-            {
-                "author": "Tool",
-                "content": f"{operation.capitalize()} image: {prompt[:200]}",
-                "is_tool": True,
-            },
-        )
+        try:
+            await self.bot.memory.add_to_channel_memory(
+                str(message.channel.id),
+                {
+                    "author": "Tool",
+                    "content": f"{operation.capitalize()} image: {prompt[:200]}",
+                    "is_tool": True,
+                },
+            )
+        except Exception as e:
+            # The image exists; a failed memory row must not turn it into a tool error.
+            failure = (
+                f"Your image was {operation}. The harness could not save its channel "
+                f"memory row ({describe_failure(e)})."
+            )
+            logger.warning(failure)
+            self.bot._failure_notices.record(str(message.channel.id), failure)
         result = (
             f"__IMAGE_SENT__ Image {operation} successfully, sent to chat: {prompt[:100]}"
             if auto_send else f"Image {operation}, NOT sent: {prompt[:100]}"
@@ -4317,7 +4326,13 @@ class WebSearchTool(Tool):
                             f"web_search stored {n} results for query={query!r}"
                         )
             except Exception as e:
-                logger.debug(f"web_search RAG persistence skipped: {e}")
+                failure = (
+                    "Web search returned results. The harness could not save them "
+                    f"to search memory ({describe_failure(e)})."
+                )
+                logger.warning(failure)
+                if message is not None:
+                    self.bot._failure_notices.record(str(message.channel.id), failure)
 
             return _format_web_hits(hits)
         except Exception as e:
@@ -8233,9 +8248,14 @@ async def _chess_record(bot, message, text: str) -> None:
                     "is_tool": True,
                 },
             )
-    except Exception as e:  # pragma: no cover
-        # Memory write is best-effort; never fail the tool over it.
-        logger.debug("Failed to record tool output in channel memory: %s", e)
+    except Exception as e:
+        # A failed memory write does not fail the tool. She sees the cause.
+        failure = (
+            f"The harness could not save this chess record to channel memory "
+            f"({describe_failure(e)}): {text[:200]}"
+        )
+        logger.warning(failure)
+        bot._failure_notices.record(str(message.channel.id), failure)
 
 
 # game_id -> consecutive illegal/absent moves on Dame Curie's own turn. Dame Curie
