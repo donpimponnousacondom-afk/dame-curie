@@ -2638,6 +2638,10 @@ class DameCurieBot(commands.Bot):
         snapshot = (getattr(self, "_message_snapshots", None) or {}).get(
             str(message_id or getattr(resolved, "id", "") or "")
         )
+        grandparent = getattr(getattr(resolved, "reference", None), "resolved", None)
+        if snapshot is not None and isinstance(grandparent, discord.DeletedReferencedMessage):
+            # Only the fresh copy knows that its own parent was deleted.
+            return resolved
         return snapshot or resolved
 
     _MAX_REPLY_CHAIN = 6

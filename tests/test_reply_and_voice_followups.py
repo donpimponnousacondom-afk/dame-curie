@@ -28,6 +28,14 @@ STALE = SimpleNamespace(
     reference=None,
     flags=None,
 )
+# A snapshot of message 6 from before message 5 was deleted.
+STALE_MIDDLE = SimpleNamespace(
+    id=6,
+    author=SimpleNamespace(id=8, display_name="alice"),
+    content="old reply",
+    reference=SimpleNamespace(message_id=5, resolved=STALE),
+    flags=None,
+)
 
 
 def _chain_bot(**extra):
@@ -60,7 +68,9 @@ def test_a_deleted_reply_parent_is_named(snapshots):
 
 
 @pytest.mark.parametrize(
-    "snapshots", [{}, {"5": STALE}], ids=["no-snapshot", "stale-snapshot"]
+    "snapshots",
+    [{}, {"5": STALE}, {"6": STALE_MIDDLE}, {"5": STALE, "6": STALE_MIDDLE}],
+    ids=["no-snapshot", "stale-snapshot", "stale-middle", "stale-both"],
 )
 def test_a_deleted_reply_ancestor_is_named(snapshots):
     bot = _chain_bot(
