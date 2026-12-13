@@ -104,3 +104,18 @@ def test_web_search_empty_ddgs_exception_is_not_an_error(monkeypatch):
     result = asyncio.run(tool.execute(SimpleNamespace(guild=None), query="xyzzy"))
     assert result.startswith("No results found")
     assert not result.lower().startswith("error")
+
+
+def test_web_search_timeout_names_its_type(monkeypatch):
+    class FakeDDGS:
+        def __init__(self, *a, **k):
+            pass
+
+        def text(self, query, **k):
+            raise TimeoutError()
+
+    monkeypatch.setattr("bot_tools._DDGS", FakeDDGS)
+    monkeypatch.setattr("bot_tools._DDGS_AVAILABLE", True)
+    tool = WebSearchTool(_search_bot())
+    result = asyncio.run(tool.execute(SimpleNamespace(guild=None), query="xyzzy"))
+    assert result == "Error searching: TimeoutError (no message)"

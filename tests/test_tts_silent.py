@@ -784,3 +784,32 @@ def test_media_summary_does_not_tell_model_to_force_old_images():
 
     assert "Only discuss them when relevant to the latest message" in summary
     assert "Use these actual image attachments when answering" not in summary
+
+
+def test_a_tool_that_escapes_a_parallel_batch_gives_its_whole_cause(monkeypatch):
+    react = FakeTool("Reacted")
+    search = FakeTool("unused")
+    bot = _native_bot({"react": react, "web_search": search})
+    message = SimpleNamespace(guild=None, channel=SimpleNamespace(id=123))
+    original = DameCurieBot._execute_tool_by_name
+
+    async def execute(self, message, name, params, **kwargs):
+        if name == "web_search":
+            try:
+                raise ConnectionResetError("peer reset")
+            except ConnectionResetError as exc:
+                raise RuntimeError("escaped api_key=sk-live-123") from exc
+        return await original(self, message, name, params, **kwargs)
+
+    monkeypatch.setattr(DameCurieBot, "_execute_tool_by_name", execute)
+    raw = [
+        _native_call("react", {"emoji": "catjam"}, "one"),
+        _native_call("web_search", {"query": "test"}, "two"),
+    ]
+    _, tool_results = asyncio.run(
+        DameCurieBot._dispatch_tool_calls(bot, message, "", native_tool_calls=raw)
+    )
+    assert tool_results[1] == (
+        "Tool web_search: Error - RuntimeError: escaped api_key=[REDACTED] "
+        "<- caused by ConnectionResetError: peer reset"
+    )

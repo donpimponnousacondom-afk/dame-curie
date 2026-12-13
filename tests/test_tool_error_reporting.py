@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import bot_tools
+from error_reporting import FailureNotices
 import error_reporting
 from bot_tools import ToolFailure
 from error_reporting import PUBLIC_ERROR_TEXT, IncidentLoggingHandler, configure_incident_store
@@ -67,6 +68,7 @@ def message_in(channel=None):
 
 def tool_bot():
     return SimpleNamespace(
+        _failure_notices=FailureNotices(),
         user=SimpleNamespace(id=99), _control={"footer_enabled": True},
         _is_admin=lambda actor_id: actor_id == 42,
         _current_progress_by_channel={},
@@ -282,6 +284,40 @@ def test_partial_send_failure_retains_original_sent_result(incidents):
     assert "private second chunk failure" not in result
     assert "private second chunk failure" in incidents.get(0).traceback
     assert incidents.get(1) is None
+    # Root, 13 December 2026: her next prompt names the partial delivery.
+    assert tool.bot._failure_notices.pending("10")[1].endswith(
+        "- Your send_message to channel 10 stopped after 1 of 2 chunks. "
+        "Cause: RuntimeError: private second chunk failure. "
+        "The destination received only the confirmed chunks."
+    )
+
+
+def test_a_chunk_without_a_discord_message_is_not_counted_as_delivered(incidents):
+    bot = tool_bot()
+    replies = [Posted("first"), None]
+
+    async def send(channel, content, *, reply_to=None, raise_refused=False, **kwargs):
+        assert raise_refused is True
+        return replies.pop(0)
+
+    bot._send_with_slowmode = send
+    tool = bot_tools.SendMessageTool(bot)
+    message = message_in()
+    result = asyncio.run(tool.execute(message, content="a" * 2500, reply=False))
+    assert result.count("a") < 2500
+    assert result.startswith("__MESSAGE_SENT__\n")
+    assert (
+        "stopped after 1 of 2 chunks. Cause: RuntimeError: Discord returned no message for chunk 2."
+    ) in bot._failure_notices.pending("10")[1]
+
+
+def test_a_first_chunk_timeout_names_its_type(incidents):
+    tool = bot_tools.SendMessageTool(tool_bot())
+    message = message_in()
+    message.channel.send = AsyncMock(side_effect=TimeoutError())
+    result = asyncio.run(tool.execute(message, content="hello", reply=False))
+    assert isinstance(result, ToolFailure)
+    assert result == "Error sending message: TimeoutError (no message)"
 
 
 def test_shell_timeout_keeps_full_spooled_diagnostics(incidents, monkeypatch):

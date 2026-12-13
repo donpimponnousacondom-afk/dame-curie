@@ -2746,7 +2746,7 @@ class AutonomyEngine:
                     continue
                 lines.append(f"- {tool} returned:\n{out}")
             elif r.get("result") == "error":
-                lines.append(f"- {tool} FAILED: {str(r.get('error') or '')[:300]}")
+                lines.append(f"- {tool} FAILED: {redact_sensitive_text(str(r.get('error') or ''))[:300]}")
         if not lines:
             return ""
         return (
@@ -4252,7 +4252,8 @@ class AutonomyEngine:
         except Exception as e:
             self._capture_action_failure(action, failure_context, "Autonomy tool execution failed", e)
             result["result"] = "error"
-            result["error"] = str(e)[:1000]
+            # The type stays when the exception has no message.
+            result["error"] = (f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (no message)")[:1000]
 
     async def _exec_update_memory(self, action: dict, result: dict):
         content = action["content"][:MAX_CONTENT_CHARS]

@@ -414,7 +414,7 @@ def test_autonomy_direct_tool_exception_keeps_complete_private_details(tmp_path,
     action = {"kind": "run_tool", "tool_name": "synthetic_tool", "target_channel_id": "222", "tool_args": {"query": "synthetic query"}}
     result = {}
     asyncio.run(engine._exec_run_tool(action, result))
-    assert result["error"] == str(error)[:1000]
+    assert result["error"] == f"RuntimeError: {error}"[:1000]
     assert "TOOL TAIL" in private_store.get(0).format_report()
     assert private_store.get(0).context["guild_id"] == "333"
     assert private_store.get(0).context["channel_id"] == "222"
