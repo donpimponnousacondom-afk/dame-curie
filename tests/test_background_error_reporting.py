@@ -294,6 +294,14 @@ def test_job_listing_omits_private_failure_state(tmp_path):
     assert job.result == "private partial work"
 
 
+def test_an_autonomy_tick_failure_without_a_message_names_its_type(tmp_path, private_store):
+    engine, channel = autonomous(tmp_path)
+    engine.observe = AsyncMock(side_effect=TimeoutError())
+    engine.store.patch_state = AsyncMock()
+    asyncio.run(engine.tick())
+    assert engine.store.patch_state.call_args.args[0]["last_error"] == "TimeoutError (no message)"
+
+
 def test_job_cancellation_keeps_existing_notice_and_propagation(tmp_path, private_store):
     bot, job, message, thread = background(tmp_path, [asyncio.CancelledError()])
     with pytest.raises(asyncio.CancelledError):

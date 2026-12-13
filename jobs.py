@@ -806,6 +806,11 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         where: str = "The channel", thread_replied: bool = False,
     ) -> None:
         # Root, 13 December 2026: her next prompt in the origin channel names the cause.
+        if exception is not None:
+            # The cause repeats the exception text. One copy keeps the type inside the notice limit.
+            text = text.removesuffix(f": {exception}")
+            if text == str(exception):
+                text = "the job stopped"
         notice = f"Background job {job.id} failed: {redact_sensitive_text(text).rstrip('.')}."
         if exception is not None:
             notice += f" Cause: {describe_failure(exception)}."

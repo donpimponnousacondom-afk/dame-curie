@@ -11374,6 +11374,10 @@ class DameCurieBot(commands.Bot):
                 reset_foreground_turn(token)
                 self._flush_deferred_context_extraction(str(message.channel.id))
         if timed_out:
+            logger.warning(
+                "Foreground turn deadline of %s seconds expired in channel %s",
+                turn.deadline_seconds, message.channel.id,
+            )
             await DameCurieBot._report_turn_failure(
                 self,
                 message,
@@ -12547,11 +12551,22 @@ class DameCurieBot(commands.Bot):
                 else:
                     last_model_text = str(response or "")
                     final_without_calls = True
+            loop_end_what = (
+                "the tool loop stopped: the progress update could not be posted"
+                if loop_end_error is not None
+                else f"the tool loop stopped: {redact_sensitive_text(loop_end)}"
+            )
             # Terminal silence only for explicit no_response (not TTS).
             if any(
                 tr.startswith("Tool no_response:") and "__NO_RESPONSE__" in tr
                 for tr in all_tool_results
             ):
+                if loop_end:
+                    # She chose silence; the stop still reaches her next prompt.
+                    DameCurieBot._record_failure(
+                        self, message, loop_end_what, loop_end_error,
+                        replied=False, media=active_media,
+                    )
                 # Feedback for the watch: repeated silence in a room shortens
                 # how long that room stays on watch at all.
                 with contextlib.suppress(Exception):
@@ -12563,11 +12578,7 @@ class DameCurieBot(commands.Bot):
             if loop_end:
                 try:
                     await DameCurieBot._report_turn_failure(
-                        self, message,
-                        "the tool loop stopped: the progress update could not be posted"
-                        if loop_end_error is not None
-                        else f"the tool loop stopped: {redact_sensitive_text(loop_end)}",
-                        loop_end_error,
+                        self, message, loop_end_what, loop_end_error,
                         lambda: message.channel.send(
                             f"Stopped: {loop_end}.",
                             allowed_mentions=discord.AllowedMentions.none(),

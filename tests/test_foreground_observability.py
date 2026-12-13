@@ -395,7 +395,7 @@ def test_foreground_raw_update_preserves_file_and_final_reply(
         "incomplete_partial", "incomplete_truncated", "reasoning_only", "incomplete_empty",
         "configured_output_64000", "configured_output_omitted",
         "native_continuations_unlimited", "native_continuations_limited", "native_round_limit",
-        "zero_rounds", "attempts_exhausted",
+        "zero_rounds", "silent_round_limit", "attempts_exhausted",
         "deadline", "upstream_timeout", "cancelled",
     ],
 )
@@ -622,6 +622,16 @@ def test_real_foreground_handler_preserves_producing_call(
                 ProviderResult("", metrics=second),
             ]
             bot._generate_response = AsyncMock(side_effect=responses)
+        elif mode == "silent_round_limit":
+            bot._control["max_tool_iterations"] = 1
+            responses = [
+                ProviderResult(
+                    "", tool_calls=[tool_call("no_response"), tool_call("web_search", query="news")],
+                    metrics=first,
+                ),
+                ProviderResult("", tool_calls=[tool_call("web_search", query="more")], metrics=second),
+            ]
+            bot._generate_response = AsyncMock(side_effect=responses)
         elif mode == "zero_rounds":
             bot._control["max_tool_iterations"] = 0
             responses = [
@@ -799,6 +809,15 @@ def test_real_foreground_handler_preserves_producing_call(
                 if mode == "cleanup_empty"
                 else "<system-reminder>internal</system-reminder>"
             )
+            return
+        if mode == "silent_round_limit":
+            # She chose silence; the stop still reaches her next prompt.
+            assert bot._generate_response.await_count == 2
+            assert message.channel.sent == []
+            assert (
+                "failed: the tool loop stopped: the tool round limit (1) was reached with "
+                "1 tool call(s) not run. The channel got no error reply."
+            ) in bot._failure_notices.pending("100")[1]
             return
         if mode == "zero_rounds":
             # The stop notice names the failure once; the empty reply only

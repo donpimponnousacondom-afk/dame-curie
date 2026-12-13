@@ -1493,7 +1493,8 @@ class AutonomyEngine:
                     await self.store.patch_state(
                         {
                             "last_tick_duration": round(duration, 2),
-                            "last_error": str(e)[:2000],
+                            # An exception without a message still names its type.
+                            "last_error": (str(e) or f"{type(e).__name__} (no message)")[:2000],
                         }
                     )
                     return {"skipped": False, "error": str(e), "duration": duration}

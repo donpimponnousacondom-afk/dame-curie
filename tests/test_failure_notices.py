@@ -1,6 +1,7 @@
 """Root, 13 December 2026: she gets the exact cause of each failure in her next prompt."""
 
 import asyncio
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -111,7 +112,7 @@ def test_a_failed_prompt_build_is_kept_for_her_next_prompt(foreground_bot):
     ) in notices
 
 
-def test_the_turn_deadline_names_the_request_media(foreground_bot):
+def test_the_turn_deadline_names_the_request_media(foreground_bot, caplog):
     bot, message = _with_voice_note(foreground_bot), Message()
     bot._control["turn_deadline_seconds"] = 1
 
@@ -119,7 +120,9 @@ def test_the_turn_deadline_names_the_request_media(foreground_bot):
         await asyncio.sleep(5)
 
     bot._generate_response = AsyncMock(side_effect=slow)
-    asyncio.run(DameCurieBot._handle_message(bot, message))
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert "Foreground turn deadline of 1 seconds expired in channel 100" in caplog.text
     _sequence, notices = bot._failure_notices.pending("100")
     assert notices.endswith(
         "- Your reply to message 7 failed: the foreground turn deadline of 1 seconds expired. "

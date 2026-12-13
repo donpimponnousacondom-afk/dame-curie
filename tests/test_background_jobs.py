@@ -606,6 +606,12 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     notices = bot._failure_notices.pending("222")[1]
     assert f"- Background job {job.id} failed: " in notices
     assert "sk-live-123" not in notices
+    if failure == "generation":
+        # One copy of the exception text, so the notice limit keeps the type.
+        assert "failed: generation failed at step 1. Cause: RuntimeError: provider down" in notices
+        assert notices.count("provider down") == 1
+    if failure == "unresolved":
+        assert f"- Background job {job.id} failed: the job stopped. Cause: RuntimeError: the job reached" in notices
     thread_clause = (
         " The job thread got an error reply." if PUBLIC_ERROR_TEXT in channel.thread.sent else ""
     )
