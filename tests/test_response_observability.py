@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from error_reporting import PUBLIC_ERROR_TEXT
+from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from provider_telemetry import CallMetrics
 from response_observability import (
     DEFAULT_FOOTER_FORMAT,
@@ -77,6 +77,7 @@ class Message:
 
 def fake_bot(**kwargs):
     return SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _control=kwargs.pop("_control", {}),
         _delivery_measurements=DeliveryMeasurements(),
         bot_name="Dame Curie",

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from error_reporting import FailureNotices
 
 import pytest
 
@@ -76,6 +77,7 @@ def _native_bot(tools, **control):
             pass
 
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=_Breaker(),
         _control=control_defaults,
         tools=dict(tools),
@@ -118,6 +120,7 @@ def test_reaction_on_dame_curie_message_does_not_invoke_handler():
         calls.append((message, content))
 
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         user=curie_user,
         _load_control=lambda: None,
         _control={"bot_enabled": True, "reply_to_bots": True, "ignore_users": []},
@@ -158,7 +161,7 @@ def test_dispatch_native_runs_nonterminal_tool():
         )
 
     _, tool_results = asyncio.run(run())
-    failure = "Tool web_search: Error - synthetic dispatch failure"
+    failure = "Tool web_search: Error - RuntimeError: synthetic dispatch failure"
     assert tool_results == ["Tool react: Reacted with <:catjam:123>", failure]
     assert react.calls == [{"emoji": "catjam"}]
     assert broken.calls == [{"query": "test"}]
@@ -382,6 +385,7 @@ def test_dispatch_no_native_calls_just_sanitizes_text():
 
 def test_tool_prompt_keeps_discord_tools_for_discord():
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
             "tools_enabled": True,
@@ -483,6 +487,7 @@ def test_build_messages_caps_tool_history_outside_recent_count():
         ]
     )
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
             "base_personality": "test",
@@ -543,6 +548,7 @@ def test_no_response_tool_results_do_not_trigger_followup():
 
 def test_prompt_budget_trims_large_background_blocks():
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={"prompt_context_budget": 96000},
     )
@@ -661,6 +667,7 @@ def test_shared_fact_relevance_filters_broad_vague_context():
 def test_bare_ping_prompt_uses_room_context_not_look_at_this():
     memory = FakeMemory()
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
             "base_personality": "test",
@@ -738,6 +745,7 @@ def test_cached_media_context_allowed_for_attachment_reply():
 
 def test_cached_media_context_can_filter_by_reply_message_id():
     bot = SimpleNamespace(
+        _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _media_context={
             "c": [

@@ -13,6 +13,7 @@ import pytest
 from bot import DameCurieBot, TokenBudgetTracker
 from bot_tools import MoreToolsTool, SendFileTool, SendMessageTool
 from control_defaults import DEFAULT_CONTROL
+from error_reporting import FailureNotices
 from smoke_runtime import _NoticeInput
 from provider_telemetry import CallMetrics
 from providers import OpenAICompatibleProvider, ProviderIncompleteResponseError, ProviderResult
@@ -96,6 +97,7 @@ def foreground_bot():
         _current_progress_by_channel={},
         _last_bot_reply={},
         _token_tracker=TokenBudgetTracker(),
+        _failure_notices=FailureNotices(),
         _check_sleep_gate=AsyncMock(return_value=True),
         _begin_inflight_context=lambda message, content: {"message_ids": set()},
         _enter_live_typing=AsyncMock(),

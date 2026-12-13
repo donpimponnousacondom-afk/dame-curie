@@ -14,7 +14,7 @@ import pytest
 
 from control_defaults import SERVER_PROMPT_MAX_BYTES
 from bot import DameCurieBot
-from error_reporting import PUBLIC_ERROR_TEXT
+from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from job_routing import JobProvider, parse_background_request
 from tool_schemas import TOOL_PARAMETERS
 from turn_budget import (
@@ -99,6 +99,7 @@ class StubBot:
     def __init__(self, manager):
         self.bg_jobs = manager
         self._control = {}
+        self._failure_notices = FailureNotices()
         self.config = FakeConfig()
         self.memory = SimpleNamespace(get_server_prompt=lambda server_id: None)
         self._get_personality = lambda: "Synthetic personality"
@@ -601,6 +602,10 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     assert job.status == "error"
     assert job.finished_at > 0
     assert channel.sent == [PUBLIC_ERROR_TEXT]
+    # Root, 13 December 2026: her next prompt in the origin channel names the cause.
+    notices = bot._failure_notices.pending("222")[1]
+    assert f"- Background job {job.id} (x) failed: {job.progress.rstrip('.')}." in notices
+    assert notices.endswith("The channel got an error reply.")
     if failure in {"deadline", "expired"}:
         assert job.progress == "Foreground turn deadline expired"
         assert job.result == ""

@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from control_defaults import SERVER_PROMPT_MAX_BYTES
-from error_reporting import PUBLIC_ERROR_TEXT, capture_incident
+from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure
 from job_routing import JobProvider
 from tools import Tool
 from turn_budget import TOOL_GROUPS_CONTEXT, TurnBudgetExceeded, current_foreground_turn
@@ -809,7 +809,14 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             context=job_context,
         )
         manager.mark(job.id, status="error", progress=text[:500], result=partial[:8000])
-        if channel is not None and (getattr(bot, "_control", {}) or {}).get("error_replies", True):
+        replied = channel is not None and (getattr(bot, "_control", {}) or {}).get("error_replies", True)
+        # Root, 13 December 2026: her next prompt in the origin channel names the cause.
+        notice = f"Background job {job.id} ({job.goal[:120]}) failed: {text.rstrip('.')}."
+        if exception is not None:
+            notice += f" Cause: {describe_failure(exception)}."
+        notice += " The channel got an error reply." if replied else " The channel got no error reply."
+        bot._failure_notices.record(job.channel_id, notice)
+        if replied:
             await _post_thread(channel, PUBLIC_ERROR_TEXT, context=job_context)
 
     if orig_message is None or channel is None:

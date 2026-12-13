@@ -1121,3 +1121,39 @@ def test_observe_raises_instead_of_wedging_when_context_hangs():
         raise AssertionError("observe() must raise when gather_context hangs")
 
     asyncio.run(scenario())
+
+
+def test_the_next_tick_names_why_the_previous_tick_failed(tmp_path):
+    """Root, 13 December 2026: the planner sees the cause of a failed tick."""
+
+    class Store:
+        async def load_goals(self):
+            return []
+
+        async def load_state(self):
+            return {"last_error": "Provider API error: 400:\n bad request"}
+
+        async def load_log(self):
+            return []
+
+    class RemLog:
+        async def drain_slice(self, since):
+            return []
+
+    bot = SimpleNamespace(
+        config=SimpleNamespace(DATA_DIR=str(tmp_path)),
+        _auto_channels=set(),
+        _control={"bot_enabled": True},
+        tools={},
+        user=SimpleNamespace(id=42, display_name="Curie", name="Curie"),
+        guilds=[],
+        private_channels=[],
+        rem_log=RemLog(),
+        memory=None,
+        get_channel=lambda channel_id: None,
+        fetch_channel=None,
+    )
+    engine = AutonomyEngine(bot)
+    engine.store = Store()
+    context = asyncio.run(engine.gather_context())
+    assert "YOUR PREVIOUS TICK FAILED: Provider API error: 400: bad request" in context

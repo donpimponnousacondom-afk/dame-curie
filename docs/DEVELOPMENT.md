@@ -26,6 +26,18 @@ Known pin conflict: `discord-ext-voice-recv==0.5.2a179` declares `discord-py` wh
 - The tool is `ruff==0.17.3` from `requirements-dev.txt`. The script stops with the cause when ruff is missing or has another version.
 - Configuration: `[tool.ruff]` in `pyproject.toml` (line length 88, target `py314`, a curated rule set). Mypy is not run and has no configuration.
 
+## Failure notices
+
+Root, 13 December 2026: she gets the exact cause of each failure. Use this mechanism for each new failure path.
+
+- An operation that stops for a Discord channel records one notice with `bot._failure_notices.record(channel_id, text)`. A foreground turn uses `DameCurieBot._record_failure`.
+- The text names what failed, the cause and what the channel got. `describe_failure(exception)` gives the cause: each exception in the chain with its type and text, after the existing redaction.
+- Her next prompt in that channel gets the notices as one protected system message. The prompt budget does not trim it.
+- A usable model reply removes only the notices that its request included. A failed, empty or incomplete reply keeps them.
+- A failure while the current prompt is built goes to the list "Harness failures while this prompt was built". A tool failure goes to the tool result.
+- The public channel text does not change. The `error_replies` control still applies.
+- The notices are in memory. A restart loses them. The private incident history (`!error 0` to `!error 9`) keeps the details.
+
 ## Tests and isolated QA
 
 New tests are allowed and wanted. Each fix gets a regression test that fails on the old code. Tests run only in an isolated container. Never import the application or collect tests on the host.

@@ -10,7 +10,7 @@ import pytest
 import error_reporting
 import jobs
 from autonomy import AutonomyEngine, GateVerdict, TOOL_OUTPUT_FEEDBACK_CHARS
-from error_reporting import PUBLIC_ERROR_TEXT
+from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from jobs import BackgroundJobManager, run_background_job
 from provider_telemetry import CallMetrics
 from providers import ProviderResult
@@ -36,6 +36,7 @@ class Channel:
 class JobBot:
     def __init__(self, manager, responses, dispatches=()):
         self.bg_jobs = manager
+        self._failure_notices = FailureNotices()
         self._control = {"footer_enabled": True, "footer_format": "MEASURED_FOOTER"}
         self.config = SimpleNamespace(OPENAI_MAX_TOKENS=8192)
         self.memory = SimpleNamespace(get_server_prompt=lambda server_id: None)
