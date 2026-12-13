@@ -13,7 +13,7 @@ import bot as bot_module
 import bot_tools
 import rag_memory
 from bot import DameCurieBot
-from error_reporting import FailureNotices
+from error_reporting import FailureNotices, describe_failure
 from providers import ProviderResult
 from rag_memory import RAGMemoryManager
 from test_bot_mentions import app_message, mention_bot  # noqa: F401 - pytest fixtures, used by name
@@ -321,7 +321,7 @@ def test_a_failed_web_result_row_is_not_reported_as_zero_new_rows(
     def broken_once(vector):
         calls.append(vector)
         if len(calls) == 1:
-            raise ValueError("bad vector")
+            raise ValueError("bad vector") from OSError("mmap failed")
         return original(vector)
 
     monkeypatch.setattr(rag_memory, "_embedding_to_blob", broken_once)
@@ -332,11 +332,12 @@ def test_a_failed_web_result_row_is_not_reported_as_zero_new_rows(
             {"title": "Bad", "href": "https://example.com/a", "body": "Body."},
             {"title": "Good", "href": "https://example.com/b", "body": "Body."},
         ]
-        with pytest.raises(
-            RuntimeError,
-            match="1 of 2 web results were not saved. First: ValueError: bad vector",
-        ):
+        with pytest.raises(RuntimeError) as raised:
             await mgr.store_web_results(query="news", results=results)
+        assert describe_failure(raised.value) == (
+            "RuntimeError: 1 of 2 web results were not saved "
+            "<- caused by ValueError: bad vector <- caused by OSError: mmap failed"
+        )
         rows = mgr._db.execute(
             "SELECT COUNT(*) AS c FROM vectors WHERE kind=?",
             (rag_memory.WEB_RESULT_KIND,),
@@ -351,14 +352,24 @@ def test_a_failed_web_result_transaction_rolls_back_and_raises(tmp_path, monkeyp
 
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))
+        stored = [{"title": "Old", "href": "https://example.com/old", "body": "Body."}]
+        assert await mgr.store_web_results(query="old", results=stored) == 1
 
         def prune(**kwargs):
+            # A change inside the transaction, then a failure.
+            mgr._db.execute(
+                "DELETE FROM vectors WHERE kind=?", (rag_memory.WEB_RESULT_KIND,)
+            )
             raise sqlite3.OperationalError("disk I/O error")
 
         mgr._prune_web_results_locked = prune
         results = [{"title": "Hit", "href": "https://example.com/a", "body": "Body."}]
         with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
             await mgr.store_web_results(query="news", results=results)
-        assert not mgr._db.in_transaction
+        rows = mgr._db.execute(
+            "SELECT COUNT(*) AS c FROM vectors WHERE kind=?",
+            (rag_memory.WEB_RESULT_KIND,),
+        ).fetchone()
+        assert rows["c"] == 1
 
     asyncio.run(run())

@@ -3175,7 +3175,7 @@ class RAGMemoryManager:
         # title three times (once from metadata, twice from the snippet) and
         # burned the snippet's char budget on repetition instead of the body.
         embedded: list[tuple[dict, np.ndarray | None, str]] = []
-        failed: list[str] = []
+        failed: list[Exception] = []
         for r in top:
             title = str(r.get("title") or "").strip()
             body = str(r.get("body") or "").strip()
@@ -3249,7 +3249,7 @@ class RAGMemoryManager:
                             inserted += 1
                     except Exception as e:
                         # Zero inserts also mean deduplication, so a failed row is raised below.
-                        failed.append(f"{type(e).__name__}: {e}")
+                        failed.append(e)
                         continue
                 self._db.execute("COMMIT")
             except Exception:
@@ -3262,8 +3262,8 @@ class RAGMemoryManager:
             )
         if failed:
             raise RuntimeError(
-                f"{len(failed)} of {len(embedded)} web results were not saved. First: {failed[0]}"
-            )
+                f"{len(failed)} of {len(embedded)} web results were not saved"
+            ) from failed[0]
         return inserted
 
     async def recall_web_results(
