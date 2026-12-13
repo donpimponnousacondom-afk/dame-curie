@@ -327,6 +327,7 @@ from error_reporting import (  # noqa: E402
     FAILURE_NOTICE_HEADER,
     TURN_FAILURE_HEADER,
     FailureNotices,
+    bounded_notice,
     IncidentLoggingHandler,
     capture_incident,
     configure_incident_store,
@@ -11495,6 +11496,9 @@ class DameCurieBot(commands.Bot):
                             self._message_memory_item(message, edited=True),
                             message,
                         )
+            # The parent fetch runs first, so a later media failure cannot skip it.
+            with contextlib.suppress(Exception):
+                parent_failure = await self._ensure_reply_chain_resolved(message)
             _images, media = await self._extract_media(message)
             # Embed text remains useful even when image processing is off;
             # _extract_embeds gates only the binary downloads.
@@ -11518,8 +11522,6 @@ class DameCurieBot(commands.Bot):
                 grid = await self._maybe_emoji_grid(message, channel_id)
                 if grid is not None:
                     media.append(grid)
-            with contextlib.suppress(Exception):
-                parent_failure = await self._ensure_reply_chain_resolved(message)
             chain = list(self._iter_resolved_reply_chain(message))
             first = chain[0] if chain else None
             walk_chain = (
@@ -11756,8 +11758,8 @@ class DameCurieBot(commands.Bot):
                         return (u, res)
                     except Exception as e:
                         failure = (
-                            f"Automatic YouTube lookup of {u} failed ({describe_failure(e)}). "
-                            "No result was retrieved for this link."
+                            f"Automatic YouTube lookup of {redact_sensitive_text(u)} failed "
+                            f"({describe_failure(e)}). No result was retrieved for this link."
                         )
                         logger.warning(failure)
                         pre_failures.append(failure)
@@ -11925,7 +11927,9 @@ class DameCurieBot(commands.Bot):
             messages.append(
                 {
                     "role": "system",
-                    "content": TURN_FAILURE_HEADER + "\n" + "\n".join(f"- {line}" for line in turn_failures),
+                    "content": TURN_FAILURE_HEADER
+                    + "\n"
+                    + "\n".join(f"- {bounded_notice(line)}" for line in turn_failures),
                 }
             )
         if pre_tool_results:
@@ -14821,6 +14825,10 @@ class DameCurieBot(commands.Bot):
             for group in groups[:-1]:
                 if total <= budget or tail_chars <= TOOL_TAIL_MAX_CHARS:
                     break
+                if any(id(item) in protected_messages for item in group):
+                    # A protected message stays, also in the tool tail.
+                    tail_start += len(group)
+                    continue
                 removed = out[tail_start : tail_start + len(group)]
                 removed_chars = sum(DameCurieBot._message_content_chars(m) for m in removed)
                 total -= removed_chars

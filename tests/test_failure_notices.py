@@ -486,24 +486,88 @@ def test_a_failed_automatic_youtube_lookup_is_named(foreground_bot, measured_cal
         return_value=ProviderResult("ok", metrics=measured_call)
     )
     asyncio.run(
-        DameCurieBot._handle_message(bot, message, "watch https://youtu.be/abc")
+        DameCurieBot._handle_message(
+            bot, message, "watch https://youtu.be/abc?api_key=sk-live-123"
+        )
     )
     assert {
         "role": "system",
-        "content": f"{TURN_FAILURE_HEADER}\n- Automatic YouTube lookup of https://youtu.be/abc failed "
+        "content": f"{TURN_FAILURE_HEADER}\n- Automatic YouTube lookup of "
+        "https://youtu.be/abc?api_key=[REDACTED] failed "
         "(TimeoutError (no message)). No result was retrieved for this link.",
     } in _sent_messages(bot)
 
 
 def test_the_prompt_budget_does_not_trim_the_turn_failures():
-    block = f"{TURN_FAILURE_HEADER}\n- failed lookup " + "x" * 600
+    # The real layout: the turn failures follow the live input, then the tool rounds.
+    block = f"{TURN_FAILURE_HEADER}\n- failed lookup"
+
+    def round_(call_id):
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "web_search", "arguments": "{}"},
+        }
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": call_id, "content": "r" * 60_000},
+        ]
+
     messages = [
         {"role": "system", "content": "static"},
-        {"role": "system", "content": "dynamic " + "d" * 120_000},
-        {"role": "system", "content": block},
+        {"role": "system", "content": "dynamic " + "d" * 60_000},
         {"role": "user", "content": "hello"},
+        {"role": "system", "content": block},
+        *round_("one"),
+        *round_("two"),
     ]
     budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
     out = DameCurieBot._apply_prompt_budget(budget_bot, messages)
-    assert len(out[1]["content"]) < 120_000
-    assert out[2]["content"] == block
+    assert {"role": "system", "content": block} in out
+    assert not any(item.get("tool_call_id") == "one" for item in out)
+
+
+def test_a_failed_media_extraction_does_not_skip_the_reply_parent(
+    foreground_bot, measured_call
+):
+    bot, message = foreground_bot, Message()
+    line = "The harness could not fetch reply parent 5 (NotFound: gone). Its text and attachments could not be checked."
+    bot._ensure_reply_chain_resolved = AsyncMock(return_value=line)
+    bot._extract_media = AsyncMock(side_effect=RuntimeError("media down"))
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("ok", metrics=measured_call)
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert {
+        "role": "system",
+        "content": f"{TURN_FAILURE_HEADER}\n- {line}",
+    } in _sent_messages(bot)
+
+
+def test_a_long_turn_failure_keeps_its_start_and_end(
+    foreground_bot, measured_call, monkeypatch
+):
+    bot, message = foreground_bot, Message()
+    bot.tools = {
+        "web_search": SimpleNamespace(
+            execute=AsyncMock(return_value="Error: " + "x" * 5000 + " END")
+        )
+    }
+    monkeypatch.setattr(
+        DameCurieBot, "_needs_up_to_date_info", staticmethod(lambda content: True)
+    )
+    monkeypatch.setattr(
+        DameCurieBot, "_extract_search_query", staticmethod(lambda content: "news")
+    )
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("ok", metrics=measured_call)
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    block = next(
+        item["content"]
+        for item in _sent_messages(bot)
+        if str(item.get("content")).startswith(TURN_FAILURE_HEADER)
+    )
+    assert "characters omitted" in block
+    assert block.endswith("No search results were retrieved.")
+    assert len(block) < len(TURN_FAILURE_HEADER) + 800

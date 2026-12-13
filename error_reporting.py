@@ -439,7 +439,7 @@ def _count(number: int) -> str:
     return f"at least {number}" if number >= _OCCURRENCES else str(number)
 
 
-def _bounded_notice(text: str) -> str:
+def bounded_notice(text: str) -> str:
     if len(text) <= _NOTICE_LIMIT:
         return text
     kept = _NOTICE_LIMIT - 48
@@ -466,7 +466,7 @@ class FailureNotices:
         self._sequence = 0
 
     def record(self, channel_id: str, text: str) -> None:
-        text = _bounded_notice(" ".join(text.split()))
+        text = bounded_notice(" ".join(text.split()))
         self._sequence += 1
         notices = self._channels.setdefault(channel_id, [])
         self._channels.move_to_end(channel_id)

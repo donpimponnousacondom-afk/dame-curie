@@ -4321,14 +4321,15 @@ class WebSearchTool(Tool):
 
             return _format_web_hits(hits)
         except Exception as e:
-            logger.error(f"Web search error: {e}")
+            cause = describe_failure(e)
+            logger.error(f"Web search error: {cause}")
             err = str(e).strip() or type(e).__name__
             # ddgs raises DDGSException("No results found.") instead of
             # returning []. Treat that as empty, not a tool failure - otherwise
             # the circuit breaker opens and the model learns search is broken.
             if re.search(r"no results", err, re.I):
                 return f"No results found for '{query}'"
-            return f"Error searching: {e}"
+            return f"Error searching: {cause}"
 
 
 class ParallelSearchTool(Tool):
