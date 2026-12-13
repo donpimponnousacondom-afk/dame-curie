@@ -2659,7 +2659,9 @@ class DameCurieBot(commands.Bot):
                 return
             resolved = [getattr(getattr(copy, "reference", None), "resolved", None) for copy in copies]
             deleted = [item for item in resolved if isinstance(item, discord.DeletedReferencedMessage)]
-            parent = deleted[0] if deleted else self._reply_parent(current)
+            # An edit snapshot can lack the reference. Another copy of the hop can still name the parent.
+            parents = (self._reply_parent(copy) for copy in copies)
+            parent = deleted[0] if deleted else next((item for item in parents if item is not None), None)
             if parent is None:
                 return
             pid = str(getattr(parent, "id", "") or "") or str(id(parent))
@@ -2667,6 +2669,8 @@ class DameCurieBot(commands.Bot):
                 return
             seen.add(pid)
             yield parent
+            if deleted:
+                return
             current = parent
             copies = [parent, *(item for item in resolved if item is not None and item is not parent)]
 

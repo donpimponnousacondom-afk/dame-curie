@@ -148,6 +148,49 @@ def test_a_deleted_ancestor_on_a_cached_copy_is_named():
     assert not any("old words" in line for line in lines)
 
 
+def test_an_edit_snapshot_without_a_reference_keeps_the_chain():
+    """Chain 8, 7, 6, 5: the edit snapshot of 7 lost its reference to 6."""
+    bot = _chain_bot(
+        _directly_addressed=lambda message: True,
+        _render_reply_parent=lambda message, parent: parent.content,
+    )
+    six = SimpleNamespace(
+        id=6,
+        author=SimpleNamespace(id=9, display_name="bob"),
+        content="six words",
+        reference=SimpleNamespace(message_id=5, resolved=_deleted(5)),
+        flags=None,
+    )
+    seven = SimpleNamespace(
+        id=7,
+        author=SimpleNamespace(id=8, display_name="alice"),
+        content="seven",
+        reference=SimpleNamespace(message_id=6, resolved=six),
+        flags=None,
+    )
+    edited_seven = SimpleNamespace(
+        id=7,
+        author=SimpleNamespace(id=8, display_name="alice"),
+        content="edited seven",
+        reference=None,
+        flags=None,
+    )
+    bot._message_snapshots = {"7": edited_seven}
+    message = SimpleNamespace(
+        author=SimpleNamespace(id=7),
+        reference=SimpleNamespace(message_id=7, resolved=seven),
+        flags=None,
+    )
+    assert DameCurieBot._reply_parent_context_lines(bot, message)[-3:] == [
+        "They are answering alice, not you, unless they also mentioned you.",
+        "alice was replying to bob(9), who said:\nsix words",
+        "bob was replying to message 5, which was deleted.",
+    ]
+    assert DameCurieBot._reply_parent_context_lines(bot, message)[0] == (
+        "This is a reply to alice(8), who said:\nedited seven"
+    )
+
+
 def test_intake_fetches_a_missing_parent_once(mention_bot, app_message, caplog):
     fetched = []
 
