@@ -26,6 +26,7 @@ Dated milestones and the Git references that recover retired material. Historica
 | 11 December 2026 | Root: her memory has no boundaries between DMs, groups, channels and servers. She decides what she shares where. Root accepts the risk in this experimental version. Do not add memory scopes or privacy limits. |
 | 11 December 2026 | Root: remove the test bloat before new work. |
 | 11 December 2026 | Root: try Parallel (`parallel.ai`, 5 dollars per month) as a second search tool. `web_search` stays as it is. Root decides later which one stays. |
+| 13 December 2026 | Root replaced the council's GPT Sol 6.2 member with GPT Astra 6.3 (`gpt-6.3-astra`, high effort). Sol kept leaving the scope. The scope drift rule now applies to each member. |
 
 ## Recovery references
 
