@@ -135,9 +135,11 @@ def test_a_failed_delivery_note_write_keeps_the_note(foreground_bot, measured_ca
     )
     bot.add_message_to_memory = AsyncMock(side_effect=FAILED)
     asyncio.run(DameCurieBot._handle_message(bot, message))
+    note = bot.add_message_to_memory.await_args.args[1]["content"]
+    assert note.startswith("[Delivery incomplete: 1 of ")
     assert (
         f"The harness could not save the delivery note for message {message.id} "
-        "to channel memory (RuntimeError: disk full). The note was: [Delivery incomplete: "
+        f"to channel memory (RuntimeError: disk full). The note was: {note}"
     ) in _pending(bot, message.channel.id)
 
 
@@ -194,33 +196,45 @@ def test_a_failed_history_write_for_an_escaped_tool_reaches_her_next_prompt(
 
 
 @pytest.mark.parametrize(
-    "names,expected",
+    "names,expected,skip,runs",
     [
         # The first call runs and records the same text, so the skipped call is the second time.
         (
             ["no_response", "no_response"],
             _tool_notice("no_response") + " (this happened 2 times)",
+            "Tool no_response: Skipped duplicate",
+            {"no_response": 1, "send_message": 0},
         ),
-        (["send_message", "no_response"], _tool_notice("no_response")),
-        (["no_response", "send_message"], _tool_notice("send_message")),
+        (
+            ["send_message", "no_response"],
+            _tool_notice("no_response"),
+            "Tool no_response: Skipped - a send_message",
+            {"no_response": 0, "send_message": 1},
+        ),
+        (
+            ["no_response", "send_message"],
+            _tool_notice("send_message"),
+            "Tool send_message: Skipped - no_response",
+            {"no_response": 1, "send_message": 0},
+        ),
     ],
 )
 def test_a_failed_history_write_for_a_skipped_terminal_tool_reaches_her_next_prompt(
-    names, expected
+    names, expected, skip, runs
 ):
-    bot = _native_bot(
-        {
-            "no_response": FakeTool("silent"),
-            "send_message": FakeTool("__MESSAGE_SENT__\nhi"),
-        },
-        store_memory=True,
-    )
+    tools = {
+        "no_response": FakeTool("silent"),
+        "send_message": FakeTool("__MESSAGE_SENT__\nhi"),
+    }
+    bot = _native_bot(tools, store_memory=True)
     bot.memory = _FailingMemory()
     message = SimpleNamespace(guild=None, channel=SimpleNamespace(id=123))
     raw = [_native_call(name, {}, f"call_{i}") for i, name in enumerate(names)]
-    asyncio.run(
+    _, tool_results = asyncio.run(
         DameCurieBot._dispatch_tool_calls(bot, message, "", native_tool_calls=raw)
     )
+    assert any(line.startswith(skip) for line in tool_results)
+    assert {name: len(tool.calls) for name, tool in tools.items()} == runs
     assert f"- {expected}\n" in _pending(bot, 123) + "\n"
 
 
@@ -267,7 +281,8 @@ def test_a_failed_image_history_write_keeps_the_image_result(monkeypatch):
     result = asyncio.run(
         tool.execute(message, prompt="a fox", model="", quality="high")
     )
-    assert "generated, NOT sent" in result
+    assert result.startswith("Image generated, NOT sent: a fox")
+    assert "\nLocal path: /synthetic/image.png " in result
     assert (
         "Your image was generated. The harness could not save its channel memory row "
         "(RuntimeError: disk full)."
@@ -303,7 +318,8 @@ def test_a_failed_web_result_store_keeps_the_search_results(monkeypatch):
     )
     message = SimpleNamespace(guild=None, channel=SimpleNamespace(id=9))
     result = asyncio.run(bot_tools.WebSearchTool(owner).execute(message, query="news"))
-    assert "https://example.com/a" in result
+    hit = {"title": "Hit", "href": "https://example.com/a", "body": "Body."}
+    assert result == bot_tools._format_web_hits([bot_tools._normalize_web_hit(hit)])
     assert (
         "Web search returned results. The harness could not save them to search memory "
         "(RuntimeError: disk full)."
@@ -334,6 +350,8 @@ def test_a_failed_web_result_row_is_not_reported_as_zero_new_rows(
         ]
         with pytest.raises(RuntimeError) as raised:
             await mgr.store_web_results(query="news", results=results)
+        # The good row was committed, not only written in an open transaction.
+        assert not mgr._db.in_transaction
         assert describe_failure(raised.value) == (
             "RuntimeError: 1 of 2 web results were not saved "
             "<- caused by ValueError: bad vector <- caused by OSError: mmap failed"
