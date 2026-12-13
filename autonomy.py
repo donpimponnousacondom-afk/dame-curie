@@ -2115,6 +2115,13 @@ class AutonomyEngine:
 
         # 6. Recent autonomy actions + validation failures (feedback loop)
         action_feedback = []
+        # Include validation failures from last tick so LLM learns. They come
+        # first: a cut keeps the end, which holds the newest actions.
+        if self._last_validation_failures:
+            action_feedback.append(
+                "YOUR ACTIONS THAT WERE REJECTED LAST TICK (do NOT repeat these):\n"
+                + "\n".join(f"- {f}" for f in self._last_validation_failures)
+            )
         try:
             last_error = (await self.store.load_state()).get("last_error")
             if last_error:
@@ -2141,18 +2148,13 @@ class AutonomyEngine:
             logger.warning("Could not build action feedback: %s", cause)
             action_feedback.append(f"(your recent actions could not be loaded: {cause})")
 
-        # Include validation failures from last tick so LLM learns
-        if self._last_validation_failures:
-            action_feedback.append(
-                "YOUR ACTIONS THAT WERE REJECTED LAST TICK (do NOT repeat these):\n"
-                + "\n".join(f"- {f}" for f in self._last_validation_failures)
-            )
 
         if action_feedback:
             # The newest actions and their errors stay when the section is cut.
+            header = "=== YOUR RECENT ACTIONS ===\n"
             sections.append(
-                "=== YOUR RECENT ACTIONS ===\n"
-                + _truncate_keep_tail("\n\n".join(action_feedback), CTX_BUDGET_RECENT_ACTIONS)
+                header
+                + _truncate_keep_tail("\n\n".join(action_feedback), CTX_BUDGET_RECENT_ACTIONS - len(header))
             )
 
         # 6. Engagement tracking (did anyone react to or reply to your posts?)

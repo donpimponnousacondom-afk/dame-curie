@@ -606,8 +606,12 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     notices = bot._failure_notices.pending("222")[1]
     assert f"- Background job {job.id} failed: " in notices
     assert "sk-live-123" not in notices
-    assert notices.endswith("The channel got an error reply.")
+    thread_clause = (
+        " The job thread got an error reply." if PUBLIC_ERROR_TEXT in channel.thread.sent else ""
+    )
+    assert notices.endswith("The channel got an error reply." + thread_clause)
     if failure in {"deadline", "expired"}:
+        assert thread_clause
         assert job.progress == "Foreground turn deadline expired"
         assert job.result == ""
         assert bot.dispatch_events == (["started", "settled"] if failure == "deadline" else [])

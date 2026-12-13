@@ -472,9 +472,10 @@ class FailureNotices:
             return
         notices.append(_Notice(text, deque([self._sequence], maxlen=_OCCURRENCES)))
         if len(notices) > _NOTICES_PER_CHANNEL:
-            self._dropped.setdefault(channel_id, deque(maxlen=_OCCURRENCES)).append(
-                max(notices.pop(0).sequences)
-            )
+            # A drop carries the sequence of this record, so an earlier
+            # acknowledgement cannot remove a drop that it did not include.
+            notices.pop(0)
+            self._dropped.setdefault(channel_id, deque(maxlen=_OCCURRENCES)).append(self._sequence)
         if len(self._channels) > _NOTICE_CHANNELS:
             dropped, lost = self._channels.popitem(last=False)
             self._dropped.pop(dropped, None)

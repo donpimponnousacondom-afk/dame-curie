@@ -11935,6 +11935,9 @@ class DameCurieBot(commands.Bot):
                 active_media_keys.add(key)
                 active_media_bytes += decoded_bytes
             active_media = youtube_media + active_media
+        if turn is not None:
+            # The late-edit refresh and the YouTube frames give a new list.
+            turn.request_media = active_media
 
         # Mark as in-flight only once we are about to do real LLM work (after
         # expensive pre-work like memory building + tool pre-invocation). This
@@ -12185,6 +12188,7 @@ class DameCurieBot(commands.Bot):
             update_refused = False
             tool_results: list[str] = []
             loop_end = ""
+            loop_end_error: BaseException | None = None
             # The provider text of the newest model response. The loop uses
             # it to detect an empty final answer and a repeated update.
             last_model_text = str(response or "")
@@ -12226,6 +12230,7 @@ class DameCurieBot(commands.Bot):
                         # update refuses the reply too. The log and, when
                         # Discord accepts it, the stop notice state the cause.
                         update_refused = True
+                        loop_end_error = exc
                         loop_end = f"the progress update could not be posted ({exc})"
                         logger.warning("Tool loop stopped: %s", loop_end)
                         break
@@ -12559,7 +12564,10 @@ class DameCurieBot(commands.Bot):
                 try:
                     await DameCurieBot._report_turn_failure(
                         self, message,
-                        f"the tool loop stopped: {redact_sensitive_text(loop_end)}", None,
+                        "the tool loop stopped: the progress update could not be posted"
+                        if loop_end_error is not None
+                        else f"the tool loop stopped: {redact_sensitive_text(loop_end)}",
+                        loop_end_error,
                         lambda: message.channel.send(
                             f"Stopped: {loop_end}.",
                             allowed_mentions=discord.AllowedMentions.none(),
@@ -12621,14 +12629,22 @@ class DameCurieBot(commands.Bot):
                 # response here was empty when the model returned it.
                 cause = "my final response was empty"
                 logger.warning("Turn ended with no reply in channel %s: %s", channel_id, cause)
+                def send_no_reply():
+                    return message.channel.send(
+                        f"No reply: {cause}.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+
                 try:
-                    if await DameCurieBot._report_turn_failure(
+                    if loop_end:
+                        # The stop notice above already names this turn's failure.
+                        if self._control.get("error_replies", True):
+                            with notice_send():
+                                await send_no_reply()
+                            normal_reply_sent = True
+                    elif await DameCurieBot._report_turn_failure(
                         self, message, "your final response after the tools was empty", None,
-                        lambda: message.channel.send(
-                            f"No reply: {cause}.",
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        ),
-                        media=active_media,
+                        send_no_reply, media=active_media,
                     ):
                         normal_reply_sent = True
                 except discord.HTTPException as exc:

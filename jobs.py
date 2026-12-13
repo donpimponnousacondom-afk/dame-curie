@@ -801,15 +801,22 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 origin_error = exc
                 capture_incident("jobs", "Background origin fetch failed", exception=exc, context=job_context)
 
-    def _notice(text: str, exception: BaseException | None, replied: bool, where: str = "The channel") -> None:
+    def _notice(
+        text: str, exception: BaseException | None, replied: bool,
+        where: str = "The channel", thread_replied: bool = False,
+    ) -> None:
         # Root, 13 December 2026: her next prompt in the origin channel names the cause.
         notice = f"Background job {job.id} failed: {redact_sensitive_text(text).rstrip('.')}."
         if exception is not None:
             notice += f" Cause: {describe_failure(exception)}."
         notice += f" {where} got an error reply." if replied else f" {where} got no error reply."
+        if thread_replied:
+            notice += " The job thread got an error reply."
         bot._failure_notices.record(job.channel_id, notice)
 
-    async def _fail(text: str, exception: BaseException | None = None, *, partial: str = "") -> None:
+    async def _fail(
+        text: str, exception: BaseException | None = None, *, partial: str = "", thread_replied: bool = False,
+    ) -> None:
         capture_incident(
             "jobs", "Background job failed", exception=exception,
             details=text + ("\nPartial output:\n" + partial if partial else "")
@@ -820,7 +827,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         replied = False
         if channel is not None and (getattr(bot, "_control", {}) or {}).get("error_replies", True):
             replied = await _post_thread(channel, PUBLIC_ERROR_TEXT, context=job_context)
-        _notice(text, exception, replied)
+        _notice(text, exception, replied, thread_replied=thread_replied)
 
     if orig_message is None or channel is None:
         await _fail("lost the origin channel (restart or deleted channel).", origin_error)
@@ -1179,9 +1186,13 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         failure_text = f"the job reached its {limit} with an unresolved tool error: {unresolved_error}"
         terminal_failure = RuntimeError(failure_text)
     if terminal_failure is not None or not succeeded:
-        await _fail(failure_text or final_text or "the model never returned anything.", terminal_failure, partial=final_text)
+        thread_replied = False
         if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
-            await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
+            thread_replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
+        await _fail(
+            failure_text or final_text or "the model never returned anything.", terminal_failure,
+            partial=final_text, thread_replied=thread_replied and thread is not channel,
+        )
         return
 
     final_text = str(final_text or "").strip() or "Done - details are in the thread."
@@ -1224,7 +1235,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
         _notice(
             "its finished answer could not be delivered", exc, replied,
-            "The channel" if thread is channel else "The job thread",
+            "The job thread" if thread is not None and thread is not channel else "The channel",
         )
         return
     await _post_thread(thread, f"Finished.\n{body[:1500]}", context=job_context)

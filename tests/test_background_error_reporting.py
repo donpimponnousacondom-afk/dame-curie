@@ -226,6 +226,18 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
     assert notices.endswith("The job thread got an error reply.")
 
 
+def test_job_delivery_failure_without_a_thread_names_the_channel(tmp_path, metrics, private_store):
+    error = RuntimeError("synthetic delivery failure")
+    bot, job, message, thread = background(tmp_path, [ProviderResult("final", metrics=metrics)], channel_error=error)
+    del message.create_thread
+    asyncio.run(run_background_job(bot, job.id))
+    assert job.status == "error"
+    assert thread.sent == []
+    notices = bot._failure_notices.pending("222")[1]
+    assert "Cause: RuntimeError: synthetic delivery failure." in notices
+    assert notices.endswith("The channel got no error reply.")
+
+
 def test_job_thread_failure_is_private_without_additional_public_notice(private_store, caplog):
     error = RuntimeError("private thread failure " + "x" * 3000 + " THREAD TAIL")
     thread = Channel(error=error)

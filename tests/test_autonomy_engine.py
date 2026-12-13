@@ -1195,6 +1195,8 @@ def test_the_newest_action_errors_stay_and_a_state_failure_is_named(tmp_path):
     )
     engine = AutonomyEngine(bot)
     engine.store = Store()
+    # Older rejections come first, so a cut removes them before the newest action.
+    engine._last_validation_failures = ["synthetic rejected action " + "v" * 1100]
     context = asyncio.run(engine.gather_context())
     assert "(the autonomy state could not be loaded: OSError: state unreadable)" in context
     assert "ran tool7:  -> error (cause 7 " in context

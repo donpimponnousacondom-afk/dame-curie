@@ -98,7 +98,7 @@ def test_error_replies_off_still_gives_her_the_cause(foreground_bot):
     assert message.channel.sent == []
 
 
-def test_a_failed_prompt_build_is_in_her_next_prompt(foreground_bot):
+def test_a_failed_prompt_build_is_kept_for_her_next_prompt(foreground_bot):
     bot, message = _with_voice_note(foreground_bot), Message()
     bot._build_messages = AsyncMock(side_effect=KeyError("channel_history"))
     asyncio.run(DameCurieBot._handle_message(bot, message))
@@ -126,6 +126,27 @@ def test_the_turn_deadline_names_the_request_media(foreground_bot):
         "The request carried this media: voice-message.ogg (audio/ogg). "
         "The channel got an error reply."
     )
+
+
+def test_the_turn_deadline_names_the_media_of_a_late_edit(foreground_bot):
+    bot, message = _with_voice_note(foreground_bot), Message()
+    bot._control["turn_deadline_seconds"] = 1
+    edited = {"b64": "BBBB", "mime_type": "audio/mpeg", "filename": "edited.mp3"}
+
+    async def refresh(
+        context, message, content, media, active_media, summary, messages
+    ):
+        return message, content, [edited], [edited], summary, messages
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(5)
+
+    bot._apply_inflight_refresh = refresh
+    bot._generate_response = AsyncMock(side_effect=slow)
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    notices = bot._failure_notices.pending("100")[1]
+    assert "The request carried this media: edited.mp3 (audio/mpeg)." in notices
+    assert "voice-message.ogg" not in notices
 
 
 def test_a_failed_error_reply_after_an_empty_answer_gives_one_notice(
@@ -323,7 +344,7 @@ def test_autonomy_action_errors_are_redacted():
     assert line.endswith("ran fetch:  -> error (denied api_key=[REDACTED])")
 
 
-def test_a_failed_autonomy_action_shows_its_error_in_the_next_tick():
+def test_the_action_feedback_line_shows_its_error():
     line = _action_feedback_line(
         {
             "action_kind": "post_channel",
@@ -343,3 +364,17 @@ def test_repeats_are_bounded_and_say_at_least():
     for _index in range(150):
         notices.record("1", "same")
     assert notices.pending("1")[1].endswith("- same (this happened at least 100 times)")
+    assert len(notices._channels["1"][0].sequences) == 100
+
+
+def test_a_drop_after_the_prompt_was_built_survives_its_acknowledgement():
+    notices = FailureNotices()
+    for index in range(8):
+        notices.record("1", f"failure {index}")
+    shown, block = notices.pending("1")
+    assert "dropped" not in block
+    notices.record("1", "failure 8")
+    notices.acknowledge("1", shown)
+    block = notices.pending("1")[1]
+    assert "- 1 older failure notice(s) were dropped" in block
+    assert block.endswith("- failure 8")
