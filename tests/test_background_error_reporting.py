@@ -226,6 +226,26 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
     assert notices.endswith("The job thread got an error reply.")
 
 
+def test_a_failed_job_is_marked_before_its_error_replies(tmp_path, private_store):
+    """A cancel during a slow error reply cannot skip the failure notice."""
+    bot, job, message, thread = background(tmp_path, [RuntimeError("synthetic generation failure")])
+    statuses = []
+    post = thread.send
+
+    async def send(text):
+        statuses.append(job.status)
+        return await post(text)
+
+    thread.send = send
+    asyncio.run(run_background_job(bot, job.id))
+    assert thread.sent[-1] == PUBLIC_ERROR_TEXT
+    assert statuses[-1] == "error"
+    assert message.channel.sent == [PUBLIC_ERROR_TEXT]
+    notices = bot._failure_notices.pending("222")[1]
+    assert "Cause: RuntimeError: synthetic generation failure." in notices
+    assert notices.endswith("The channel got an error reply. The job thread got an error reply.")
+
+
 def test_job_delivery_failure_without_a_thread_names_the_channel(tmp_path, metrics, private_store):
     error = RuntimeError("synthetic delivery failure")
     bot, job, message, thread = background(tmp_path, [ProviderResult("final", metrics=metrics)], channel_error=error)

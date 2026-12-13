@@ -820,7 +820,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         bot._failure_notices.record(job.channel_id, notice)
 
     async def _fail(
-        text: str, exception: BaseException | None = None, *, partial: str = "", thread_replied: bool = False,
+        text: str, exception: BaseException | None = None, *, partial: str = "", reply_in_thread: bool = False,
     ) -> None:
         capture_incident(
             "jobs", "Background job failed", exception=exception,
@@ -829,9 +829,13 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             context=job_context,
         )
         manager.mark(job.id, status="error", progress=text[:500], result=partial[:8000])
-        replied = False
-        if channel is not None and (getattr(bot, "_control", {}) or {}).get("error_replies", True):
-            replied = await _post_thread(channel, PUBLIC_ERROR_TEXT, context=job_context)
+        replied = thread_replied = False
+        if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
+            if channel is not None:
+                replied = await _post_thread(channel, PUBLIC_ERROR_TEXT, context=job_context)
+            if reply_in_thread:
+                thread_replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
+                thread_replied = thread_replied and thread is not channel
         _notice(text, exception, replied, thread_replied=thread_replied)
 
     if orig_message is None or channel is None:
@@ -1191,12 +1195,9 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         failure_text = f"the job reached its {limit} with an unresolved tool error: {unresolved_error}"
         terminal_failure = RuntimeError(failure_text)
     if terminal_failure is not None or not succeeded:
-        thread_replied = False
-        if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
-            thread_replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
         await _fail(
             failure_text or final_text or "the model never returned anything.", terminal_failure,
-            partial=final_text, thread_replied=thread_replied and thread is not channel,
+            partial=final_text, reply_in_thread=True,
         )
         return
 
