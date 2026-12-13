@@ -2413,9 +2413,13 @@ class DameCurieBot(commands.Bot):
                 )
                 self._update_recent_users(channel_id, self.user)
             except Exception as e:
-                logger.warning(
-                    "Self-message memory write failed: %s: %s", type(e).__name__, e
+                # Root, 13 December 2026: she sees each failed memory write.
+                failure = (
+                    f"Discord received message {message.id}. The harness could not "
+                    f"save it to channel memory ({describe_failure(e)})."
                 )
+                logger.warning(failure)
+                self._failure_notices.record(channel_id, failure)
         try:
             await self._arm_watch_from_own_message(message)
         except Exception as e:
@@ -4560,12 +4564,19 @@ class DameCurieBot(commands.Bot):
                 with contextlib.suppress(Exception):
                     update_users(channel_id, user)
         if self._control.get("store_memory", True) and getattr(self, "memory", None):
-            with contextlib.suppress(Exception):
+            try:
                 await self.add_message_to_memory(
                     channel_id,
                     self._message_memory_item(message, edited=True),
                     message,
                 )
+            except Exception as e:
+                failure = (
+                    f"The harness could not save the edit of message {message.id} "
+                    f"to channel memory ({describe_failure(e)}). No error reply was sent."
+                )
+                logger.warning(failure)
+                self._failure_notices.record(channel_id, failure)
 
         media: list[dict] = []
         media_changed = previous is None or previous[1] != media_fp
@@ -5058,7 +5069,12 @@ class DameCurieBot(commands.Bot):
                     )
                     raise  # surface cancellation up to the caller
                 except Exception as e:
-                    logger.warning(f"Memory/REM write failed in on_message: {e}")
+                    failure = (
+                        f"The harness could not save message {message.id} to channel "
+                        f"memory ({describe_failure(e)}). No error reply was sent."
+                    )
+                    logger.warning(failure)
+                    self._failure_notices.record(channel_id, failure)
             self._maybe_schedule_context_extraction(message)
         finally:
             # The critical section ends here. Everything below - media
@@ -5108,8 +5124,22 @@ class DameCurieBot(commands.Bot):
                 )
                 if bg_media:
                     self._cache_media_context(channel_id, bg_media)
+                for item in bg_media:
+                    if item.get("error"):
+                        failure = (
+                            f"The harness could not cache {redact_sensitive_text(str(item.get('filename') or 'media'))} "
+                            f"from message {message.id} ({redact_sensitive_text(str(item['error']))}). "
+                            "No error reply was sent."
+                        )
+                        logger.warning(failure)
+                        self._failure_notices.record(channel_id, failure)
             except Exception as e:
-                logger.warning(f"Background media cache failed: {e}")
+                failure = (
+                    f"The harness could not cache media from message {message.id} "
+                    f"({describe_failure(e)}). No error reply was sent."
+                )
+                logger.warning(failure)
+                self._failure_notices.record(channel_id, failure)
 
         if message.author.bot and not self._control.get("reply_to_bots", True):
             return
@@ -11490,12 +11520,19 @@ class DameCurieBot(commands.Bot):
                     and self._control.get("store_memory", True)
                     and getattr(self, "memory", None)
                 ):
-                    with contextlib.suppress(Exception):
+                    try:
                         await self.add_message_to_memory(
                             str(getattr(message.channel, "id", channel_id)),
                             self._message_memory_item(message, edited=True),
                             message,
                         )
+                    except Exception as e:
+                        failure = (
+                            f"The harness could not save the late embeds of message "
+                            f"{message.id} to channel memory ({describe_failure(e)})."
+                        )
+                        logger.warning(failure)
+                        self._failure_notices.record(channel_id, failure)
             # The parent fetch runs first, so a later media failure cannot skip it.
             with contextlib.suppress(Exception):
                 parent_failure = await self._ensure_reply_chain_resolved(message)
@@ -12844,11 +12881,13 @@ class DameCurieBot(commands.Bot):
                             except Exception as exc:
                                 # The reply is delivered; the rest of this path
                                 # (REM event, inbox) still runs.
-                                logger.warning(
-                                    "Delivery note could not be stored: %s: %s",
-                                    type(exc).__name__,
-                                    exc,
+                                failure = (
+                                    f"The harness could not save the delivery note for message "
+                                    f"{message.id} to channel memory ({describe_failure(exc)}). "
+                                    f"The note was: {delivery_note}"
                                 )
+                                logger.warning(failure)
+                                self._failure_notices.record(str(message.channel.id), failure)
                         delivered_text = "\n".join(
                             chunk for chunk, _sent_id in delivered_chunks if chunk
                         )
@@ -13587,7 +13626,12 @@ class DameCurieBot(commands.Bot):
                     self, message, name, mem_params, line
                 )
             except Exception as e:
-                logger.warning(f"Failed to record tool call {name} in memory: {e}")
+                failure = (
+                    f"The harness could not save your {name} call to channel memory "
+                    f"({describe_failure(e)}). Channel history does not show this call."
+                )
+                logger.warning(failure)
+                self._failure_notices.record(str(message.channel.id), failure)
             return line
 
         async def run_all():
@@ -13630,7 +13674,7 @@ class DameCurieBot(commands.Bot):
                             )
                         err_line = f"Tool {name}: Error - {error_text}"
                         result_by_id[call["id"]] = err_line
-                        with contextlib.suppress(Exception):
+                        try:
                             await DameCurieBot._remember_tool_call(
                                 self,
                                 message,
@@ -13638,6 +13682,13 @@ class DameCurieBot(commands.Bot):
                                 call.get("arguments") or {},
                                 err_line,
                             )
+                        except Exception as e:
+                            failure = (
+                                f"The harness could not save your {name} call to channel memory "
+                                f"({describe_failure(e)}). Channel history does not show this call."
+                            )
+                            logger.warning(failure)
+                            self._failure_notices.record(str(message.channel.id), failure)
                         tool_results.append(err_line)
                     else:
                         tool_results.append(res)
@@ -13671,7 +13722,12 @@ class DameCurieBot(commands.Bot):
                                 self, message, call["name"], skip_args, line
                             )
                         except Exception as e:
-                            logger.warning(f"Failed to record skipped no_response: {e}")
+                            failure = (
+                                f"The harness could not save your {call['name']} call to channel memory "
+                                f"({describe_failure(e)}). Channel history does not show this call."
+                            )
+                            logger.warning(failure)
+                            self._failure_notices.record(str(message.channel.id), failure)
                         continue
                     if send_message_seen:
                         line = (
@@ -13694,9 +13750,12 @@ class DameCurieBot(commands.Bot):
                                 self, message, call["name"], skip_args, line
                             )
                         except Exception as e:
-                            logger.warning(
-                                f"Failed to record skipped no_response after send: {e}"
+                            failure = (
+                                f"The harness could not save your {call['name']} call to channel memory "
+                                f"({describe_failure(e)}). Channel history does not show this call."
                             )
+                            logger.warning(failure)
+                            self._failure_notices.record(str(message.channel.id), failure)
                         continue
                     no_response_seen = True
                     tool_results.append(await run_one(call))
@@ -13722,9 +13781,12 @@ class DameCurieBot(commands.Bot):
                             self, message, call["name"], skip_args, line
                         )
                     except Exception as e:
-                        logger.warning(
-                            f"Failed to record skipped terminal after no_response: {e}"
+                        failure = (
+                            f"The harness could not save your {call['name']} call to channel memory "
+                            f"({describe_failure(e)}). Channel history does not show this call."
                         )
+                        logger.warning(failure)
+                        self._failure_notices.record(str(message.channel.id), failure)
                     continue
                 # send_message, wait, any other terminal tool: run in
                 # declared order. await each one so the model sees the

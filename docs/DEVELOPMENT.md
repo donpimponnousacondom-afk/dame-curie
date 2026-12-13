@@ -38,6 +38,7 @@ Root, 13 December 2026: she gets the exact cause of each failure. Use this mecha
 - A failure while the current prompt is built goes to the list "Harness failures while this prompt was built". A tool failure goes to the tool result.
 - A failure of this turn that this request must still show goes to the protected message that starts with `TURN_FAILURE_HEADER`. Examples: a reply parent that could not be fetched, a failed automatic lookup.
 - A tool that delivered part of its work keeps its delivery marker and the delivered text only. Record a notice with the count and the cause. Text after the marker is stored as what she said.
+- A failed memory write records a notice in that channel with the message id or tool name and the cause. The operation that the write follows keeps its result.
 - The public channel text does not change. The `error_replies` control still applies.
 - The notices are in memory. A restart loses them. The private incident history (`!error 0` to `!error 9`) keeps the details.
 

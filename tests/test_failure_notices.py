@@ -607,5 +607,6 @@ def test_a_long_turn_failure_keeps_its_start_and_end(
         if str(item.get("content")).startswith(TURN_FAILURE_HEADER)
     )
     assert "characters omitted" in block
-    assert block.endswith("No search results were retrieved.")
+    assert "\n- Automatic web search failed (Error: xxx" in block
+    assert block.endswith(" END). No search results were retrieved.")
     assert len(block) < len(TURN_FAILURE_HEADER) + 800
