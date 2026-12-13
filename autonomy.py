@@ -55,7 +55,7 @@ from typing import Any, ClassVar, cast
 
 import discord
 
-from error_reporting import capture_incident
+from error_reporting import capture_incident, describe_failure, redact_sensitive_text
 from control_defaults import (
     DEFAULT_CONTROL,
 )  # noqa: E402
@@ -706,7 +706,7 @@ def _action_feedback_line(entry: dict, *, now: datetime | None = None) -> str:
     result = str(entry.get("result") or "?")
     if entry.get("error"):
         # Root, 13 December 2026: the next tick sees why an action failed.
-        result += f" ({' '.join(str(entry['error']).split())[:300]})"
+        result += f" ({' '.join(redact_sensitive_text(str(entry['error'])).split())[:300]})"
     target = str(entry.get("target") or "")
     summary = str(entry.get("content_summary") or "").replace("\n", " ")[:180]
     if kind == "do_nothing":
@@ -2119,8 +2119,9 @@ class AutonomyEngine:
             last_error = (await self.store.load_state()).get("last_error")
             if last_error:
                 # Root, 13 December 2026: the next tick sees why the last one failed.
-                action_feedback.append(
-                    "YOUR PREVIOUS TICK FAILED: " + " ".join(str(last_error).split())[:1000]
+                sections.append(
+                    "=== YOUR PREVIOUS TICK FAILED ===\n"
+                    + " ".join(redact_sensitive_text(str(last_error)).split())[:1000]
                 )
             log_entries = await self.store.load_log()
             recent = log_entries[-10:] if log_entries else []
@@ -2131,8 +2132,9 @@ class AutonomyEngine:
                 ]
                 action_feedback.append("\n".join(action_lines))
         except Exception as e:
-            logger.warning("Could not build action feedback: %s: %s", type(e).__name__, e)
-            action_feedback.append(f"(your recent actions could not be loaded: {type(e).__name__}: {e})")
+            cause = describe_failure(e)
+            logger.warning("Could not build action feedback: %s", cause)
+            action_feedback.append(f"(your recent actions could not be loaded: {cause})")
 
         # Include validation failures from last tick so LLM learns
         if self._last_validation_failures:

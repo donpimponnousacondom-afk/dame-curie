@@ -1,8 +1,11 @@
 """Root, 13 December 2026: she gets the exact cause of each failure in her next prompt."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import discord
 
 from autonomy import _action_feedback_line
 from bot import DameCurieBot
@@ -10,7 +13,12 @@ from error_reporting import FAILURE_NOTICE_HEADER, FailureNotices, describe_fail
 from providers import ProviderRequestError, ProviderResult
 from test_foreground_observability import Message, foreground_bot, measured_call  # noqa: F401 - pytest fixtures, used by name
 from test_prompt_tiers import LONG_TURN, _bot, _Memory, _message
-from turn_budget import current_foreground_turn
+from turn_budget import (
+    ForegroundTurn,
+    current_foreground_turn,
+    reset_foreground_turn,
+    set_foreground_turn,
+)
 
 AUDIO_400 = (
     'Provider API error: 400: {"error":{"code":null,"message":"input_audio content part requires '
@@ -38,10 +46,45 @@ def test_the_audio_rejection_reaches_her_next_prompt_with_its_cause(foreground_b
     assert (
         "- Your reply to message 7 failed: an error stopped the turn. "
         f"Cause: ProviderRequestError: {AUDIO_400}. "
-        "The request carried this media: voice-message.ogg (audio/ogg). "
+        "The input message carried this media: voice-message.ogg (audio/ogg). "
         "The channel got an error reply."
     ) in notices
     assert len(message.channel.sent) == 1
+    # The next prompt in that channel carries the notice and marks it as shown.
+    prompt_bot = _bot(_Memory())
+    prompt_bot._failure_notices = bot._failure_notices
+    next_message = _message()
+    next_message.channel.id = 100
+    turn = ForegroundTurn(None, time.monotonic() + 60)
+
+    async def build():
+        token = set_foreground_turn(turn)
+        try:
+            return await DameCurieBot._build_messages(
+                prompt_bot, next_message, LONG_TURN
+            )
+        finally:
+            reset_foreground_turn(token)
+
+    messages = asyncio.run(build())
+    assert {"role": "system", "content": notices} in messages
+    assert turn.failure_notice_sequence == _sequence
+
+
+def test_a_refused_error_reply_is_not_claimed(foreground_bot):
+    bot, message = _with_voice_note(foreground_bot), Message()
+    bot._generate_response = AsyncMock(side_effect=ProviderRequestError(AUDIO_400))
+
+    async def refuse(content=None, **kwargs):
+        raise discord.Forbidden(
+            SimpleNamespace(status=403, reason="synthetic"), "not allowed"
+        )
+
+    message.channel.send = refuse
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    _sequence, notices = bot._failure_notices.pending("100")
+    assert AUDIO_400 in notices
+    assert notices.endswith("The channel got no error reply.")
 
 
 def test_error_replies_off_still_gives_her_the_cause(foreground_bot):
@@ -77,9 +120,9 @@ def test_a_usable_reply_removes_only_the_notices_that_she_saw(
     built = bot._build_messages
 
     async def build(*args, **kwargs):
-        sequence, _notices = bot._failure_notices.pending("100")
+        sequence, block = bot._failure_notices.pending("100")
         current_foreground_turn().failure_notice_sequence = sequence
-        return await built(*args, **kwargs)
+        return [{"role": "system", "content": block}, *(await built(*args, **kwargs))]
 
     async def generate(*args, **kwargs):
         bot._failure_notices.record("100", "failure during the request")
@@ -89,6 +132,8 @@ def test_a_usable_reply_removes_only_the_notices_that_she_saw(
     bot._generate_response = AsyncMock(side_effect=generate)
     bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
     asyncio.run(DameCurieBot._handle_message(bot, message))
+    sent = bot._generate_response.call_args.args[0]
+    assert sent[0]["content"].endswith("- seen failure")
     _sequence, notices = bot._failure_notices.pending("100")
     assert "seen failure" not in notices
     assert "- failure during the request" in notices
@@ -99,6 +144,15 @@ def test_a_failed_request_keeps_the_notices(foreground_bot):
     bot, message = foreground_bot, Message()
     bot._failure_notices = FailureNotices()
     bot._failure_notices.record("100", "older failure")
+    built = bot._build_messages
+
+    async def build(*args, **kwargs):
+        current_foreground_turn().failure_notice_sequence = (
+            bot._failure_notices.pending("100")[0]
+        )
+        return await built(*args, **kwargs)
+
+    bot._build_messages = AsyncMock(side_effect=build)
     bot._generate_response = AsyncMock(side_effect=ProviderRequestError(AUDIO_400))
     asyncio.run(DameCurieBot._handle_message(bot, message))
     _sequence, notices = bot._failure_notices.pending("100")
@@ -172,6 +226,57 @@ def test_the_cause_names_the_chain_and_hides_credentials():
         "<- caused by ConnectionResetError: peer reset"
     )
     assert describe_failure(TimeoutError()) == "TimeoutError (no message)"
+
+
+def test_a_header_in_one_cause_does_not_hide_the_rest_of_the_chain():
+    try:
+        try:
+            raise ConnectionResetError("peer reset")
+        except ConnectionResetError as exc:
+            raise RuntimeError(
+                "Rejected Authorization: Bearer secret\nretry later"
+            ) from exc
+    except RuntimeError as exc:
+        text = describe_failure(exc)
+    assert text == (
+        "RuntimeError: Rejected Authorization: [REDACTED] retry later "
+        "<- caused by ConnectionResetError: peer reset"
+    )
+
+
+def test_a_long_chain_keeps_every_exception():
+    error = ValueError("first")
+    for index, kind in enumerate((KeyError, OSError, RuntimeError, TypeError)):
+        try:
+            raise kind(f"level {index}") from error
+        except kind as exc:
+            error = exc
+    assert describe_failure(error).endswith("<- caused by ValueError: first")
+
+
+def test_an_acknowledgement_keeps_the_occurrences_that_came_later():
+    notices = FailureNotices()
+    notices.record("1", "same")
+    shown, _block = notices.pending("1")
+    notices.record("1", "same")
+    notices.acknowledge("1", shown)
+    assert notices.pending("1")[1].endswith("- same")
+    for index in range(9):
+        notices.record("2", f"failure {index}")
+    notices.acknowledge("2", 0)
+    assert "- 1 older failure notice(s) were dropped" in notices.pending("2")[1]
+
+
+def test_autonomy_action_errors_are_redacted():
+    line = _action_feedback_line(
+        {
+            "action_kind": "run_tool",
+            "tool_called": "fetch",
+            "result": "error",
+            "error": "denied api_key=sk-live-123",
+        }
+    )
+    assert line.endswith("ran fetch:  -> error (denied api_key=[REDACTED])")
 
 
 def test_a_failed_autonomy_action_shows_its_error_in_the_next_tick():

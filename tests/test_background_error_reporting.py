@@ -218,6 +218,12 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
     assert "DELIVERY TAIL" in incident.format_report()
     assert "FINAL OUTPUT TAIL" in incident.details
     assert incident.context["channel_id"] == "222"
+    notices = bot._failure_notices.pending("222")[1]
+    assert (
+        f"- Background job {job.id} failed: its finished answer could not be delivered. "
+        "Cause: RuntimeError: private Discord delivery explanation"
+    ) in notices
+    assert notices.endswith("The channel got an error reply.")
 
 
 def test_job_thread_failure_is_private_without_additional_public_notice(private_store, caplog):

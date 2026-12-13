@@ -31,7 +31,8 @@ Known pin conflict: `discord-ext-voice-recv==0.5.2a179` declares `discord-py` wh
 Root, 13 December 2026: she gets the exact cause of each failure. Use this mechanism for each new failure path.
 
 - An operation that stops for a Discord channel records one notice with `bot._failure_notices.record(channel_id, text)`. A foreground turn uses `DameCurieBot._record_failure`.
-- The text names what failed, the cause and what the channel got. `describe_failure(exception)` gives the cause: each exception in the chain with its type and text, after the existing redaction.
+- The text names what failed, the cause and what the channel got. `describe_failure(exception)` gives the cause: each exception in the chain with its type and its redacted text. Redact other text with `redact_sensitive_text` before you record it.
+- Record the notice after the public error reply, with the real result of the send. `DameCurieBot._report_turn_failure` does this for a foreground turn.
 - Her next prompt in that channel gets the notices as one protected system message. The prompt budget does not trim it.
 - A usable model reply removes only the notices that its request included. A failed, empty or incomplete reply keeps them.
 - A failure while the current prompt is built goes to the list "Harness failures while this prompt was built". A tool failure goes to the tool result.

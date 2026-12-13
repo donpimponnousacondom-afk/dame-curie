@@ -1131,7 +1131,7 @@ def test_the_next_tick_names_why_the_previous_tick_failed(tmp_path):
             return []
 
         async def load_state(self):
-            return {"last_error": "Provider API error: 400:\n bad request"}
+            return {"last_error": "Provider API error: 400:\n bad request api_key=sk-live-123"}
 
         async def load_log(self):
             return []
@@ -1156,4 +1156,4 @@ def test_the_next_tick_names_why_the_previous_tick_failed(tmp_path):
     engine = AutonomyEngine(bot)
     engine.store = Store()
     context = asyncio.run(engine.gather_context())
-    assert "YOUR PREVIOUS TICK FAILED: Provider API error: 400: bad request" in context
+    assert "=== YOUR PREVIOUS TICK FAILED ===\nProvider API error: 400: bad request api_key=[REDACTED]" in context

@@ -538,7 +538,7 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     class BrokenBot(RunnerStubBot):
         async def _generate_response(self, messages, **kwargs):
             if failure in {"generation", "catalog"}:
-                raise RuntimeError("provider down")
+                raise RuntimeError("provider down api_key=sk-live-123")
             return await super()._generate_response(messages, **kwargs)
 
     async def scenario():
@@ -604,7 +604,8 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
     assert channel.sent == [PUBLIC_ERROR_TEXT]
     # Root, 13 December 2026: her next prompt in the origin channel names the cause.
     notices = bot._failure_notices.pending("222")[1]
-    assert f"- Background job {job.id} (x) failed: {job.progress.rstrip('.')}." in notices
+    assert f"- Background job {job.id} failed: " in notices
+    assert "sk-live-123" not in notices
     assert notices.endswith("The channel got an error reply.")
     if failure in {"deadline", "expired"}:
         assert job.progress == "Foreground turn deadline expired"

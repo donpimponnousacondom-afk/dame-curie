@@ -21,7 +21,7 @@ import tempfile
 import time
 import traceback
 from collections import OrderedDict
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -11322,9 +11322,35 @@ class DameCurieBot(commands.Bot):
                 f"{item.get('filename') or 'unnamed'} ({item.get('mime_type') or 'unknown type'})"
                 for item in media
             )
-            text += f" The request carried this media: {names}."
+            text += f" The input message carried this media: {names}."
         text += " The channel got an error reply." if replied else " The channel got no error reply."
         self._failure_notices.record(str(message.channel.id), text)
+
+    async def _report_turn_failure(
+        self,
+        message,
+        what: str,
+        exception: BaseException | None,
+        send: Callable[[], Awaitable[object]],
+        *,
+        media: list[dict] | None = None,
+    ) -> bool:
+        """Send the public notice, then keep her notice with the real outcome.
+
+        The notice is kept also when the send raises; the exception then
+        continues to the caller.
+        """
+        replied = False
+        try:
+            if self._control.get("error_replies", True):
+                with notice_send():
+                    await send()
+                replied = True
+        finally:
+            DameCurieBot._record_failure(
+                self, message, what, exception, replied=replied, media=media
+            )
+        return replied
 
     async def _handle_message(self, message, content: str | None = None):
         turn = ForegroundTurn.from_controls(self._control)
@@ -11346,20 +11372,16 @@ class DameCurieBot(commands.Bot):
                 reset_foreground_turn(token)
                 self._flush_deferred_context_extraction(str(message.channel.id))
         if timed_out:
-            replied = bool(self._control.get("error_replies", True))
-            DameCurieBot._record_failure(
+            await DameCurieBot._report_turn_failure(
                 self,
                 message,
                 f"the foreground turn deadline of {turn.deadline_seconds} seconds expired",
                 None,
-                replied=replied,
+                lambda: message.channel.send(
+                    "This response exceeded the foreground turn deadline. No further model requests were made.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                ),
             )
-            if replied:
-                with notice_send():
-                    await message.channel.send(
-                        "This response exceeded the foreground turn deadline. No further model requests were made.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
 
     async def _handle_message_inner(self, message, content: str | None = None):
         turn = current_foreground_turn()
@@ -11821,15 +11843,14 @@ class DameCurieBot(commands.Bot):
                 self._active_request_user.pop(channel_id, None)
             self._end_inflight_context(turn_context)
             await self._exit_live_typing(live_typing)
-            DameCurieBot._record_failure(
+            public_text = str(e)
+            if await DameCurieBot._report_turn_failure(
                 self, message, "the prompt did not fit the prompt budget", e,
-                replied=bool(self._control.get("error_replies", True)),
-            )
-            if self._control.get("error_replies", True):
-                with notice_send():
-                    await message.channel.send(
-                        str(e), allowed_mentions=discord.AllowedMentions.none()
-                    )
+                lambda: message.channel.send(
+                    public_text, allowed_mentions=discord.AllowedMentions.none()
+                ),
+                media=active_media,
+            ):
                 normal_reply_sent = True
             return
         except Exception as e:
@@ -12107,19 +12128,16 @@ class DameCurieBot(commands.Bot):
                     details="Provider result had neither visible text nor native tool calls.",
                     context={"channel": channel_id, "message": str(message.id)},
                 )
-                DameCurieBot._record_failure(
-                    self, message,
-                    "the provider answered with no visible text and no tool calls", None,
-                    replied=bool(self._control.get("error_replies", True)),
-                    media=active_media,
-                )
-                if self._control.get("error_replies", True):
-                    try:
-                        with notice_send():
-                            await send_public_error(self, message.channel)
+                try:
+                    if await DameCurieBot._report_turn_failure(
+                        self, message,
+                        "the provider answered with no visible text and no tool calls", None,
+                        lambda: send_public_error(self, message.channel),
+                        media=active_media,
+                    ):
                         normal_reply_sent = True
-                    except discord.Forbidden as _exc:
-                        pass
+                except discord.Forbidden as _exc:
+                    pass
                 return
             if incomplete_error is None and turn is not None:
                 # The model saw the pending failure notices in this request.
@@ -12582,16 +12600,18 @@ class DameCurieBot(commands.Bot):
                 # response here was empty when the model returned it.
                 cause = "my final response was empty"
                 logger.warning("Turn ended with no reply in channel %s: %s", channel_id, cause)
-                if self._control.get("error_replies", True):
-                    try:
-                        with notice_send():
-                            await message.channel.send(
-                                f"No reply: {cause}.",
-                                allowed_mentions=discord.AllowedMentions.none(),
-                            )
+                try:
+                    if await DameCurieBot._report_turn_failure(
+                        self, message, "your final response after the tools was empty", None,
+                        lambda: message.channel.send(
+                            f"No reply: {cause}.",
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        ),
+                        media=active_media,
+                    ):
                         normal_reply_sent = True
-                    except discord.HTTPException as exc:
-                        logger.warning("No-reply notice could not be sent: %s", exc)
+                except discord.HTTPException as exc:
+                    logger.warning("No-reply notice could not be sent: %s", exc)
             if response:
                 await self._ensure_reasoning_trace(
                     message, all_tool_results, response, "reply"
@@ -12741,72 +12761,62 @@ class DameCurieBot(commands.Bot):
             raise
         except TurnBudgetExceeded as e:
             logger.warning("Foreground turn budget exhausted: %s", e)
-            DameCurieBot._record_failure(
+            public_text = f"{e}. No additional provider attempt will be made."
+            if await DameCurieBot._report_turn_failure(
                 self, message, "the foreground turn budget ran out", e,
-                replied=bool(self._control.get("error_replies", True)),
-            )
-            if self._control.get("error_replies", True):
-                with notice_send():
-                    await message.channel.send(
-                        f"{e}. No additional provider attempt will be made.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
+                lambda: message.channel.send(
+                    public_text,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                ),
+                media=active_media,
+            ):
                 normal_reply_sent = True
         except PromptBudgetExceeded as e:
             logger.warning("Prompt cannot fit the protected tool/input budget: %s", e)
-            DameCurieBot._record_failure(
+            public_text = str(e)
+            if await DameCurieBot._report_turn_failure(
                 self, message, "the prompt did not fit the prompt budget", e,
-                replied=bool(self._control.get("error_replies", True)),
-            )
-            if self._control.get("error_replies", True):
-                with notice_send():
-                    await message.channel.send(
-                        str(e), allowed_mentions=discord.AllowedMentions.none()
-                    )
+                lambda: message.channel.send(
+                    public_text, allowed_mentions=discord.AllowedMentions.none()
+                ),
+                media=active_media,
+            ):
                 normal_reply_sent = True
         except ProviderUsageExhaustedError as e:
             logger.warning(f"Provider usage exhausted while handling message: {e}")
-            DameCurieBot._record_failure(
-                self, message, "the provider reported exhausted usage", e,
-                replied=bool(self._control.get("error_replies", True)),
-            )
-            if self._control.get("error_replies", True):
-                try:
-                    with notice_send():
-                        await send_public_error(self, message.channel)
+            try:
+                if await DameCurieBot._report_turn_failure(
+                    self, message, "the provider reported exhausted usage", e,
+                    lambda: send_public_error(self, message.channel),
+                    media=active_media,
+                ):
                     normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+            except discord.Forbidden as _exc:
+                pass
         except ProviderEmptyResponseError as e:
             logger.warning("Provider returned no usable response: %s", e)
-            DameCurieBot._record_failure(
-                self, message, "the provider returned no usable response", e,
-                replied=bool(self._control.get("error_replies", True)),
-                media=active_media,
-            )
-            if self._control.get("error_replies", True):
-                try:
-                    with notice_send():
-                        await send_public_error(self, message.channel)
+            try:
+                if await DameCurieBot._report_turn_failure(
+                    self, message, "the provider returned no usable response", e,
+                    lambda: send_public_error(self, message.channel),
+                    media=active_media,
+                ):
                     normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+            except discord.Forbidden as _exc:
+                pass
         except Exception as e:
             logger.error(
                 f"Error handling message in channel {channel_id}: {type(e).__name__}: {e}\n{traceback.format_exc()}"
             )
-            DameCurieBot._record_failure(
-                self, message, "an error stopped the turn", e,
-                replied=bool(self._control.get("error_replies", True)),
-                media=active_media,
-            )
-            if self._control.get("error_replies", True):
-                try:
-                    with notice_send():
-                        await send_public_error(self, message.channel)
+            try:
+                if await DameCurieBot._report_turn_failure(
+                    self, message, "an error stopped the turn", e,
+                    lambda: send_public_error(self, message.channel),
+                    media=active_media,
+                ):
                     normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+            except discord.Forbidden as _exc:
+                pass
         finally:
             self._end_inflight_context(turn_context)
             await self._exit_live_typing(live_typing)

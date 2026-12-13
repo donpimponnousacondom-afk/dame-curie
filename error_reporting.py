@@ -422,10 +422,10 @@ class IncidentLoggingHandler(logging.Handler):
 def describe_failure(exception: BaseException) -> str:
     """Name each exception in the chain with its type and redacted text, on one line."""
     parts = []
-    for item in _exception_chain(exception)[:3]:
-        text = " ".join(str(item).split())
+    for item in _exception_chain(exception):
+        text = " ".join(redact_sensitive_text(str(item)).split())
         parts.append(f"{type(item).__name__}: {text}" if text else f"{type(item).__name__} (no message)")
-    return redact_sensitive_text(" <- caused by ".join(parts))
+    return " <- caused by ".join(parts)
 
 
 def _bounded_notice(text: str) -> str:
@@ -438,35 +438,39 @@ def _bounded_notice(text: str) -> str:
 
 @dataclass
 class _Notice:
-    sequence: int
     text: str
-    count: int = 1
+    sequences: list[int]
 
 
 class FailureNotices:
-    """Failures that the model did not see yet, kept per channel until a usable reply."""
+    """Failures that the model did not see yet, kept per channel until a usable reply.
+
+    Callers redact their text before they record it. Each occurrence keeps its
+    own sequence number, so an acknowledgement removes exactly what she saw.
+    """
 
     def __init__(self) -> None:
         self._channels: OrderedDict[str, list[_Notice]] = OrderedDict()
-        self._omitted: dict[str, int] = {}
+        self._dropped: dict[str, list[int]] = {}
         self._sequence = 0
 
     def record(self, channel_id: str, text: str) -> None:
-        text = _bounded_notice(text)
+        text = _bounded_notice(" ".join(text.split()))
         self._sequence += 1
         notices = self._channels.setdefault(channel_id, [])
         self._channels.move_to_end(channel_id)
-        if notices and notices[-1].text == text:
-            notices[-1].sequence = self._sequence
-            notices[-1].count += 1
+        same = next((notice for notice in notices if notice.text == text), None)
+        if same is not None:
+            notices.remove(same)
+            same.sequences.append(self._sequence)
+            notices.append(same)
             return
-        notices.append(_Notice(self._sequence, text))
+        notices.append(_Notice(text, [self._sequence]))
         if len(notices) > _NOTICES_PER_CHANNEL:
-            notices.pop(0)
-            self._omitted[channel_id] = self._omitted.get(channel_id, 0) + 1
+            self._dropped.setdefault(channel_id, []).append(max(notices.pop(0).sequences))
         if len(self._channels) > _NOTICE_CHANNELS:
             dropped, lost = self._channels.popitem(last=False)
-            self._omitted.pop(dropped, None)
+            self._dropped.pop(dropped, None)
             logger.warning(
                 "Dropped %d unseen failure notice(s) for channel %s: more than %d channels have notices",
                 len(lost), dropped, _NOTICE_CHANNELS,
@@ -478,22 +482,28 @@ class FailureNotices:
         if not notices:
             return 0, None
         lines = [FAILURE_NOTICE_HEADER]
-        omitted = self._omitted.get(channel_id, 0)
-        if omitted:
-            lines.append(f"- {omitted} older failure notice(s) were dropped because of the limit of {_NOTICES_PER_CHANNEL}.")
+        dropped = self._dropped.get(channel_id, [])
+        if dropped:
+            lines.append(f"- {len(dropped)} older failure notice(s) were dropped because of the limit of {_NOTICES_PER_CHANNEL}.")
         lines.extend(
-            f"- {notice.text}" + (f" (this happened {notice.count} times)" if notice.count > 1 else "")
+            f"- {notice.text}" + (f" (this happened {len(notice.sequences)} times)" if len(notice.sequences) > 1 else "")
             for notice in notices
         )
-        return notices[-1].sequence, "\n".join(lines)
+        return max(max(notice.sequences) for notice in notices), "\n".join(lines)
 
     def acknowledge(self, channel_id: str, sequence: int) -> None:
-        """Remove the notices that a usable model request included."""
+        """Remove the occurrences that a usable model request included."""
         notices = self._channels.get(channel_id)
         if notices is None:
             return
-        self._omitted.pop(channel_id, None)
-        remaining = [notice for notice in notices if notice.sequence > sequence]
+        dropped = [number for number in self._dropped.pop(channel_id, []) if number > sequence]
+        if dropped:
+            self._dropped[channel_id] = dropped
+        remaining = []
+        for notice in notices:
+            notice.sequences = [number for number in notice.sequences if number > sequence]
+            if notice.sequences:
+                remaining.append(notice)
         if remaining:
             self._channels[channel_id] = remaining
         else:

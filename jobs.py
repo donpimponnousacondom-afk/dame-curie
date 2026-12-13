@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from control_defaults import SERVER_PROMPT_MAX_BYTES
-from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure
+from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text
 from job_routing import JobProvider
 from tools import Tool
 from turn_budget import TOOL_GROUPS_CONTEXT, TurnBudgetExceeded, current_foreground_turn
@@ -801,6 +801,14 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 origin_error = exc
                 capture_incident("jobs", "Background origin fetch failed", exception=exc, context=job_context)
 
+    def _notice(text: str, exception: BaseException | None, replied: bool) -> None:
+        # Root, 13 December 2026: her next prompt in the origin channel names the cause.
+        notice = f"Background job {job.id} failed: {redact_sensitive_text(text).rstrip('.')}."
+        if exception is not None:
+            notice += f" Cause: {describe_failure(exception)}."
+        notice += " The channel got an error reply." if replied else " The channel got no error reply."
+        bot._failure_notices.record(job.channel_id, notice)
+
     async def _fail(text: str, exception: BaseException | None = None, *, partial: str = "") -> None:
         capture_incident(
             "jobs", "Background job failed", exception=exception,
@@ -809,15 +817,10 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             context=job_context,
         )
         manager.mark(job.id, status="error", progress=text[:500], result=partial[:8000])
-        replied = channel is not None and (getattr(bot, "_control", {}) or {}).get("error_replies", True)
-        # Root, 13 December 2026: her next prompt in the origin channel names the cause.
-        notice = f"Background job {job.id} ({job.goal[:120]}) failed: {text.rstrip('.')}."
-        if exception is not None:
-            notice += f" Cause: {describe_failure(exception)}."
-        notice += " The channel got an error reply." if replied else " The channel got no error reply."
-        bot._failure_notices.record(job.channel_id, notice)
-        if replied:
-            await _post_thread(channel, PUBLIC_ERROR_TEXT, context=job_context)
+        replied = False
+        if channel is not None and (getattr(bot, "_control", {}) or {}).get("error_replies", True):
+            replied = await _post_thread(channel, PUBLIC_ERROR_TEXT, context=job_context)
+        _notice(text, exception, replied)
 
     if orig_message is None or channel is None:
         await _fail("lost the origin channel (restart or deleted channel).", origin_error)
@@ -1216,7 +1219,9 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         )
         manager.mark(job.id, status="error", progress=f"delivery failed: {exc}"[:500])
         logger.warning("background job %s delivery failed: %s", job.id, type(exc).__name__)
+        replied = False
         if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
-            await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
+            replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
+        _notice("its finished answer could not be delivered", exc, replied)
         return
     await _post_thread(thread, f"Finished.\n{body[:1500]}", context=job_context)

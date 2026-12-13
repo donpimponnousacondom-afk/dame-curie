@@ -774,6 +774,10 @@ def test_real_foreground_handler_preserves_producing_call(
             assert [sent.content for sent in message.channel.sent] == [
                 "No reply: my final response was empty.",
             ]
+            assert (
+                "- Your reply to message 7 failed: your final response after the tools was empty. "
+                "The channel got an error reply."
+            ) in bot._failure_notices.pending("100")[1]
             return
         if mode in ("limit_cleanup_empty", "cleanup_empty"):
             # Root, 1 November 2026: no cleanup removes injected context tags.
@@ -1014,6 +1018,10 @@ def test_real_foreground_handler_preserves_producing_call(
                 "partial answer",
                 "No reply: my final response was empty.",
             ]
+            assert (
+                "- Your reply to message 7 failed: your final response after the tools was empty. "
+                "The channel got an error reply."
+            ) in bot._failure_notices.pending("100")[1]
             return
         if mode in {"configured_output_64000", "configured_output_omitted"}:
             call = bot._generate_response.call_args
