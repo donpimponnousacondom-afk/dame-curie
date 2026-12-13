@@ -28,11 +28,11 @@ STALE = SimpleNamespace(
     reference=None,
     flags=None,
 )
-# A snapshot of message 6 from before message 5 was deleted.
-STALE_MIDDLE = SimpleNamespace(
+# A snapshot of message 6 after an edit. It does not know that message 5 was deleted.
+EDITED_MIDDLE = SimpleNamespace(
     id=6,
     author=SimpleNamespace(id=8, display_name="alice"),
-    content="old reply",
+    content="edited words",
     reference=SimpleNamespace(message_id=5, resolved=STALE),
     flags=None,
 )
@@ -69,18 +69,24 @@ def test_a_deleted_reply_parent_is_named(snapshots):
 
 @pytest.mark.parametrize(
     "snapshots",
-    [{}, {"5": STALE}, {"6": STALE_MIDDLE}, {"5": STALE, "6": STALE_MIDDLE}],
-    ids=["no-snapshot", "stale-snapshot", "stale-middle", "stale-both"],
+    [{}, {"5": STALE}, {"6": EDITED_MIDDLE}, {"5": STALE, "6": EDITED_MIDDLE}],
+    ids=[
+        "no-snapshot",
+        "stale-snapshot",
+        "edited-middle",
+        "edited-middle-stale-parent",
+    ],
 )
 def test_a_deleted_reply_ancestor_is_named(snapshots):
     bot = _chain_bot(
         _directly_addressed=lambda message: True,
-        _render_reply_parent=lambda message, parent: "earlier words",
+        _render_reply_parent=lambda message, parent: parent.content,
     )
     bot._message_snapshots = snapshots
     parent = SimpleNamespace(
         id=6,
         author=SimpleNamespace(id=8, display_name="alice"),
+        content="earlier words",
         reference=SimpleNamespace(message_id=5, resolved=_deleted(5)),
         flags=None,
     )
@@ -90,7 +96,9 @@ def test_a_deleted_reply_ancestor_is_named(snapshots):
         flags=None,
     )
     lines = DameCurieBot._reply_parent_context_lines(bot, message)
-    assert lines[0] == "This is a reply to alice(8), who said:\nearlier words"
+    # The newest edit of message 6 and the deletion of message 5 both reach her.
+    words = "edited words" if "6" in snapshots else "earlier words"
+    assert lines[0] == f"This is a reply to alice(8), who said:\n{words}"
     assert lines[-1] == "alice was replying to message 5, which was deleted."
 
 

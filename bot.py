@@ -2638,10 +2638,6 @@ class DameCurieBot(commands.Bot):
         snapshot = (getattr(self, "_message_snapshots", None) or {}).get(
             str(message_id or getattr(resolved, "id", "") or "")
         )
-        grandparent = getattr(getattr(resolved, "reference", None), "resolved", None)
-        if snapshot is not None and isinstance(grandparent, discord.DeletedReferencedMessage):
-            # Only the fresh copy knows that its own parent was deleted.
-            return resolved
         return snapshot or resolved
 
     _MAX_REPLY_CHAIN = 6
@@ -2655,9 +2651,15 @@ class DameCurieBot(commands.Bot):
     def _iter_resolved_reply_chain(self, message):
         """Parents of `message`, nearest first. Relies on refs already resolved."""
         current = message
+        # A snapshot keeps the newest edit. Only the resolved copy can mark its own parent as deleted.
+        fresh = message
         seen: set[str] = set()
         for _ in range(getattr(self, "_MAX_REPLY_CHAIN", 6)):
-            parent = self._reply_parent(current)
+            resolved = getattr(getattr(fresh, "reference", None), "resolved", None)
+            if isinstance(resolved, discord.DeletedReferencedMessage):
+                parent = resolved
+            else:
+                parent = self._reply_parent(current)
             if parent is None:
                 return
             pid = str(getattr(parent, "id", "") or "") or str(id(parent))
@@ -2666,6 +2668,7 @@ class DameCurieBot(commands.Bot):
             seen.add(pid)
             yield parent
             current = parent
+            fresh = resolved
 
     async def _ensure_reply_chain_resolved(self, message) -> str:
         """Fetch unresolved reply parents so a ping can see the thread.
