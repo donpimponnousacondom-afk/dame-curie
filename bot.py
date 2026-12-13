@@ -2861,6 +2861,9 @@ class DameCurieBot(commands.Bot):
         if not chain:
             return []
         ref = chain[0]
+        if isinstance(ref, discord.DeletedReferencedMessage):
+            # Root, 13 December 2026: she knows that the parent is gone.
+            return [f"This is a reply to message {ref.id}, which was deleted. Its text and attachments are not available."]
         if not hasattr(ref, "author"):
             return []
         reply_id = str(getattr(ref.author, "id", "unknown"))
@@ -2897,6 +2900,9 @@ class DameCurieBot(commands.Bot):
         if walk:
             prev_name = reply_target
             for ancestor in chain[1:]:
+                if isinstance(ancestor, discord.DeletedReferencedMessage):
+                    lines.append(f"{prev_name} was replying to message {ancestor.id}, which was deleted.")
+                    break
                 if not hasattr(ancestor, "author"):
                     break
                 aid = str(getattr(ancestor.author, "id", "unknown"))
@@ -4914,20 +4920,14 @@ class DameCurieBot(commands.Bot):
         # Resolve the referenced message before acquiring the channel lock so
         # the same-user interrupt below can tell whether this is a reply to
         # Dame Curie, and so the lock isn't held during the fetch.
-        if (
-            message.reference
-            and not message.reference.resolved
-            and message.reference.message_id
-            and not message_reference_is_forward(message)
-        ):
-            try:
-                message.reference.resolved = await message.channel.fetch_message(
-                    message.reference.message_id
-                )
-            except Exception as e:
-                logger.warning(f"Failed to fetch referenced message: {e}")
-        with contextlib.suppress(Exception):
+        # _ensure_reply_chain_resolved fetches the first parent and logs a failed fetch.
+        # The foreground turn tries again and gives her the result.
+        try:
             await self._ensure_reply_chain_resolved(message)
+        except Exception as e:
+            logger.warning(
+                f"The harness could not resolve the reply chain of message {message.id} ({describe_failure(e)})."
+            )
 
         # Same-user re-ping while a request is in-flight in this channel.
         # In DMs or direct follow-ups with media / new queries, interrupt the
@@ -6889,32 +6889,49 @@ class DameCurieBot(commands.Bot):
         mem_kwargs = {}
         if guild:
             mem_kwargs["guild_id"] = str(getattr(guild, "id", "") or "")
-        await self.memory.add_to_channel_memory(
-            channel_id,
-            {
-                "author": user.display_name,
-                "author_id": str(user.id),
-                "author_is_bot": bool(getattr(user, "bot", False)),
-                "content": f"[voice] {transcript}",
-                **mem_kwargs,
-            },
-        )
-        await self.memory.add_to_channel_memory(
-            channel_id,
-            {
-                "author": (self.user.display_name if self.user else self.bot_name),
-                # 2026-07-22: use the bot's numeric id consistently.
-                # The old `else 0` fallback produced author_id=0 which
-                # never matched self_user_id, so the bot's own VC reply
-                # was mis-rendered as a user turn (attribution bug).
-                # Empty string falls back to name-only is_self matching
-                # in _build_messages, which is more robust than a bogus 0.
-                "author_id": str(self.user.id) if self.user else "",
-                "author_is_bot": True,
-                "content": resp,
-                **mem_kwargs,
-            },
-        )
+        # Root, 13 December 2026: a failed write is a notice in her next prompt.
+        try:
+            await self.memory.add_to_channel_memory(
+                channel_id,
+                {
+                    "author": user.display_name,
+                    "author_id": str(user.id),
+                    "author_is_bot": bool(getattr(user, "bot", False)),
+                    "content": f"[voice] {transcript}",
+                    **mem_kwargs,
+                },
+            )
+        except Exception as e:
+            failure = (
+                f"The harness could not save the voice transcript of {user.display_name}({user.id}) "
+                f"to channel memory ({describe_failure(e)}). Channel history does not show it."
+            )
+            logger.warning(failure)
+            self._failure_notices.record(channel_id, failure)
+        try:
+            await self.memory.add_to_channel_memory(
+                channel_id,
+                {
+                    "author": (self.user.display_name if self.user else self.bot_name),
+                    # 2026-07-22: use the bot's numeric id consistently.
+                    # The old `else 0` fallback produced author_id=0 which
+                    # never matched self_user_id, so the bot's own VC reply
+                    # was mis-rendered as a user turn (attribution bug).
+                    # Empty string falls back to name-only is_self matching
+                    # in _build_messages, which is more robust than a bogus 0.
+                    "author_id": str(self.user.id) if self.user else "",
+                    "author_is_bot": True,
+                    "content": resp,
+                    **mem_kwargs,
+                },
+            )
+        except Exception as e:
+            failure = (
+                f"The harness could not save your voice reply to {user.display_name}({user.id}) "
+                f"to channel memory ({describe_failure(e)}). Channel history does not show it."
+            )
+            logger.warning(failure)
+            self._failure_notices.record(channel_id, failure)
 
     async def _handle_vc_utterance(self, guild, text_channel, user, wav_path, duration):
         t_total = time.perf_counter()
@@ -11534,8 +11551,14 @@ class DameCurieBot(commands.Bot):
                         logger.warning(failure)
                         self._failure_notices.record(channel_id, failure)
             # The parent fetch runs first, so a later media failure cannot skip it.
-            with contextlib.suppress(Exception):
+            try:
                 parent_failure = await self._ensure_reply_chain_resolved(message)
+            except Exception as e:
+                parent_failure = (
+                    f"The harness could not resolve the reply chain of message {message.id} "
+                    f"({describe_failure(e)}). Its reply parents could not be checked."
+                )
+                logger.warning(parent_failure)
             _images, media = await self._extract_media(message)
             # Embed text remains useful even when image processing is off;
             # _extract_embeds gates only the binary downloads.
