@@ -2195,8 +2195,10 @@ class OpenAICompatibleProvider:
                         provider_message = (
                             error_field.get("message") if isinstance(error_field, dict) else error_field
                         )
-                        if not isinstance(provider_message, str):
+                        if not isinstance(provider_message, str) or not provider_message.strip():
                             provider_message = error_text
+                        # A JSON escape can decode to a lone surrogate. Stdout cannot encode one.
+                        provider_message = provider_message.encode("utf-8", "backslashreplace").decode("utf-8")
                         logger.warning(
                             "Provider HTTP %s failed: %s. Endpoint %s headers_ms=%.1f body_chars=%s",
                             resp.status,
@@ -2442,7 +2444,7 @@ class OpenAICompatibleProvider:
                 if isinstance(e, ProviderResponseError):
                     logger.warning(
                         "Provider response failed: %s. Endpoint %s status=%s format=%s content_type=%s",
-                        describe_failure(e), endpoint.name, resp.status, response_format, safe_content_type,
+                        bounded_notice(describe_failure(e)), endpoint.name, resp.status, response_format, safe_content_type,
                     )
                 if await self._retry_after_attempt(
                     attempt,

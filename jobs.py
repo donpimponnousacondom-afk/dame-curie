@@ -40,7 +40,13 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from control_defaults import SERVER_PROMPT_MAX_BYTES
-from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text
+from error_reporting import (
+    PUBLIC_ERROR_TEXT,
+    bounded_notice,
+    capture_incident,
+    describe_failure,
+    redact_sensitive_text,
+)
 from job_routing import JobProvider
 from tools import Tool
 from turn_budget import TOOL_GROUPS_CONTEXT, TurnBudgetExceeded, current_foreground_turn
@@ -962,7 +968,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 except Exception as exc:
                     terminal_failure = exc
                     failure_text = f"tool catalog failed at step {step + 1}: {exc}"
-                    logger.warning("Job tool catalog failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
+                    logger.warning("Job tool catalog failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
                     break
                 known_tool_names = {
                     name for tool in openai_tools
@@ -975,13 +981,13 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                         timeout=float(min(remaining, 600)), priority="background", key=job.channel_id
                     )
                 except Exception as exc:
+                    logger.warning("Job LLM slot wait failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
                     if step == 0:
                         await _fail(f"still waiting on an LLM slot after 10m ({exc}).", exc)
                         return
                     terminal_failure = exc
                     failure_text = f"LLM slot wait failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background LLM slot wait failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                    logger.warning("Job LLM slot wait failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
                     break
 
                 try:
@@ -1001,7 +1007,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     terminal_failure = exc
                     failure_text = f"generation failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background generation failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                    logger.warning("Job generation failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
+                    logger.warning("Job generation failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
                     break
                 finally:
                     with contextlib.suppress(Exception):
@@ -1062,7 +1068,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     terminal_failure = exc
                     failure_text = f"tool dispatch failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background tool dispatch failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                    logger.warning("Job tool dispatch failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
+                    logger.warning("Job tool dispatch failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
                     messages.append({"role": "assistant", "content": str(response or "")})
                     messages.append({"role": "user", "content": f"=== TOOL RESULTS ===\ntool error: {exc}"})
                     continue
@@ -1235,7 +1241,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             context=job_context,
         )
         manager.mark(job.id, status="error", progress=f"delivery failed: {exc}"[:500])
-        logger.warning("Job delivery failed: %s. Job %s.", describe_failure(exc), job.id)
+        logger.warning("Job delivery failed: %s. Job %s.", bounded_notice(describe_failure(exc)), job.id)
         replied = False
         if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
             replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)

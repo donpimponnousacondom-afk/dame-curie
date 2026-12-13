@@ -58,6 +58,12 @@ def _messages(caplog, prefix):
         (400, '{"detail":"no error field"}', '{"detail":"no error field"}'),
         (400, "", "the response body is empty"),
         (400, "[" * 100_000, bounded_notice("[" * 100_000)),
+        (
+            422,
+            '{"error":{"message":"  ","code":422}}',
+            '{"error":{"message":" ","code":422}}',
+        ),
+        (400, '{"error":{"message":"bad \\ud800 char"}}', "bad \\ud800 char"),
     ],
     ids=[
         "json-message",
@@ -66,6 +72,8 @@ def _messages(caplog, prefix):
         "json-without-error",
         "empty",
         "too-deep-for-json",
+        "blank-json-message",
+        "lone-surrogate",
     ],
 )
 def test_a_rejected_request_logs_the_provider_message_first(
@@ -76,7 +84,8 @@ def test_a_rejected_request_logs_the_provider_message_first(
         asyncio.run(provider.generate_response(MESSAGES))
     lines = _messages(caplog, "Provider HTTP ")
     assert len(lines) == 1
-    assert lines[0].startswith(f"Provider HTTP 400 failed: {shown}. Endpoint ")
+    assert lines[0].startswith(f"Provider HTTP {status} failed: {shown}. Endpoint ")
+    lines[0].encode("utf-8")
     assert lines[0].endswith(f" body_chars={len(body)}")
     assert "sk-live-123" not in caplog.text
     assert "Provider timing status" not in caplog.text
@@ -94,6 +103,9 @@ def test_a_retried_status_logs_its_heading_before_the_retry(
     lines = _messages(caplog, "Provider HTTP ")
     assert len(lines) == 1
     assert lines[0].startswith("Provider HTTP 503 failed: overloaded. Endpoint ")
+    order = [record.getMessage() for record in caplog.records]
+    retry = next(index for index, text in enumerate(order) if "retrying in" in text)
+    assert order.index(lines[0]) < retry
 
 
 def test_a_bad_response_logs_its_cause_first(captured, caplog):
@@ -187,3 +199,19 @@ def test_a_tool_error_heading_names_the_chain_in_both_viewers(monkeypatch, caplo
     )
     record = AppendHistory().append(event)
     assert first in heading(record, "live", color=False, width=400)
+
+
+def test_a_large_error_keeps_the_heading_short(foreground_bot, caplog):
+    text = "\n".join(f"line {index} " + "y" * 4090 for index in range(25))
+    foreground_bot._generate_response = AsyncMock(side_effect=RuntimeError(text))
+    with caplog.at_level(logging.ERROR):
+        asyncio.run(DameCurieBot._handle_message(foreground_bot, Message()))
+    lines = _messages(caplog, "Foreground turn failed: ")
+    assert len(lines) == 1
+    first, traceback_text = lines[0].split("\n", 1)
+    # The Screen viewer refuses a line over 64 KiB. The traceback keeps the full text.
+    assert len(first.encode("utf-8")) < 1024
+    assert first.startswith("Foreground turn failed: RuntimeError: line 0 ")
+    assert " characters omitted ...] " in first
+    assert first.endswith("y" * 300 + ". Channel 100.")
+    assert text in traceback_text

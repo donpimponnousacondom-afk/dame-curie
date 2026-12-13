@@ -11947,7 +11947,7 @@ class DameCurieBot(commands.Bot):
             return
         except Exception as e:
             logger.error(
-                f"Prompt build failed: {describe_failure(e)}. Channel {channel_id}.\n{traceback.format_exc()}"
+                f"Prompt build failed: {bounded_notice(describe_failure(e))}. Channel {channel_id}.\n{traceback.format_exc()}"
             )
             self._replying_channels.discard(channel_id)
             if self._active_requests.get(channel_id) is current_task:
@@ -12949,7 +12949,7 @@ class DameCurieBot(commands.Bot):
                 pass
         except Exception as e:
             logger.error(
-                f"Foreground turn failed: {describe_failure(e)}. Channel {channel_id}.\n{traceback.format_exc()}"
+                f"Foreground turn failed: {bounded_notice(describe_failure(e))}. Channel {channel_id}.\n{traceback.format_exc()}"
             )
             try:
                 if await DameCurieBot._report_turn_failure(
@@ -13167,7 +13167,7 @@ class DameCurieBot(commands.Bot):
                     self._tool_breaker.record_success(name)
         except Exception as e:
             logger.error(
-                f"Tool execution error for {name}: {describe_failure(e)}\n{traceback.format_exc()}"
+                f"Tool execution error for {name}: {bounded_notice(describe_failure(e))}\n{traceback.format_exc()}"
             )
             self._tool_breaker.record_failure(name)
             result_text = f"Error - {describe_failure(e)}"
