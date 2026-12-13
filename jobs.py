@@ -962,7 +962,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 except Exception as exc:
                     terminal_failure = exc
                     failure_text = f"tool catalog failed at step {step + 1}: {exc}"
-                    logger.warning("background job %s tool catalog failed: %s", job.id, type(exc).__name__)
+                    logger.warning("Job tool catalog failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
                     break
                 known_tool_names = {
                     name for tool in openai_tools
@@ -981,7 +981,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     terminal_failure = exc
                     failure_text = f"LLM slot wait failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background LLM slot wait failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                    logger.warning("background job %s slot wait failed at step %s: %s", job.id, step, type(exc).__name__)
+                    logger.warning("Job LLM slot wait failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
                     break
 
                 try:
@@ -1001,7 +1001,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     terminal_failure = exc
                     failure_text = f"generation failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background generation failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                    logger.warning("background job %s generation failed at step %s: %s", job.id, step, type(exc).__name__)
+                    logger.warning("Job generation failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
                     break
                 finally:
                     with contextlib.suppress(Exception):
@@ -1062,7 +1062,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     terminal_failure = exc
                     failure_text = f"tool dispatch failed at step {step + 1}: {exc}"
                     capture_incident("jobs", "Background tool dispatch failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                    logger.warning("background job %s dispatch failed at step %s: %s", job.id, step, type(exc).__name__)
+                    logger.warning("Job tool dispatch failed at step %s: %s. Job %s.", step + 1, describe_failure(exc), job.id)
                     messages.append({"role": "assistant", "content": str(response or "")})
                     messages.append({"role": "user", "content": f"=== TOOL RESULTS ===\ntool error: {exc}"})
                     continue
@@ -1235,7 +1235,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             context=job_context,
         )
         manager.mark(job.id, status="error", progress=f"delivery failed: {exc}"[:500])
-        logger.warning("background job %s delivery failed: %s", job.id, type(exc).__name__)
+        logger.warning("Job delivery failed: %s. Job %s.", describe_failure(exc), job.id)
         replied = False
         if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
             replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)

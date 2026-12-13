@@ -6,6 +6,7 @@ fake Discord objects instead of a connection.
 
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -534,7 +535,7 @@ def test_runner_delivers_final_reply_with_mention(
         ("summary_too_big", False),
     ],
 )
-def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discover):
+def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure, discover):
     class BrokenBot(RunnerStubBot):
         async def _generate_response(self, messages, **kwargs):
             if failure in {"generation", "catalog"}:
@@ -598,10 +599,19 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, failure, discove
         bot._create_background_provider.assert_not_called()
         return manager.get(job.id), message.channel, bot
 
-    job, channel, bot = asyncio.run(scenario())
+    with caplog.at_level(logging.WARNING):
+        job, channel, bot = asyncio.run(scenario())
     assert job.status == "error"
     assert job.finished_at > 0
     assert channel.sent == [PUBLIC_ERROR_TEXT]
+    # Root, 13 December 2026: the first log line names the step and the cause.
+    headings = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Job ")]
+    if failure == "generation":
+        assert headings == [
+            f"Job generation failed at step 1: RuntimeError: provider down api_key=[REDACTED]. Job {job.id}."
+        ]
+    if failure == "catalog":
+        assert headings == [f"Job tool catalog failed at step 1: RuntimeError: catalog unavailable. Job {job.id}."]
     # Root, 13 December 2026: her next prompt in the origin channel names the cause.
     notices = bot._failure_notices.pending("222")[1]
     assert f"- Background job {job.id} failed: " in notices

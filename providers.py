@@ -17,7 +17,13 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from error_reporting import capture_incident, redact_sensitive_text, register_secrets
+from error_reporting import (
+    bounded_notice,
+    capture_incident,
+    describe_failure,
+    redact_sensitive_text,
+    register_secrets,
+)
 from image_media import normalize_image_part
 from provider_telemetry import (
     CallMetrics,
@@ -2180,19 +2186,31 @@ class OpenAICompatibleProvider:
                         incident.current["response_body_complete"] = True
                         detail = redact_sensitive_text(incident.response_text)
                         detail = "\n".join(detail[index:index + 4096] for index in range(0, len(detail), 4096))
+                        try:
+                            error_body = json.loads(error_text)
+                        except ValueError:
+                            error_body = None
+                        error_field = error_body.get("error") if isinstance(error_body, dict) else None
+                        provider_message = (
+                            error_field.get("message") if isinstance(error_field, dict) else error_field
+                        )
+                        if not isinstance(provider_message, str):
+                            provider_message = error_text
+                        logger.warning(
+                            "Provider HTTP %s failed: %s. Endpoint %s headers_ms=%.1f body_chars=%s",
+                            resp.status,
+                            bounded_notice(" ".join(redact_sensitive_text(provider_message).split()))
+                            or "the response body is empty",
+                            endpoint.name,
+                            headers_ms,
+                            len(error_text),
+                        )
                         if _is_usage_exhausted_error(resp.status, error_text):
                             raise ProviderUsageExhaustedError(
                                 f"Provider usage exhausted: HTTP {resp.status}: {detail}"
                             )
                         if resp.status in (429, 500, 502, 503, 504):
                             raise RuntimeError(f"Provider API error: {resp.status}: {detail}")
-                        logger.warning(
-                            "Provider timing status endpoint=%s status=%s headers_ms=%.1f body_chars=%s",
-                            endpoint.name,
-                            resp.status,
-                            headers_ms,
-                            len(error_text),
-                        )
                         raise ProviderRequestError(f"Provider API error: {resp.status}: {detail}")
 
                     content_type = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -2422,8 +2440,8 @@ class OpenAICompatibleProvider:
                     raise
                 if isinstance(e, ProviderResponseError):
                     logger.warning(
-                        "Provider response failure endpoint=%s status=%s format=%s content_type=%s reason=%s",
-                        endpoint.name, resp.status, response_format, safe_content_type, e,
+                        "Provider response failed: %s. Endpoint %s status=%s format=%s content_type=%s",
+                        describe_failure(e), endpoint.name, resp.status, response_format, safe_content_type,
                     )
                 if await self._retry_after_attempt(
                     attempt,
