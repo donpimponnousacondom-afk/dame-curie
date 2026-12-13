@@ -114,3 +114,21 @@ def test_unrelated_http_error_on_reply_still_propagates():
         )
 
     assert channel.sent == []
+
+
+def test_raise_refused_gives_the_caller_the_discord_refusal():
+    bot = _StubBot()
+
+    class Refusing:
+        id = 5
+
+        async def send(self, **kwargs):
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+
+    assert asyncio.run(bot._send_with_slowmode(Refusing(), content="x")) is None
+    try:
+        asyncio.run(bot._send_with_slowmode(Refusing(), content="x", raise_refused=True))
+    except discord.Forbidden as exc:
+        assert "Missing Access" in str(exc)
+    else:
+        raise AssertionError("the refusal was not raised")

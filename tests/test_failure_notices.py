@@ -8,9 +8,14 @@ from unittest.mock import AsyncMock
 
 import discord
 
-from autonomy import _action_feedback_line
+from autonomy import AutonomyEngine, _action_feedback_line
 from bot import DameCurieBot
-from error_reporting import FAILURE_NOTICE_HEADER, FailureNotices, describe_failure
+from error_reporting import (
+    FAILURE_NOTICE_HEADER,
+    TURN_FAILURE_HEADER,
+    FailureNotices,
+    describe_failure,
+)
 from providers import ProviderRequestError, ProviderResult
 from test_foreground_observability import Message, foreground_bot, measured_call  # noqa: F401 - pytest fixtures, used by name
 from test_prompt_tiers import LONG_TURN, _bot, _Memory, _message
@@ -384,3 +389,121 @@ def test_a_drop_after_the_prompt_was_built_survives_its_acknowledgement():
     block = notices.pending("1")[1]
     assert "- 1 older failure notice(s) were dropped" in block
     assert block.endswith("- failure 8")
+
+
+def test_the_planner_tool_feedback_is_redacted():
+    feedback = AutonomyEngine._tool_loop_feedback(
+        [
+            {
+                "kind": "run_tool",
+                "tool_called": "fetch",
+                "result": "error",
+                "error": "denied api_key=sk-live-123",
+            }
+        ]
+    )
+    assert "- fetch FAILED: denied api_key=[REDACTED]" in feedback
+    assert "sk-live-123" not in feedback
+
+
+def test_a_reply_parent_that_cannot_be_fetched_is_named():
+    async def refuse(message_id):
+        raise discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
+        )
+
+    message = SimpleNamespace(
+        reference=SimpleNamespace(message_id=5, resolved=None),
+        channel=SimpleNamespace(fetch_message=refuse),
+        flags=None,
+    )
+    bot = SimpleNamespace(_reply_parent=lambda current: None)
+    line = asyncio.run(DameCurieBot._ensure_reply_chain_resolved(bot, message))
+    assert line == (
+        "The harness could not fetch reply parent 5 (NotFound: 404 Not Found (error code: 0): "
+        "Unknown Message). Its text and attachments could not be checked."
+    )
+
+
+def _sent_messages(bot):
+    return bot._generate_response.await_args.args[0]
+
+
+def test_her_request_names_the_missing_reply_parent(foreground_bot, measured_call):
+    bot, message = foreground_bot, Message()
+    line = "The harness could not fetch reply parent 5 (NotFound: gone). Its text and attachments could not be checked."
+    bot._ensure_reply_chain_resolved = AsyncMock(return_value=line)
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("ok", metrics=measured_call)
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert {
+        "role": "system",
+        "content": f"{TURN_FAILURE_HEADER}\n- {line}",
+    } in _sent_messages(bot)
+
+
+def test_a_failed_automatic_web_search_is_not_an_empty_search(
+    foreground_bot, measured_call, monkeypatch
+):
+    bot, message = foreground_bot, Message()
+    search = SimpleNamespace(
+        execute=AsyncMock(side_effect=RuntimeError("search down api_key=sk-live-123"))
+    )
+    bot.tools = {"web_search": search}
+    monkeypatch.setattr(
+        DameCurieBot, "_needs_up_to_date_info", staticmethod(lambda content: True)
+    )
+    monkeypatch.setattr(
+        DameCurieBot, "_extract_search_query", staticmethod(lambda content: "news")
+    )
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("ok", metrics=measured_call)
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert {
+        "role": "system",
+        "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed "
+        "(RuntimeError: search down api_key=[REDACTED]). No search results were retrieved.",
+    } in _sent_messages(bot)
+    search.execute = AsyncMock(return_value="Error: rate limited")
+    bot._generate_response.reset_mock()
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert {
+        "role": "system",
+        "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed (Error: rate limited). "
+        "No search results were retrieved.",
+    } in _sent_messages(bot)
+
+
+def test_a_failed_automatic_youtube_lookup_is_named(foreground_bot, measured_call):
+    bot, message = foreground_bot, Message()
+    bot.tools = {
+        "youtube": SimpleNamespace(execute=AsyncMock(side_effect=TimeoutError()))
+    }
+    bot._reply_parent = lambda current: None
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("ok", metrics=measured_call)
+    )
+    asyncio.run(
+        DameCurieBot._handle_message(bot, message, "watch https://youtu.be/abc")
+    )
+    assert {
+        "role": "system",
+        "content": f"{TURN_FAILURE_HEADER}\n- Automatic YouTube lookup of https://youtu.be/abc failed "
+        "(TimeoutError (no message)). No result was retrieved for this link.",
+    } in _sent_messages(bot)
+
+
+def test_the_prompt_budget_does_not_trim_the_turn_failures():
+    block = f"{TURN_FAILURE_HEADER}\n- failed lookup " + "x" * 600
+    messages = [
+        {"role": "system", "content": "static"},
+        {"role": "system", "content": "dynamic " + "d" * 120_000},
+        {"role": "system", "content": block},
+        {"role": "user", "content": "hello"},
+    ]
+    budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
+    out = DameCurieBot._apply_prompt_budget(budget_bot, messages)
+    assert len(out[1]["content"]) < 120_000
+    assert out[2]["content"] == block

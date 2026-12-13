@@ -325,6 +325,7 @@ from provider_settings import PROVIDER_FIELDS
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
     FAILURE_NOTICE_HEADER,
+    TURN_FAILURE_HEADER,
     FailureNotices,
     IncidentLoggingHandler,
     capture_incident,
@@ -2654,14 +2655,15 @@ class DameCurieBot(commands.Bot):
             yield parent
             current = parent
 
-    async def _ensure_reply_chain_resolved(self, message) -> None:
+    async def _ensure_reply_chain_resolved(self, message) -> str:
         """Fetch unresolved reply parents so a ping can see the thread.
 
         Extra hops only when they pinged him AND the first parent is not
         Dame Curie - if they replied to him, he already has that line.
+        Returns one line that names a failed fetch and its cause, else "".
         """
         if message is None or message_reference_is_forward(message):
-            return
+            return ""
         first = self._reply_parent(message)
         if first is None:
             ref = getattr(message, "reference", None)
@@ -2669,26 +2671,30 @@ class DameCurieBot(commands.Bot):
             channel = getattr(message, "channel", None)
             fetch = getattr(channel, "fetch_message", None)
             if not mid or not callable(fetch):
-                return
+                return ""
             try:
                 first = await fetch(int(mid))
                 if ref is not None:
                     ref.resolved = first
             except Exception as e:
-                logger.warning("Failed to fetch referenced message: %s", e)
-                return
+                failure = (
+                    f"The harness could not fetch reply parent {mid} ({describe_failure(e)}). "
+                    "Its text and attachments could not be checked."
+                )
+                logger.warning(failure)
+                return failure
         if first is None:
-            return
+            return ""
         if not self._directly_addressed(message) or self._author_is_self(first):
-            return
+            return ""
         current = first
         for _ in range(getattr(self, "_MAX_REPLY_CHAIN", 6) - 1):
             if message_reference_is_forward(current):
-                return
+                return ""
             ref = getattr(current, "reference", None)
             mid = getattr(ref, "message_id", None) if ref else None
             if not mid:
-                return
+                return ""
             nxt = self._reply_parent(current)
             if nxt is not None:
                 current = nxt
@@ -2698,17 +2704,22 @@ class DameCurieBot(commands.Bot):
             )
             fetch = getattr(channel, "fetch_message", None)
             if not callable(fetch):
-                return
+                return ""
             try:
                 nxt = await fetch(int(mid))
                 if ref is not None:
                     ref.resolved = nxt
             except Exception as e:
-                logger.debug("Failed to fetch reply-chain parent %s: %s", mid, e)
-                return
+                failure = (
+                    f"The harness could not fetch reply ancestor {mid} ({describe_failure(e)}). "
+                    "The earlier reply chain is incomplete."
+                )
+                logger.warning(failure)
+                return failure
             if nxt is None:
-                return
+                return ""
             current = nxt
+        return ""
 
     def _replying_to_own_message(self, message) -> bool:
         """True when this Discord reply's parent is from the same person."""
@@ -9273,6 +9284,7 @@ class DameCurieBot(commands.Bot):
         *,
         reply_to=None,
         file=None,
+        raise_refused: bool = False,
         **kwargs,
     ):
         """channel.send() / message.reply() wrapper that respects slowmode.
@@ -9283,7 +9295,8 @@ class DameCurieBot(commands.Bot):
         helper waits the channel's slowmode window, then dispatches.
 
         Returns the sent message on success, ``None`` on swallowable
-        failure (Forbidden / NotFound on a plain channel.send). When
+        failure (Forbidden / NotFound on a plain channel.send). With
+        ``raise_refused`` the caller gets that exception instead. When
         ``reply_to`` is set and the parent message is gone, the send is
         retried as a plain ``channel.send`` so the reply still lands.
         """
@@ -9309,6 +9322,8 @@ class DameCurieBot(commands.Bot):
                     "reply failed (forbidden) in channel %s",
                     getattr(channel, "id", "?"),
                 )
+                if raise_refused:
+                    raise
                 return None
             except (discord.NotFound, discord.HTTPException) as exc:
                 # A deleted parent does NOT come back as a 404. Discord
@@ -9339,6 +9354,8 @@ class DameCurieBot(commands.Bot):
                         exc.__class__.__name__,
                         getattr(channel, "id", "?"),
                     )
+                    if raise_refused:
+                        raise
                     return None
             self._mark_bot_sent(channel)
             return sent
@@ -9355,6 +9372,8 @@ class DameCurieBot(commands.Bot):
                 exc.__class__.__name__,
                 getattr(channel, "id", "?"),
             )
+            if raise_refused:
+                raise
             return None
         self._mark_bot_sent(channel)
         return sent
@@ -11451,6 +11470,7 @@ class DameCurieBot(commands.Bot):
             ),
         )
         media_error = ""
+        parent_failure = ""
         try:
             # MESSAGE_CREATE can precede Discord's unfurl by a few hundred
             # milliseconds. Refresh once before extracting so a direct ping
@@ -11499,7 +11519,7 @@ class DameCurieBot(commands.Bot):
                 if grid is not None:
                     media.append(grid)
             with contextlib.suppress(Exception):
-                await self._ensure_reply_chain_resolved(message)
+                parent_failure = await self._ensure_reply_chain_resolved(message)
             chain = list(self._iter_resolved_reply_chain(message))
             first = chain[0] if chain else None
             walk_chain = (
@@ -11703,6 +11723,7 @@ class DameCurieBot(commands.Bot):
         async def _run_pre_tools():
             pre_results: list[str] = []
             pre_images: list[str] = []
+            pre_failures: list[str] = []
             turn = current_foreground_turn()
             local_media_keys: set[str] = set()
             local_media_bytes = 0
@@ -11734,7 +11755,12 @@ class DameCurieBot(commands.Bot):
                         res = await self.tools["youtube"].execute(message, url=u)
                         return (u, res)
                     except Exception as e:
-                        logger.warning(f"Auto youtube tool failed for {u}: {e}")
+                        failure = (
+                            f"Automatic YouTube lookup of {u} failed ({describe_failure(e)}). "
+                            "No result was retrieved for this link."
+                        )
+                        logger.warning(failure)
+                        pre_failures.append(failure)
                         return (u, None)
 
                 if yt_urls:
@@ -11792,9 +11818,24 @@ class DameCurieBot(commands.Bot):
                                 "Web search (auto for up-to-date info on this topic): "
                                 f"{search_res}"
                             )
+                        elif search_res:
+                            # The existing error check routes the result here, not
+                            # into the results, so a failed search is not mistaken for none.
+                            reason = " ".join(redact_sensitive_text(str(search_res)).split())
+                            failure = (
+                                f"Automatic web search failed ({reason}). "
+                                "No search results were retrieved."
+                            )
+                            logger.warning(failure)
+                            pre_failures.append(failure)
                 except Exception as e:
-                    logger.warning(f"Auto web_search for current info failed: {e}")
-            return pre_results, pre_images
+                    failure = (
+                        f"Automatic web search failed ({describe_failure(e)}). "
+                        "No search results were retrieved."
+                    )
+                    logger.warning(failure)
+                    pre_failures.append(failure)
+            return pre_results, pre_images, pre_failures
 
         async def _build_msgs():
             return await self._build_messages(
@@ -11805,7 +11846,7 @@ class DameCurieBot(commands.Bot):
             )
 
         try:
-            (pre_tool_results, pre_tool_images), messages = await asyncio.gather(
+            (pre_tool_results, pre_tool_images, pre_tool_failures), messages = await asyncio.gather(
                 _run_pre_tools(), _build_msgs()
             )
             seen_version_before = turn_context.get("seen_version", 0)
@@ -11830,7 +11871,7 @@ class DameCurieBot(commands.Bot):
                 # parent while an edit arrived. Refresh those results too so
                 # an old YouTube/search answer is not injected into the new
                 # prompt.
-                pre_tool_results, pre_tool_images = await _run_pre_tools()
+                pre_tool_results, pre_tool_images, pre_tool_failures = await _run_pre_tools()
             turn_context["message"] = message
             turn_context["content"] = content
             turn_context["media"] = list(media)
@@ -11878,6 +11919,15 @@ class DameCurieBot(commands.Bot):
                 replied=False, media=active_media,
             )
             return
+        turn_failures = ([parent_failure] if parent_failure else []) + pre_tool_failures
+        if turn_failures:
+            # Root, 13 December 2026: she sees why context is missing in this request.
+            messages.append(
+                {
+                    "role": "system",
+                    "content": TURN_FAILURE_HEADER + "\n" + "\n".join(f"- {line}" for line in turn_failures),
+                }
+            )
         if pre_tool_results:
             # General pre-tool results (YouTube + auto current-info searches etc.)
             yt_only = [r for r in pre_tool_results if "youtube" in r.lower()]
@@ -13563,14 +13613,16 @@ class DameCurieBot(commands.Bot):
                         # Surface the exception to the LLM context as
                         # a tool error (NOT a "Sorry" abort).
                         name = call.get("name", "unknown")
-                        error_text = str(res)
+                        # The cause names each exception of the chain, redacted.
+                        error_text = describe_failure(res)
+                        logger.warning("Tool %s failed in a parallel batch: %s", name, error_text)
                         if len(error_text) > 4_000:
                             omitted = len(error_text) - 4_000
                             error_text = (
                                 f"{error_text[:2_000]} [error truncated: {omitted} chars omitted] "
                                 f"{error_text[-2_000:]}"
                             )
-                        err_line = f"Tool {name}: Error - {type(res).__name__}: {error_text}"
+                        err_line = f"Tool {name}: Error - {error_text}"
                         result_by_id[call["id"]] = err_line
                         with contextlib.suppress(Exception):
                             await DameCurieBot._remember_tool_call(
@@ -14755,6 +14807,7 @@ class DameCurieBot(commands.Bot):
                         "Server-specific instructions:",
                         "The stored server prompt was omitted because it exceeds",
                         FAILURE_NOTICE_HEADER,
+                        TURN_FAILURE_HEADER,
                     )
                 )
             ):

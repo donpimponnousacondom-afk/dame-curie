@@ -36,7 +36,7 @@ from tool_policy import tool_authorized
 from tool_schemas import TOOL_DISCOVERY_GROUPS, image_features
 from turn_budget import current_tool_groups
 from tools import Tool
-from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, redact_sensitive_text, register_secrets
+from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text, register_secrets
 from image_media import ImageMediaError, image_mime, normalize_image
 from response_observability import FOOTER_MARKER, clean_message_content, discord_message_excerpt, prepare_delivery, record_delivery, strip_footer
 from control_defaults import parse_bool
@@ -4767,6 +4767,18 @@ class SendMessageTool(Tool):
             send_fn = (
                 getattr(self.bot, "_send_with_slowmode", None) if self.bot else None
             )
+
+            def stopped(exc: BaseException) -> str:
+                # Root, 13 December 2026: her next prompt names a partial delivery.
+                notice = (
+                    f"Your send_message to channel {getattr(target_channel, 'id', '?')} stopped after "
+                    f"{len(sent_chunks)} of {len(chunks)} chunks. Cause: {describe_failure(exc)}. "
+                    "The destination received only the confirmed chunks."
+                )
+                logger.warning(notice)
+                self.bot._failure_notices.record(str(message.channel.id), notice)
+                return "__MESSAGE_SENT__\n" + "\n".join(sent_chunks)
+
             async with _tool_reply_typing(self.bot, message):
                 for i, chunk in enumerate(chunks):
                     chunk_stickers = stickers if i == 0 else None
@@ -4785,10 +4797,14 @@ class SendMessageTool(Tool):
                                 reply_to=(
                                     reply_to_message if (i == 0 and use_reply) else None
                                 ),
+                                raise_refused=True,
                                 **extra,
                             )
                             if sent is None and not sent_any:
                                 return "Error: missing permissions to send message"
+                            if sent is None:
+                                # A chunk without a Discord message is not delivered.
+                                raise RuntimeError(f"Discord returned no message for chunk {i + 1}")
                         elif i == 0 and use_reply:
                             try:
                                 sent = await reply_to_message.reply(chunk, **extra)
@@ -4816,7 +4832,7 @@ class SendMessageTool(Tool):
                     except Exception as exc:
                         capture_incident("tool.send_message", "Message delivery failed", exception=exc, details=str(getattr(exc, "text", "") or ""))
                         if sent_any:
-                            return "__MESSAGE_SENT__\n" + "\n".join(sent_chunks)
+                            return stopped(exc)
                         raise
                     if len(chunks) > 1:
                         await asyncio.sleep(0.2)
@@ -4833,7 +4849,8 @@ class SendMessageTool(Tool):
         except Exception as e:
             failure = tool_failure("tool.send_message", f"Error sending message: {e}", exception=e)
             if sent_any:
-                return f"__MESSAGE_SENT__\n{text}"
+                # Only the confirmed chunks were delivered.
+                return stopped(e)
             return failure
 
 

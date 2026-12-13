@@ -109,7 +109,7 @@ def foreground_bot():
         _extract_media=AsyncMock(return_value=([], [])),
         _extract_embeds=AsyncMock(return_value=[]),
         _extract_linked_media=AsyncMock(return_value=[]),
-        _ensure_reply_chain_resolved=AsyncMock(),
+        _ensure_reply_chain_resolved=AsyncMock(return_value=""),
         _iter_resolved_reply_chain=lambda message: [],
         _reply_media_message_id=lambda *args: None,
         _should_use_cached_media_context=lambda *args: False,
