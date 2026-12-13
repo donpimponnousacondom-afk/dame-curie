@@ -9,7 +9,7 @@ import pytest
 
 import bot as bot_module
 from bot import DameCurieBot
-from error_reporting import redact_sensitive_text
+from error_reporting import bounded_notice, redact_sensitive_text
 from providers import ProviderRequestError, ProviderResponseError
 from scripts.log_console.append_events import AppendHistory, AppendParser
 from scripts.log_console.append_render import heading
@@ -57,8 +57,16 @@ def _messages(caplog, prefix):
         ),
         (400, '{"detail":"no error field"}', '{"detail":"no error field"}'),
         (400, "", "the response body is empty"),
+        (400, "[" * 100_000, bounded_notice("[" * 100_000)),
     ],
-    ids=["json-message", "json-string", "plain-text", "json-without-error", "empty"],
+    ids=[
+        "json-message",
+        "json-string",
+        "plain-text",
+        "json-without-error",
+        "empty",
+        "too-deep-for-json",
+    ],
 )
 def test_a_rejected_request_logs_the_provider_message_first(
     captured, retry_sleep, caplog, status, body, shown

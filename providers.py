@@ -2188,7 +2188,8 @@ class OpenAICompatibleProvider:
                         detail = "\n".join(detail[index:index + 4096] for index in range(0, len(detail), 4096))
                         try:
                             error_body = json.loads(error_text)
-                        except ValueError:
+                        except (ValueError, RecursionError):
+                            # A provider body nested too deep raises RecursionError.
                             error_body = None
                         error_field = error_body.get("error") if isinstance(error_body, dict) else None
                         provider_message = (
