@@ -331,6 +331,7 @@ from error_reporting import (  # noqa: E402
     configure_incident_store,
     describe_failure,
     incident_context,
+    redact_sensitive_text,
 )
 from operator_commands import (  # noqa: E402
     PRIVATE_ERROR_REPORT_MARKER,
@@ -11306,7 +11307,7 @@ class DameCurieBot(commands.Bot):
         what: str,
         exception: BaseException | None,
         *,
-        replied: bool,
+        replied: bool | None,
         media: list[dict] | None = None,
     ) -> None:
         """Keep a failed reply for her next prompt in that channel.
@@ -11322,8 +11323,9 @@ class DameCurieBot(commands.Bot):
                 f"{item.get('filename') or 'unnamed'} ({item.get('mime_type') or 'unknown type'})"
                 for item in media
             )
-            text += f" The input message carried this media: {names}."
-        text += " The channel got an error reply." if replied else " The channel got no error reply."
+            text += f" The request carried this media: {names}."
+        if replied is not None:
+            text += " The channel got an error reply." if replied else " The channel got no error reply."
         self._failure_notices.record(str(message.channel.id), text)
 
     async def _report_turn_failure(
@@ -11377,7 +11379,8 @@ class DameCurieBot(commands.Bot):
                 message,
                 f"the foreground turn deadline of {turn.deadline_seconds} seconds expired",
                 None,
-                lambda: message.channel.send(
+                media=turn.request_media,
+                send=lambda: message.channel.send(
                     "This response exceeded the foreground turn deadline. No further model requests were made.",
                     allowed_mentions=discord.AllowedMentions.none(),
                 ),
@@ -11625,6 +11628,9 @@ class DameCurieBot(commands.Bot):
                 active_media.append(item)
                 active_media_keys.add(key)
         media_summary = self._format_media_summary(media, active_media)
+        if turn is not None:
+            # The outer deadline handler names this media in her notice.
+            turn.request_media = active_media
         if media_error:
             # Root, 1 December 2026: she sees why the files, embeds and
             # linked media of this message are missing from her prompt.
@@ -11864,7 +11870,8 @@ class DameCurieBot(commands.Bot):
             self._end_inflight_context(turn_context)
             await self._exit_live_typing(live_typing)
             DameCurieBot._record_failure(
-                self, message, "the harness could not build the prompt", e, replied=False
+                self, message, "the harness could not build the prompt", e,
+                replied=False, media=active_media,
             )
             return
         if pre_tool_results:
@@ -12096,6 +12103,10 @@ class DameCurieBot(commands.Bot):
             except ProviderIncompleteResponseError as exc:
                 incomplete_error = exc
                 response = _format_incomplete_response(exc)
+                DameCurieBot._record_failure(
+                    self, message, "the provider response was incomplete", exc,
+                    replied=None, media=active_media,
+                )
             finally:
                 await self._release_ai_slot()
             native_calls = (
@@ -12136,8 +12147,10 @@ class DameCurieBot(commands.Bot):
                         media=active_media,
                     ):
                         normal_reply_sent = True
-                except discord.Forbidden as _exc:
-                    pass
+                except discord.HTTPException as exc:
+                    # Her notice is kept; a second notice from the outer
+                    # handler would report the same turn twice.
+                    logger.warning("Error reply could not be sent: %s", exc)
                 return
             if incomplete_error is None and turn is not None:
                 # The model saw the pending failure notices in this request.
@@ -12476,6 +12489,10 @@ class DameCurieBot(commands.Bot):
                     except ProviderIncompleteResponseError as exc:
                         incomplete_error = exc
                         response = _format_incomplete_response(exc)
+                        DameCurieBot._record_failure(
+                            self, message, "the provider response after the tools was incomplete", exc,
+                            replied=None, media=followup_media,
+                        )
                         response_metrics = exc.metrics
                         usage = self._usage_from(exc)
                         if usage:
@@ -12538,13 +12555,17 @@ class DameCurieBot(commands.Bot):
                     message, all_tool_results, response, "no_response"
                 )
                 return
-            if loop_end and self._control.get("error_replies", True):
+            if loop_end:
                 try:
-                    with notice_send():
-                        await message.channel.send(
+                    await DameCurieBot._report_turn_failure(
+                        self, message,
+                        f"the tool loop stopped: {redact_sensitive_text(loop_end)}", None,
+                        lambda: message.channel.send(
                             f"Stopped: {loop_end}.",
                             allowed_mentions=discord.AllowedMentions.none(),
-                        )
+                        ),
+                        media=active_media,
+                    )
                 except discord.HTTPException as exc:
                     logger.warning("Stop notice could not be sent: %s", exc)
             if update_refused:

@@ -745,6 +745,10 @@ def test_real_foreground_handler_preserves_producing_call(
                 "Stopped: the progress update could not be posted "
                 "(403 Forbidden (error code: 0): Missing Permissions)."
             ]
+            assert (
+                "failed: the tool loop stopped: the progress update could not be posted"
+                in bot._failure_notices.pending("100")[1]
+            )
             return
         if mode == "beside_final_send":
             # Text beside a final send_message is no update; the answer posts once.
@@ -797,6 +801,10 @@ def test_real_foreground_handler_preserves_producing_call(
             assert [sent.content for sent in message.channel.sent] == [
                 "Stopped: the tool round limit (4) was reached with 1 tool call(s) not run.",
             ]
+            assert (
+                "failed: the tool loop stopped: the tool round limit (4) was reached"
+                in bot._failure_notices.pending("100")[1]
+            )
             return
         if mode in {"native_continuations_unlimited", "native_continuations_limited"}:
             expected_posts = 14 if mode == "native_continuations_unlimited" else 12
@@ -939,6 +947,9 @@ def test_real_foreground_handler_preserves_producing_call(
                 assert "reasoning without a usable answer" in message.channel.sent[0].content
                 assert "private reasoning sentinel" not in message.channel.sent[0].content
                 assert message.channel.sent[0].content.endswith(FOOTER_MARKER)
+                notices = bot._failure_notices.pending("100")[1]
+                assert "failed: the provider response was incomplete. Cause: ProviderIncompleteResponseError" in notices
+                assert "private reasoning sentinel" not in notices
                 assert bot._delivery_measurements.lookup(
                     "100", str(message.channel.sent[0].id)
                 )[1] is first

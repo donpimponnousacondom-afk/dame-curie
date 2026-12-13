@@ -46,7 +46,7 @@ def test_the_audio_rejection_reaches_her_next_prompt_with_its_cause(foreground_b
     assert (
         "- Your reply to message 7 failed: an error stopped the turn. "
         f"Cause: ProviderRequestError: {AUDIO_400}. "
-        "The input message carried this media: voice-message.ogg (audio/ogg). "
+        "The request carried this media: voice-message.ogg (audio/ogg). "
         "The channel got an error reply."
     ) in notices
     assert len(message.channel.sent) == 1
@@ -99,15 +99,57 @@ def test_error_replies_off_still_gives_her_the_cause(foreground_bot):
 
 
 def test_a_failed_prompt_build_is_in_her_next_prompt(foreground_bot):
-    bot, message = foreground_bot, Message()
-    bot._failure_notices = FailureNotices()
+    bot, message = _with_voice_note(foreground_bot), Message()
     bot._build_messages = AsyncMock(side_effect=KeyError("channel_history"))
     asyncio.run(DameCurieBot._handle_message(bot, message))
     _sequence, notices = bot._failure_notices.pending("100")
     assert (
         "- Your reply to message 7 failed: the harness could not build the prompt. "
-        "Cause: KeyError: 'channel_history'. The channel got no error reply."
+        "Cause: KeyError: 'channel_history'. "
+        "The request carried this media: voice-message.ogg (audio/ogg). "
+        "The channel got no error reply."
     ) in notices
+
+
+def test_the_turn_deadline_names_the_request_media(foreground_bot):
+    bot, message = _with_voice_note(foreground_bot), Message()
+    bot._control["turn_deadline_seconds"] = 1
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(5)
+
+    bot._generate_response = AsyncMock(side_effect=slow)
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    _sequence, notices = bot._failure_notices.pending("100")
+    assert notices.endswith(
+        "- Your reply to message 7 failed: the foreground turn deadline of 1 seconds expired. "
+        "The request carried this media: voice-message.ogg (audio/ogg). "
+        "The channel got an error reply."
+    )
+
+
+def test_a_failed_error_reply_after_an_empty_answer_gives_one_notice(
+    foreground_bot, measured_call
+):
+    bot, message = foreground_bot, Message()
+    bot._failure_notices = FailureNotices()
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("", metrics=measured_call)
+    )
+
+    async def broken(content=None, **kwargs):
+        raise discord.HTTPException(
+            SimpleNamespace(status=500, reason="synthetic"), "server error"
+        )
+
+    message.channel.send = broken
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    _sequence, notices = bot._failure_notices.pending("100")
+    assert notices.count("- Your reply to message 7 failed") == 1
+    assert notices.endswith(
+        "failed: the provider answered with no visible text and no tool calls. "
+        "The channel got no error reply."
+    )
 
 
 def test_a_usable_reply_removes_only_the_notices_that_she_saw(
@@ -147,14 +189,16 @@ def test_a_failed_request_keeps_the_notices(foreground_bot):
     built = bot._build_messages
 
     async def build(*args, **kwargs):
-        current_foreground_turn().failure_notice_sequence = (
-            bot._failure_notices.pending("100")[0]
-        )
-        return await built(*args, **kwargs)
+        sequence, block = bot._failure_notices.pending("100")
+        current_foreground_turn().failure_notice_sequence = sequence
+        return [{"role": "system", "content": block}, *(await built(*args, **kwargs))]
 
     bot._build_messages = AsyncMock(side_effect=build)
     bot._generate_response = AsyncMock(side_effect=ProviderRequestError(AUDIO_400))
     asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert bot._generate_response.call_args.args[0][0]["content"].endswith(
+        "- older failure"
+    )
     _sequence, notices = bot._failure_notices.pending("100")
     assert "- older failure" in notices
     assert AUDIO_400 in notices
@@ -292,3 +336,10 @@ def test_a_failed_autonomy_action_shows_its_error_in_the_next_tick():
     assert line.endswith(
         "post_channel to #general: hello -> error (Missing Permissions (403))"
     )
+
+
+def test_repeats_are_bounded_and_say_at_least():
+    notices = FailureNotices()
+    for _index in range(150):
+        notices.record("1", "same")
+    assert notices.pending("1")[1].endswith("- same (this happened at least 100 times)")

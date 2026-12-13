@@ -223,7 +223,7 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
         f"- Background job {job.id} failed: its finished answer could not be delivered. "
         "Cause: RuntimeError: private Discord delivery explanation"
     ) in notices
-    assert notices.endswith("The channel got an error reply.")
+    assert notices.endswith("The job thread got an error reply.")
 
 
 def test_job_thread_failure_is_private_without_additional_public_notice(private_store, caplog):

@@ -2123,6 +2123,11 @@ class AutonomyEngine:
                     "=== YOUR PREVIOUS TICK FAILED ===\n"
                     + " ".join(redact_sensitive_text(str(last_error)).split())[:1000]
                 )
+        except Exception as e:
+            cause = describe_failure(e)
+            logger.warning("Could not load the autonomy state: %s", cause)
+            sections.append(f"=== YOUR PREVIOUS TICK ===\n(the autonomy state could not be loaded: {cause})")
+        try:
             log_entries = await self.store.load_log()
             recent = log_entries[-10:] if log_entries else []
             if recent:
@@ -2144,11 +2149,10 @@ class AutonomyEngine:
             )
 
         if action_feedback:
+            # The newest actions and their errors stay when the section is cut.
             sections.append(
-                _truncate(
-                    "=== YOUR RECENT ACTIONS ===\n" + "\n\n".join(action_feedback),
-                    CTX_BUDGET_RECENT_ACTIONS,
-                )
+                "=== YOUR RECENT ACTIONS ===\n"
+                + _truncate_keep_tail("\n\n".join(action_feedback), CTX_BUDGET_RECENT_ACTIONS)
             )
 
         # 6. Engagement tracking (did anyone react to or reply to your posts?)

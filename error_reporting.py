@@ -11,7 +11,7 @@ import threading
 import traceback
 import weakref
 from asyncio import CancelledError
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -52,6 +52,7 @@ FAILURE_NOTICE_HEADER = (
 _NOTICE_LIMIT = 768
 _NOTICES_PER_CHANNEL = 8
 _NOTICE_CHANNELS = 512
+_OCCURRENCES = 100
 logger = logging.getLogger(__name__)
 _configuration_lock = threading.RLock()
 _secrets: tuple[str, ...] = ()
@@ -428,6 +429,10 @@ def describe_failure(exception: BaseException) -> str:
     return " <- caused by ".join(parts)
 
 
+def _count(number: int) -> str:
+    return f"at least {number}" if number >= _OCCURRENCES else str(number)
+
+
 def _bounded_notice(text: str) -> str:
     if len(text) <= _NOTICE_LIMIT:
         return text
@@ -439,7 +444,7 @@ def _bounded_notice(text: str) -> str:
 @dataclass
 class _Notice:
     text: str
-    sequences: list[int]
+    sequences: deque[int]
 
 
 class FailureNotices:
@@ -451,7 +456,7 @@ class FailureNotices:
 
     def __init__(self) -> None:
         self._channels: OrderedDict[str, list[_Notice]] = OrderedDict()
-        self._dropped: dict[str, list[int]] = {}
+        self._dropped: dict[str, deque[int]] = {}
         self._sequence = 0
 
     def record(self, channel_id: str, text: str) -> None:
@@ -465,9 +470,11 @@ class FailureNotices:
             same.sequences.append(self._sequence)
             notices.append(same)
             return
-        notices.append(_Notice(text, [self._sequence]))
+        notices.append(_Notice(text, deque([self._sequence], maxlen=_OCCURRENCES)))
         if len(notices) > _NOTICES_PER_CHANNEL:
-            self._dropped.setdefault(channel_id, []).append(max(notices.pop(0).sequences))
+            self._dropped.setdefault(channel_id, deque(maxlen=_OCCURRENCES)).append(
+                max(notices.pop(0).sequences)
+            )
         if len(self._channels) > _NOTICE_CHANNELS:
             dropped, lost = self._channels.popitem(last=False)
             self._dropped.pop(dropped, None)
@@ -482,11 +489,13 @@ class FailureNotices:
         if not notices:
             return 0, None
         lines = [FAILURE_NOTICE_HEADER]
-        dropped = self._dropped.get(channel_id, [])
+        dropped = self._dropped.get(channel_id, ())
         if dropped:
-            lines.append(f"- {len(dropped)} older failure notice(s) were dropped because of the limit of {_NOTICES_PER_CHANNEL}.")
+            lines.append(
+                f"- {_count(len(dropped))} older failure notice(s) were dropped because of the limit of {_NOTICES_PER_CHANNEL}."
+            )
         lines.extend(
-            f"- {notice.text}" + (f" (this happened {len(notice.sequences)} times)" if len(notice.sequences) > 1 else "")
+            f"- {notice.text}" + (f" (this happened {_count(len(notice.sequences))} times)" if len(notice.sequences) > 1 else "")
             for notice in notices
         )
         return max(max(notice.sequences) for notice in notices), "\n".join(lines)
@@ -496,12 +505,12 @@ class FailureNotices:
         notices = self._channels.get(channel_id)
         if notices is None:
             return
-        dropped = [number for number in self._dropped.pop(channel_id, []) if number > sequence]
+        dropped = deque((n for n in self._dropped.pop(channel_id, ()) if n > sequence), maxlen=_OCCURRENCES)
         if dropped:
             self._dropped[channel_id] = dropped
         remaining = []
         for notice in notices:
-            notice.sequences = [number for number in notice.sequences if number > sequence]
+            notice.sequences = deque((n for n in notice.sequences if n > sequence), maxlen=_OCCURRENCES)
             if notice.sequences:
                 remaining.append(notice)
         if remaining:

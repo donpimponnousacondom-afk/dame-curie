@@ -801,12 +801,12 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 origin_error = exc
                 capture_incident("jobs", "Background origin fetch failed", exception=exc, context=job_context)
 
-    def _notice(text: str, exception: BaseException | None, replied: bool) -> None:
+    def _notice(text: str, exception: BaseException | None, replied: bool, where: str = "The channel") -> None:
         # Root, 13 December 2026: her next prompt in the origin channel names the cause.
         notice = f"Background job {job.id} failed: {redact_sensitive_text(text).rstrip('.')}."
         if exception is not None:
             notice += f" Cause: {describe_failure(exception)}."
-        notice += " The channel got an error reply." if replied else " The channel got no error reply."
+        notice += f" {where} got an error reply." if replied else f" {where} got no error reply."
         bot._failure_notices.record(job.channel_id, notice)
 
     async def _fail(text: str, exception: BaseException | None = None, *, partial: str = "") -> None:
@@ -1222,6 +1222,9 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         replied = False
         if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
             replied = await _post_thread(thread, PUBLIC_ERROR_TEXT, context=job_context)
-        _notice("its finished answer could not be delivered", exc, replied)
+        _notice(
+            "its finished answer could not be delivered", exc, replied,
+            "The channel" if thread is channel else "The job thread",
+        )
         return
     await _post_thread(thread, f"Finished.\n{body[:1500]}", context=job_context)
