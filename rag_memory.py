@@ -3249,7 +3249,7 @@ class RAGMemoryManager:
                             inserted += 1
                     except Exception as e:
                         # Zero inserts also mean deduplication, so a failed row is raised below.
-                        failed.append(f"{href[:60]}: {type(e).__name__}: {e}")
+                        failed.append(f"{type(e).__name__}: {e}")
                         continue
                 self._db.execute("COMMIT")
             except Exception:

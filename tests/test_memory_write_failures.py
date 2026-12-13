@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -55,7 +56,10 @@ def test_failed_background_media_reaches_her_next_prompt(
     mention_bot._failure_notices = FailureNotices()
     app_message.content = "look at this"
     mention_bot._message_carries_media = lambda message: True
-    failed_item = {"filename": "big.png", "error": "over the 10 MiB image limit"}
+    failed_item = {
+        "filename": "big api_key=sk-live-123",
+        "error": "over the 10 MiB image limit",
+    }
     mention_bot._extract_media = AsyncMock(
         side_effect=FAILED if raised else None, return_value=([], [failed_item])
     )
@@ -67,7 +71,7 @@ def test_failed_background_media_reaches_her_next_prompt(
         "The harness could not cache media from message 100000000000000004 "
         "(RuntimeError: disk full). No error reply was sent."
         if raised
-        else "The harness could not cache big.png from message 100000000000000004 "
+        else "The harness could not cache big api_key=[REDACTED] from message 100000000000000004 "
         "(over the 10 MiB image limit). No error reply was sent."
     )
     assert expected in _pending(mention_bot, 100000000000000003)
@@ -190,15 +194,19 @@ def test_a_failed_history_write_for_an_escaped_tool_reaches_her_next_prompt(
 
 
 @pytest.mark.parametrize(
-    "names,skipped",
+    "names,expected",
     [
-        (["no_response", "no_response"], "no_response"),
-        (["send_message", "no_response"], "no_response"),
-        (["no_response", "send_message"], "send_message"),
+        # The first call runs and records the same text, so the skipped call is the second time.
+        (
+            ["no_response", "no_response"],
+            _tool_notice("no_response") + " (this happened 2 times)",
+        ),
+        (["send_message", "no_response"], _tool_notice("no_response")),
+        (["no_response", "send_message"], _tool_notice("send_message")),
     ],
 )
 def test_a_failed_history_write_for_a_skipped_terminal_tool_reaches_her_next_prompt(
-    names, skipped
+    names, expected
 ):
     bot = _native_bot(
         {
@@ -213,7 +221,7 @@ def test_a_failed_history_write_for_a_skipped_terminal_tool_reaches_her_next_pro
     asyncio.run(
         DameCurieBot._dispatch_tool_calls(bot, message, "", native_tool_calls=raw)
     )
-    assert _pending(bot, 123).count(_tool_notice(skipped)) == 1
+    assert f"- {expected}\n" in _pending(bot, 123) + "\n"
 
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
@@ -269,10 +277,12 @@ def test_a_failed_image_history_write_keeps_the_image_result(monkeypatch):
 def test_a_failed_chess_record_reaches_her_next_prompt():
     owner = SimpleNamespace(memory=_FailingMemory(), _failure_notices=FailureNotices())
     message = SimpleNamespace(channel=SimpleNamespace(id=7))
-    asyncio.run(bot_tools._chess_record(owner, message, "chess move e4"))
+    asyncio.run(
+        bot_tools._chess_record(owner, message, "chess move e4 password=hunter2")
+    )
     assert (
         "The harness could not save this chess record to channel memory "
-        "(RuntimeError: disk full): chess move e4"
+        "(RuntimeError: disk full): chess move e4 password=[REDACTED]"
     ) in _pending(owner, 7)
 
 
@@ -305,15 +315,50 @@ def test_a_failed_web_result_row_is_not_reported_as_zero_new_rows(
 ):
     _stub_embed(monkeypatch)
 
-    def broken(vector):
-        raise ValueError("bad vector")
+    original = rag_memory._embedding_to_blob
+    calls = []
 
-    monkeypatch.setattr(rag_memory, "_embedding_to_blob", broken)
+    def broken_once(vector):
+        calls.append(vector)
+        if len(calls) == 1:
+            raise ValueError("bad vector")
+        return original(vector)
+
+    monkeypatch.setattr(rag_memory, "_embedding_to_blob", broken_once)
 
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))
-        results = [{"title": "Hit", "href": "https://example.com/a", "body": "Body."}]
-        with pytest.raises(RuntimeError, match="1 of 1 web results were not saved"):
+        results = [
+            {"title": "Bad", "href": "https://example.com/a", "body": "Body."},
+            {"title": "Good", "href": "https://example.com/b", "body": "Body."},
+        ]
+        with pytest.raises(
+            RuntimeError,
+            match="1 of 2 web results were not saved. First: ValueError: bad vector",
+        ):
             await mgr.store_web_results(query="news", results=results)
+        rows = mgr._db.execute(
+            "SELECT COUNT(*) AS c FROM vectors WHERE kind=?",
+            (rag_memory.WEB_RESULT_KIND,),
+        ).fetchone()
+        assert rows["c"] == 1
+
+    asyncio.run(run())
+
+
+def test_a_failed_web_result_transaction_rolls_back_and_raises(tmp_path, monkeypatch):
+    _stub_embed(monkeypatch)
+
+    async def run():
+        mgr = RAGMemoryManager(str(tmp_path))
+
+        def prune(**kwargs):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        mgr._prune_web_results_locked = prune
+        results = [{"title": "Hit", "href": "https://example.com/a", "body": "Body."}]
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            await mgr.store_web_results(query="news", results=results)
+        assert not mgr._db.in_transaction
 
     asyncio.run(run())

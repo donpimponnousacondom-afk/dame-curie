@@ -8252,7 +8252,7 @@ async def _chess_record(bot, message, text: str) -> None:
         # A failed memory write does not fail the tool. She sees the cause.
         failure = (
             f"The harness could not save this chess record to channel memory "
-            f"({describe_failure(e)}): {text[:200]}"
+            f"({describe_failure(e)}): {redact_sensitive_text(text)[:200]}"
         )
         logger.warning(failure)
         bot._failure_notices.record(str(message.channel.id), failure)

@@ -5127,7 +5127,7 @@ class DameCurieBot(commands.Bot):
                 for item in bg_media:
                     if item.get("error"):
                         failure = (
-                            f"The harness could not cache {item.get('filename') or 'media'} "
+                            f"The harness could not cache {redact_sensitive_text(str(item.get('filename') or 'media'))} "
                             f"from message {message.id} ({redact_sensitive_text(str(item['error']))}). "
                             "No error reply was sent."
                         )
