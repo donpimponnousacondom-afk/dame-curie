@@ -229,17 +229,22 @@ def test_job_final_delivery_failure_is_not_followed_by_finished_or_body(tmp_path
 def test_a_failed_job_is_marked_before_its_error_replies(tmp_path, private_store):
     """A cancel during a slow error reply cannot skip the failure notice."""
     bot, job, message, thread = background(tmp_path, [RuntimeError("synthetic generation failure")])
-    statuses = []
-    post = thread.send
+    replies = []
 
-    async def send(text):
-        statuses.append(job.status)
-        return await post(text)
+    def watch(target, name):
+        post = target.send
 
-    thread.send = send
+        async def send(text):
+            if text == PUBLIC_ERROR_TEXT:
+                replies.append((name, job.status))
+            return await post(text)
+
+        target.send = send
+
+    watch(message.channel, "channel")
+    watch(thread, "thread")
     asyncio.run(run_background_job(bot, job.id))
-    assert thread.sent[-1] == PUBLIC_ERROR_TEXT
-    assert statuses[-1] == "error"
+    assert replies == [("channel", "error"), ("thread", "error")]
     assert message.channel.sent == [PUBLIC_ERROR_TEXT]
     notices = bot._failure_notices.pending("222")[1]
     assert "Cause: RuntimeError: synthetic generation failure." in notices

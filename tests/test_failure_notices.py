@@ -319,7 +319,10 @@ def test_a_long_chain_keeps_every_exception():
             raise kind(f"level {index}") from error
         except kind as exc:
             error = exc
-    assert describe_failure(error).endswith("<- caused by ValueError: first")
+    assert describe_failure(error) == (
+        "TypeError: level 3 <- caused by RuntimeError: level 2 <- caused by OSError: level 1 "
+        "<- caused by KeyError: 'level 0' <- caused by ValueError: first"
+    )
 
 
 def test_an_acknowledgement_keeps_the_occurrences_that_came_later():
