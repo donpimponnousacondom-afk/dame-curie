@@ -4848,7 +4848,7 @@ class SendMessageTool(Tool):
         except discord.Forbidden:
             return "Error: missing permissions to send message"
         except Exception as e:
-            failure = tool_failure("tool.send_message", f"Error sending message: {e}", exception=e)
+            failure = tool_failure("tool.send_message", f"Error sending message: {describe_failure(e)}", exception=e)
             if sent_any:
                 # Only the confirmed chunks were delivered.
                 return stopped(e)

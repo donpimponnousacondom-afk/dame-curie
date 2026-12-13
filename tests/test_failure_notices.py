@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import discord
 
+import bot_tools
 from autonomy import AutonomyEngine, _action_feedback_line
 from bot import DameCurieBot
 from error_reporting import (
@@ -472,6 +473,43 @@ def test_a_failed_automatic_web_search_is_not_an_empty_search(
     assert {
         "role": "system",
         "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed (Error: rate limited). "
+        "No search results were retrieved.",
+    } in _sent_messages(bot)
+
+
+def test_a_failed_automatic_web_search_keeps_the_chain_after_a_redacted_header(
+    foreground_bot, measured_call, monkeypatch
+):
+    bot = foreground_bot
+    search = bot_tools.WebSearchTool(bot)
+
+    class Search:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def text(self, *args, **kwargs):
+            try:
+                raise TimeoutError
+            except TimeoutError as timeout:
+                raise RuntimeError("Authorization: Bearer sk-live-123") from timeout
+
+    monkeypatch.setattr(bot_tools, "_DDGS_AVAILABLE", True)
+    monkeypatch.setattr(bot_tools, "_DDGS", Search)
+    bot.tools = {"web_search": search}
+    monkeypatch.setattr(
+        DameCurieBot, "_needs_up_to_date_info", staticmethod(lambda content: True)
+    )
+    monkeypatch.setattr(
+        DameCurieBot, "_extract_search_query", staticmethod(lambda content: "news")
+    )
+    bot._generate_response = AsyncMock(
+        return_value=ProviderResult("ok", metrics=measured_call)
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert {
+        "role": "system",
+        "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed (Error searching: "
+        "RuntimeError: Authorization: [REDACTED] <- caused by TimeoutError (no message)). "
         "No search results were retrieved.",
     } in _sent_messages(bot)
 

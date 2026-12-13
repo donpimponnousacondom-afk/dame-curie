@@ -11823,7 +11823,9 @@ class DameCurieBot(commands.Bot):
                         elif search_res:
                             # The existing error check routes the result here, not
                             # into the results, so a failed search is not mistaken for none.
-                            reason = " ".join(redact_sensitive_text(str(search_res)).split())
+                            # WebSearchTool redacts its error text. A second pass would let
+                            # the header pattern remove the "caused by" chain.
+                            reason = " ".join(str(search_res).split())
                             failure = (
                                 f"Automatic web search failed ({reason}). "
                                 "No search results were retrieved."

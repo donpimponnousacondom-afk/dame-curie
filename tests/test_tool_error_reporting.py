@@ -311,6 +311,15 @@ def test_a_chunk_without_a_discord_message_is_not_counted_as_delivered(incidents
     ) in bot._failure_notices.pending("10")[1]
 
 
+def test_a_first_chunk_timeout_names_its_type(incidents):
+    tool = bot_tools.SendMessageTool(tool_bot())
+    message = message_in()
+    message.channel.send = AsyncMock(side_effect=TimeoutError())
+    result = asyncio.run(tool.execute(message, content="hello", reply=False))
+    assert isinstance(result, ToolFailure)
+    assert result == "Error sending message: TimeoutError (no message)"
+
+
 def test_shell_timeout_keeps_full_spooled_diagnostics(incidents, monkeypatch):
     tool = bot_tools.ShellTool(tool_bot())
     tool._terminate_shell_process = AsyncMock()
