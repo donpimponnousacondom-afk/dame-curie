@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "docker/check_embeddings.py"
 EMBEDDING_SETTINGS = (
     "ENABLE_RAG",
-    "DAME_CURIE_EMBED_MODE",
     "DAME_CURIE_EMBED_BASE_URL",
     "EMBED_BASE_URL",
     "DAME_CURIE_EMBED_MODEL",
@@ -161,11 +160,10 @@ def test_readiness_main_skips_http_for_explicit_disabled_rag(
     transport.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["local", "external"])
 @pytest.mark.parametrize("setting", ["DAME_CURIE_EMBED_BASE_URL", "DAME_CURIE_EMBED_MODEL"])
 @pytest.mark.parametrize("value", [None, ""])
 def test_readiness_main_requires_an_explicit_external_endpoint(
-    tmp_path, monkeypatch, capsys, mode, setting, value
+    tmp_path, monkeypatch, capsys, setting, value
 ):
     settings = {"ENABLE_RAG": "true", "DAME_CURIE_EMBED_BASE_URL": "http://configured.invalid", "DAME_CURIE_EMBED_MODEL": "configured-model"}
     if value is None:
@@ -173,7 +171,6 @@ def test_readiness_main_requires_an_explicit_external_endpoint(
     else:
         settings[setting] = value
     isolate_readiness(monkeypatch, tmp_path, settings)
-    monkeypatch.setenv("DAME_CURIE_EMBED_MODE", mode)
     monkeypatch.delenv("EMBED_MODEL", raising=False)
     if value == "":
         monkeypatch.setenv(setting.removeprefix("DAME_CURIE_"), "configured-alias")
@@ -193,7 +190,6 @@ def test_readiness_cli_never_echoes_a_rejected_credential(
 ):
     """A header value urllib rejects still carries the credential in its own message."""
     isolate_readiness(monkeypatch, tmp_path, {"ENABLE_RAG": "true"})
-    monkeypatch.setenv("DAME_CURIE_EMBED_MODE", "local")
     monkeypatch.setenv("DAME_CURIE_EMBED_BASE_URL", "http://127.0.0.1:1/embed")
     monkeypatch.setenv("DAME_CURIE_EMBED_API_KEY", "synthetic-secret\nX-Forged: 1")
     with pytest.raises(SystemExit) as exit_info:
@@ -207,7 +203,6 @@ def test_readiness_cli_never_echoes_a_rejected_credential(
 
 def test_readiness_cli_keeps_unexpected_errors_visible(tmp_path, monkeypatch):
     isolate_readiness(monkeypatch, tmp_path, {"ENABLE_RAG": "true"})
-    monkeypatch.setenv("DAME_CURIE_EMBED_MODE", "local")
     monkeypatch.setenv("DAME_CURIE_EMBED_BASE_URL", "http://127.0.0.1:1/embed")
     monkeypatch.setattr(
         "urllib.request.OpenerDirector.open", Mock(side_effect=RuntimeError("unexpected"))
@@ -317,7 +312,6 @@ def test_compose_entrypoint_gates_application_exec(embeddings_server, tmp_path, 
             **os.environ,
             "DAME_CURIE_ENV_FILE": str(env_file),
             "ENABLE_RAG": "false",
-            "DAME_CURIE_EMBED_MODE": "local",
         },
         capture_output=True,
         text=True,

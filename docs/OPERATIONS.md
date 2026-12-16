@@ -11,7 +11,7 @@ Canonical Dame Curie V2 on account `dame-curie`. Every command here reads or cha
 - Private root `/srv/dame-curie`: `deploy.env` (`APP_IMAGE`, `DAME_CURIE_EMBED_MODE`), `config/bot.env` (settings and secrets), `data/` (`dame-curie-rag.db`, `bot_control.json`), `sites/`, `shell/`, `smoke/`, `smoke-status/`, `publisher-status/` (the publisher writes it, the container reads it; create it before the first `up` with `sudo install -d -o dame-curie -g dame-curie -m 0700 /srv/dame-curie/publisher-status`). Directories are mode 0700; `bot.env` and `deploy.env` are mode 0600. Never print their contents.
 - Container mounts: `/state/data`, `/state/sites`, `/state/shell`, `/config` (read-only), `/smoke` (read-only), `/smoke-status`, `/publisher-status` (read-only). `HOME=/home/dame-curie` is a symlink to `/state/shell`; `/home/maxwell` points there too, for authored-path compatibility. Files outside these mounts vanish when the container is recreated.
 - She shows as "Red Queen" on Discord. `!version` reports the frozen `/app/build_provenance.json` of the running image. Compare it with the container label `org.opencontainers.image.revision`.
-- The staged Compose overlay (`docker/compose.staging.yaml`) makes `up`, `start` and `restart` no-ops. With `DAME_CURIE_EMBED_MODE=external`, `instance.py` adds `docker/compose.embeddings-external.yaml`, which keeps the local Ollama services out of the startup set.
+- The staged Compose overlay (`docker/compose.staging.yaml`) makes `up`, `start` and `restart` no-ops. There is no local embedding service (#71). `DAME_CURIE_EMBED_MODE` in `deploy.env` is `external` or absent; `instance.py` refuses another value.
 
 ## Deploy
 
@@ -63,13 +63,13 @@ $S health
 
 ## Embedding model and recall cut-offs
 
-`bot.env` selects the embedding model. A value in `bot.env` wins over the Compose default. The settings are:
+`bot.env` selects the embedding model. Compose sets no embedding value. The settings are:
 
 - `DAME_CURIE_EMBED_BASE_URL`, `DAME_CURIE_EMBED_MODEL`, `DAME_CURIE_EMBED_API_KEY` and `DAME_CURIE_EMBED_DIM` (vector length).
 - `DAME_CURIE_EMBED_REQUEST_DIMENSIONS`: the `dimensions` request field. Blank sends no field. A value must equal `DAME_CURIE_EMBED_DIM`, or the readiness gate (`docker/check_embeddings.py`) and the bot stop with that cause.
 - `DAME_CURIE_RAG_FACT_MIN_SIMILARITY`, `DAME_CURIE_RAG_MESSAGE_MIN_SIMILARITY`, `DAME_CURIE_RAG_WEB_MIN_SIMILARITY` and `DAME_CURIE_RAG_NEGATIVE_SIMILARITY`: the recall cut-offs. Each model has its own score range. Blank keeps the `qwen3-embedding:0.6b` values: 0.35, 0.40, 0.40 and 0.85. A value outside 0 to 1 stops startup.
 
-Live state since 2 November 2026: OpenAI `text-embedding-3-large` at 1536, cut-offs 0.15, 0.29, 0.21 and 0.74, and `DAME_CURIE_EMBED_MODE=external` in `deploy.env`. The local Ollama container is stopped, not removed; [TODO.md](../TODO.md) has the removal item and the steps to plug it back in.
+Live state since 2 November 2026: OpenAI `text-embedding-3-large` at 1536, cut-offs 0.15, 0.29, 0.21 and 0.74, and `DAME_CURIE_EMBED_MODE=external` in `deploy.env`. The local Ollama containers, image and model volume were deleted on 16 December 2026.
 
 A model change does not delete memory. The stored text stays. Each vector carries the identity of its model (`embedding_backend`), and search reads only the vectors of the configured model. To change the model:
 

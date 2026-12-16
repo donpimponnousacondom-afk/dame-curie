@@ -23,7 +23,6 @@ data/
 logs/
 *.log
 run.sh
-ollama-models/
 *.gguf
 *.bin
 

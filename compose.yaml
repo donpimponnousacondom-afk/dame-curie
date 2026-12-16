@@ -8,98 +8,7 @@ x-host-timezone: &host-timezone
   bind:
     create_host_path: false
 
-# Local Ollama is unplugged since 2 November 2026 (DAME_CURIE_EMBED_MODE=external). Removal: TODO.md.
-x-ollama: &ollama
-  image: ollama/ollama:0.40.13@sha256:b2f0122c476bc9fe7ce679d8bb4bd555351e25e2554eefb156f61cb0a89cf429
-  init: true
-  user: "0:0"
-  read_only: true
-  security_opt:
-    - no-new-privileges:true
-  cap_drop:
-    - ALL
-  volumes:
-    - *host-timezone
-    - type: volume
-      source: ollama-models
-      target: /root/.ollama
-  tmpfs:
-    - /tmp:rw,nosuid,nodev,size=256m,mode=1777
-  pids_limit: 256
-  logging:
-    driver: local
-    options:
-      max-size: "10m"
-      max-file: "3"
-
 services:
-  ollama-pull:
-    <<: *ollama
-    restart: "no"
-    environment:
-      TZ: ":/etc/dame-curie-localtime"
-      OLLAMA_HOST: 127.0.0.1:11434
-      # "1" stops the calls to ollama.com that Ollama 0.40 makes (see the
-      # ollama service below). A pull with this "1" works (measured on
-      # 2 November 2026: pull and show passed, 0 warnings).
-      OLLAMA_NO_CLOUD: "1"
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        ollama serve >/tmp/ollama-pull.log 2>&1 &
-        server=$$!
-        trap 'kill "$$server" 2>/dev/null || true; wait "$$server" 2>/dev/null || true' EXIT
-        remaining=60
-        until ollama list >/dev/null 2>&1; do
-          kill -0 "$$server"
-          remaining=$$((remaining - 1))
-          test "$$remaining" -gt 0
-          sleep 1
-        done
-        if ! ollama show qwen3-embedding:0.6b >/dev/null 2>&1; then
-          ollama pull qwen3-embedding:0.6b
-        fi
-    mem_limit: 1g
-    cpus: 2
-    networks:
-      - model-download
-
-  ollama:
-    <<: *ollama
-    restart: unless-stopped
-    environment:
-      TZ: ":/etc/dame-curie-localtime"
-      OLLAMA_HOST: 0.0.0.0:11434
-      OLLAMA_KEEP_ALIVE: "-1"
-      OLLAMA_MAX_LOADED_MODELS: "1"
-      # Ollama 0.33.3 loaded qwen3-embedding:0.6b with one slot
-      # (n_slots = 1) when this value was "2" (measured on 1 November 2026).
-      # Ollama 0.40.13 also logs n_slots = 1 with this value "1".
-      # rag_memory.py keeps at most one background embedding request in
-      # flight. In one measurement Ollama served a waiting query before the
-      # next background piece, so the query waited for one piece only.
-      OLLAMA_NUM_PARALLEL: "1"
-      # Ollama 0.40 calls ollama.com for a cloud model cache and model
-      # recommendations. This network has no internet, so each call failed
-      # with a warning in the log. "1" stops the calls. Measured on
-      # 2 November 2026: 0 warnings; 1.11 GiB instead of 1.23 GiB of RAM
-      # after 30 embeddings.
-      OLLAMA_NO_CLOUD: "1"
-    command: ["serve"]
-    mem_limit: 6g
-    cpus: 12
-    healthcheck:
-      test: ["CMD", "ollama", "show", "qwen3-embedding:0.6b"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 20s
-    depends_on:
-      ollama-pull:
-        condition: service_completed_successfully
-    networks:
-      - embeddings
-
   bot:
     image: ${APP_IMAGE:?Set a versioned APP_IMAGE in deploy.env}
     init: true
@@ -112,9 +21,6 @@ services:
       - -ec
       - python /opt/dame-curie/check_embeddings.py && exec "$$@"
       - --
-    depends_on:
-      ollama:
-        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -131,14 +37,6 @@ services:
       DAME_CURIE_ENV_FILE: /config/bot.env
       DAME_CURIE_CONTAINER_MODE: "true"
       DAME_CURIE_INSTANCE_ID: ${INSTANCE_ID}
-      # The local embedding deployment: its mode, plus the URL of this
-      # project's own Ollama. config.py reads the URL and check_embeddings.py
-      # reads both. A different URL in bot.env wins over this one, as it does
-      # for the application; the mode is deployment metadata and is deliberately
-      # not taken from bot.env. The external overlay switches the mode and
-      # clears the URL.
-      DAME_CURIE_EMBED_MODE: local
-      DAME_CURIE_EMBED_BASE_URL: http://ollama:11434
       # Smoke harness (smoke_protocol.py). The smoke and smoke-status host
       # directories and config.json are required; instance.py refuses to start
       # without the directories. config.json "enabled": false keeps the worker off.
@@ -204,13 +102,6 @@ services:
         max-file: "3"
     networks:
       - outbound
-      - embeddings
 
 networks:
   outbound:
-  embeddings:
-    internal: true
-  model-download:
-
-volumes:
-  ollama-models:

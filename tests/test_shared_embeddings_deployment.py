@@ -1,4 +1,4 @@
-"""Shared/external embedding deployment selection; synthetic source checks only."""
+"""Deployment without a local embedding service; synthetic source checks only."""
 
 import importlib.util
 from pathlib import Path
@@ -45,15 +45,6 @@ def load_compose(path: Path) -> dict:
     return yaml.load(path.read_text(), Loader=Loader)
 
 
-def fake_instance(embed_mode: str, staging: str):
-    """An instance stub whose selection is read from the deployment environment."""
-    app = ops.Instance.__new__(ops.Instance)
-    app.name = "dame-curie"
-    app.project = "dame-curie"
-    app.env = {"DAME_CURIE_STAGING": staging, "DAME_CURIE_EMBED_MODE": embed_mode}
-    return app
-
-
 def deploy_text(*extra: str) -> str:
     """The required private deployment settings plus optional ones."""
     return "\n".join(
@@ -67,117 +58,82 @@ def deploy_text(*extra: str) -> str:
     )
 
 
-def test_local_deployment_keeps_its_own_ollama_and_static_defaults():
-    bot = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["bot"]
-    assert bot["environment"]["DAME_CURIE_EMBED_MODE"] == "local"
-    assert bot["environment"]["DAME_CURIE_EMBED_BASE_URL"] == "http://ollama:11434"
-    assert bot["depends_on"] == {"ollama": {"condition": "service_healthy"}}
+def bot_container(*config_files: str) -> dict:
+    """A bot container whose label names these Compose files of this checkout."""
+    return {
+        "Id": "bot",
+        "Name": "/dame-curie-bot",
+        "Config": {
+            "Labels": {
+                "com.docker.compose.project": "dame-curie",
+                "com.docker.compose.service": "bot",
+                "com.docker.compose.project.config_files": ",".join(
+                    str(ROOT / path) for path in config_files
+                ),
+            }
+        },
+        "State": {"Running": False},
+    }
 
 
-def test_external_overlay_drops_local_embedding_services_without_touching_the_base():
-    services = load_compose(OVERLAY)["services"]
-    environment = services["bot"]["environment"]
-    assert services["bot"]["depends_on"].tag == "!reset"
-    assert environment["DAME_CURIE_EMBED_MODE"] == "external"
-    assert environment["DAME_CURIE_EMBED_BASE_URL"].tag == "!reset"
-    for name in ("ollama", "ollama-pull"):
-        profiles = services[name]["profiles"]
-        assert profiles.tag == "!override"
-        assert profiles.value == ["local-embeddings"]
-
-
-def test_compose_file_selection_is_derived_from_the_deployment_mode():
-    assert [path.name for path in ops.compose_files(False, "local")] == ["compose.yaml"]
-    assert [path.name for path in ops.compose_files(True, "local")] == [
-        "compose.yaml",
-        "compose.staging.yaml",
-    ]
-    assert [path.name for path in ops.compose_files(False, "external")] == [
-        "compose.yaml",
-        "compose.embeddings-external.yaml",
-    ]
-    assert [path.name for path in ops.compose_files(True, "external")] == [
-        "compose.yaml",
-        "compose.staging.yaml",
-        "compose.embeddings-external.yaml",
-    ]
-
-
-def test_external_mode_adds_only_the_overlay_to_the_compose_command(monkeypatch):
+def test_external_mode_starts_the_bot_with_the_base_file_only(monkeypatch):
     recorded = []
     monkeypatch.setattr(
         ops.subprocess,
         "run",
-        lambda command, **kwargs: recorded.append(command)
-        or SimpleNamespace(returncode=0),
+        lambda command, **kwargs: recorded.append(command) or SimpleNamespace(returncode=0),
     )
-    fake_instance("external", "false").compose("up", "-d", "bot")
-    fake_instance("local", "false").compose("up", "-d", "bot")
-    assert [value for value in recorded[0] if value.endswith(".yaml")] == [
-        str(ROOT / "compose.yaml"),
-        str(OVERLAY),
-    ]
-    assert [value for value in recorded[1] if value.endswith(".yaml")] == [
-        str(ROOT / "compose.yaml")
-    ]
+    app = ops.Instance.__new__(ops.Instance)
+    app.project = "dame-curie"
+    app.env = {"DAME_CURIE_STAGING": "false", "DAME_CURIE_EMBED_MODE": "external"}
+    app.compose("up", "-d", "bot")
+    assert [value for value in recorded[0] if value.endswith(".yaml")] == [str(ROOT / "compose.yaml")]
 
 
-def test_deploy_env_accepts_only_the_documented_embed_modes():
+def test_deploy_env_accepts_external_or_no_embed_mode():
     assert "DAME_CURIE_EMBED_MODE" not in ops.parse_settings(deploy_text())
-    assert (
-        ops.parse_settings(deploy_text("DAME_CURIE_EMBED_MODE=external"))[
-            "DAME_CURIE_EMBED_MODE"
-        ]
-        == "external"
-    )
-    with pytest.raises(ValueError, match="local or external"):
-        ops.parse_settings(deploy_text("DAME_CURIE_EMBED_MODE=shared"))
+    settings = ops.parse_settings(deploy_text("DAME_CURIE_EMBED_MODE=external"))
+    assert settings["DAME_CURIE_EMBED_MODE"] == "external"
 
 
-def test_ownership_still_accepts_the_canonical_file_lists():
-    """Both file lists the wrapper produced before this change stay valid."""
-    for staging in (False, True):
-        labels = {
-            "com.docker.compose.project": "dame-curie",
-            "com.docker.compose.service": "bot",
-            "com.docker.compose.project.config_files": ",".join(
-                str(path) for path in ops.compose_files(staging, "local")
-            ),
-        }
-        item = {
-            "Id": "bot",
-            "Name": "/dame-curie-bot",
-            "Config": {"Labels": labels},
-            "State": {"Running": False},
-        }
-        assert ops.select_owned([item], "dame-curie", "dame-curie") == [item]
+@pytest.mark.parametrize("mode", ["local", "shared"])
+def test_deploy_env_refuses_another_embed_mode_with_the_cause(mode):
+    with pytest.raises(ValueError, match="the local embedding service was removed"):
+        ops.parse_settings(deploy_text(f"DAME_CURIE_EMBED_MODE={mode}"))
 
 
-def test_ownership_accepts_every_selected_file_list_and_rejects_other_checkouts():
-    labels = {
-        "com.docker.compose.project": "dame-curie",
-        "com.docker.compose.service": "bot",
-        "com.docker.compose.project.config_files": ",".join(
-            str(path) for path in ops.compose_files(True, "external")
+@pytest.mark.parametrize(
+    "config_files",
+    [
+        ("compose.yaml",),
+        ("compose.yaml", "docker/compose.staging.yaml"),
+        # The label of a container that release 4434497 or an older one started.
+        ("compose.yaml", "docker/compose.embeddings-external.yaml"),
+        (
+            "compose.yaml",
+            "docker/compose.staging.yaml",
+            "docker/compose.embeddings-external.yaml",
         ),
-    }
-    owned = {
-        "Id": "bot",
-        "Name": "/dame-curie-bot",
-        "Config": {"Labels": labels},
-        "State": {"Running": False},
-    }
-    assert ops.select_owned([owned], "dame-curie", "dame-curie") == [owned]
-    foreign = {
-        **owned,
-        "Config": {
-            "Labels": {
-                **labels,
-                "com.docker.compose.project.config_files": str(
-                    ROOT / "docker" / "compose.embeddings-external.yaml"
-                ),
-            }
-        },
-    }
+    ],
+)
+def test_ownership_accepts_the_current_and_the_previous_file_lists(config_files):
+    item = bot_container(*config_files)
+    assert ops.select_owned([item], "dame-curie", "dame-curie") == [item]
+
+
+def test_ownership_refuses_the_overlay_without_the_base_file():
     with pytest.raises(ValueError, match="another checkout"):
-        ops.select_owned([foreign], "dame-curie", "dame-curie")
+        ops.select_owned(
+            [bot_container("docker/compose.embeddings-external.yaml")], "dame-curie", "dame-curie"
+        )
+
+
+def test_the_previous_release_keeps_its_overlay_for_a_rollback():
+    """rollback.sh restores the old compose.yaml and instance.py, but not this file."""
+    services = load_compose(OVERLAY)["services"]
+    assert services["bot"]["depends_on"].tag == "!reset"
+    assert services["bot"]["environment"]["DAME_CURIE_EMBED_MODE"] == "external"
+    assert services["bot"]["environment"]["DAME_CURIE_EMBED_BASE_URL"].tag == "!reset"
+    for name in ("ollama", "ollama-pull"):
+        assert services[name]["profiles"].tag == "!override"
+        assert services[name]["profiles"].value == ["local-embeddings"]

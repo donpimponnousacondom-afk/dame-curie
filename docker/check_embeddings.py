@@ -8,8 +8,8 @@ resolved endpoint or response contents.
 
 The effective endpoint, model, dimension and auth resolve the way config.py
 resolves them for the bot -- dotenv file over process environment. Endpoint and
-model require explicit configuration. Local and external deployments resolve
-identically and send no unconfigured optional inference fields.
+model require explicit configuration. The probe sends no unconfigured optional
+inference fields.
 
 The endpoint-form and response-shape rules deliberately mirror
 rag_memory._embed_endpoint and its Ollama/OpenAI response parsing. They are
