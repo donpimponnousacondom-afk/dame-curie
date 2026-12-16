@@ -25,8 +25,8 @@ OPTIONAL_SETTINGS = {"DAME_CURIE_STAGING", "DAME_CURIE_EMBED_MODE"}
 RETIRED_SETTINGS = {"WEB_IMAGE", "WEB_PORT"}
 BASE_COMPOSE = Path("compose.yaml")
 STAGING_OVERLAY = Path("docker/compose.staging.yaml")
-EXTERNAL_EMBED_OVERLAY = Path("docker/compose.embeddings-external.yaml")
-EMBED_MODES = {"local", "external"}
+# Releases up to 4434497 started the bot with this overlay. The label of their container names it.
+PREVIOUS_EMBED_OVERLAY = Path("docker/compose.embeddings-external.yaml")
 SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,28}[a-z0-9])?")
 INSTANCE = re.compile(rf"dame-curie(?:-{SLUG.pattern})?")
 IMAGE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:@-]*")
@@ -59,26 +59,24 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
 '''
 
 
-def compose_files(staging: bool, embed_mode: str) -> list[Path]:
-    """Select the exact Compose files for one staging/embedding configuration."""
+def compose_files(staging: bool) -> list[Path]:
+    """Select the exact Compose files for one staging configuration."""
     files = [CHECKOUT / BASE_COMPOSE]
     if staging:
         files.append(CHECKOUT / STAGING_OVERLAY)
-    if embed_mode == "external":
-        files.append(CHECKOUT / EXTERNAL_EMBED_OVERLAY)
     return files
 
 
 def owned_config_files() -> set[str]:
-    """Config-file labels this checkout can produce, for every supported mode.
+    """Config-file labels of this checkout: the current lists and those of the previous release.
 
     Docker records the file list it was actually given, so accepting only these
     derived permutations keeps provenance complete without hand-copied paths.
     """
     return {
-        ",".join(str(path) for path in compose_files(staging, embed_mode))
+        ",".join(str(path) for path in (*compose_files(staging), *previous))
         for staging in (True, False)
-        for embed_mode in sorted(EMBED_MODES)
+        for previous in ((), (CHECKOUT / PREVIOUS_EMBED_OVERLAY,))
     }
 
 
@@ -109,8 +107,11 @@ def parse_settings(text: str) -> dict[str, str]:
             del values[key]
     if values.get("DAME_CURIE_STAGING", "true") not in {"true", "false"}:
         raise ValueError("DAME_CURIE_STAGING must be true or false")
-    if values.get("DAME_CURIE_EMBED_MODE", "local") not in EMBED_MODES:
-        raise ValueError("DAME_CURIE_EMBED_MODE must be local or external")
+    if values.get("DAME_CURIE_EMBED_MODE", "external") != "external":
+        raise ValueError(
+            "DAME_CURIE_EMBED_MODE must be external or absent: the local embedding service was "
+            "removed, and bot.env names the embedding endpoint"
+        )
     return values
 
 
@@ -209,15 +210,10 @@ class Instance:
         """Whether the staged no-start overlay participates in this deployment."""
         return self.env.get("DAME_CURIE_STAGING", "true") == "true"
 
-    @property
-    def embed_mode(self) -> str:
-        """Selected embedding deployment: this project's own Ollama, or an external endpoint."""
-        return self.env.get("DAME_CURIE_EMBED_MODE", "local")
-
     def compose(self, *args: str, log_format: str = "auto", no_keys: bool = False) -> None:
         command = ["docker", "compose", "--project-name", self.project,
                    "--project-directory", str(CHECKOUT), "--env-file", "/dev/null"]
-        for path in compose_files(self.staging_enabled, self.embed_mode):
+        for path in compose_files(self.staging_enabled):
             command.extend(["-f", str(path)])
         command.extend(args)
         if args[0] == "logs":
@@ -262,7 +258,7 @@ def select_owned(containers: list[dict], name: str, project: str) -> list[dict]:
         if compose:
             if labels.get("dame-curie.instance", name) != name:
                 raise ValueError("conflicting instance ownership labels")
-            if labels.get("com.docker.compose.service") not in {"bot", "api", "web", "ollama", "ollama-pull"}:
+            if labels.get("com.docker.compose.service") not in {"bot", "api", "web"}:
                 raise ValueError("unexpected service in instance project")
             if labels.get("com.docker.compose.project.config_files") not in config_files:
                 raise ValueError("Compose container belongs to another checkout")
@@ -274,7 +270,7 @@ def select_owned(containers: list[dict], name: str, project: str) -> list[dict]:
 
 def writer_order(item: dict) -> int:
     labels = item["Config"].get("Labels") or {}
-    return {"bot": 0, "api": 1, "web": 3, "ollama": 4, "ollama-pull": 4}.get(labels.get("com.docker.compose.service"), 2)
+    return {"bot": 0, "api": 1, "web": 3}.get(labels.get("com.docker.compose.service"), 2)
 
 
 def stop_running(instance: Instance, containers: list[dict]) -> None:

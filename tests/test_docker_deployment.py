@@ -37,7 +37,7 @@ def test_bot_uses_whole_private_state():
 
 def test_core_services_use_the_host_timezone_file_without_a_fixed_offset():
     services = deployment()["services"]
-    assert set(services) == {"bot", "ollama", "ollama-pull"}
+    assert set(services) == {"bot"}
     for service in services.values():
         mounts = {item["target"]: item for item in service["volumes"]}
         assert mounts["/etc/dame-curie-localtime"] == {
@@ -142,64 +142,29 @@ def test_bot_template_keeps_operational_paths_consistent():
     assert settings["DISCORD_TOKEN"] == ""
     assert settings["OPENAI_API_KEY"] == ""
     assert settings["ENABLE_RAG"] == "false"
-    assert settings["DAME_CURIE_EMBED_BASE_URL"] == "http://ollama:11434"
-    assert settings["DAME_CURIE_EMBED_MODEL"] == "qwen3-embedding:0.6b"
-    assert settings["DAME_CURIE_EMBED_DIM"] == "1024"
+    assert settings["DAME_CURIE_EMBED_BASE_URL"] == "https://api.openai.com/v1"
+    assert settings["DAME_CURIE_EMBED_MODEL"] == "text-embedding-3-large"
+    assert settings["DAME_CURIE_EMBED_DIM"] == "1536"
+    assert settings["DAME_CURIE_EMBED_REQUEST_DIMENSIONS"] == "1536"
     assert settings["DAME_CURIE_EMBED_API_KEY"] == ""
 
 
-def test_ollama_is_private_and_has_persistent_per_project_models():
+def test_compose_has_no_local_embedding_service():
     config = deployment()
-    services = config["services"]
-    assert config["networks"]["embeddings"]["internal"] is True
-    assert services["ollama"]["networks"] == ["embeddings"]
-    assert services["ollama-pull"]["networks"] == ["model-download"]
-    assert "model-download" not in services["ollama"]["networks"]
-    assert config["volumes"]["ollama-models"] is None
-    for name in ("ollama", "ollama-pull"):
-        service = services[name]
-        assert service["image"] == (
-            "ollama/ollama:0.40.13@sha256:"
-            "b2f0122c476bc9fe7ce679d8bb4bd555351e25e2554eefb156f61cb0a89cf429"
-        )
-        # Ollama 0.40 calls ollama.com unless this is "1" (2 November 2026).
-        assert service["environment"]["OLLAMA_NO_CLOUD"] == "1"
-        assert "ports" not in service
-        assert "env_file" not in service
-        assert all(
-            "KEY" not in key and "TOKEN" not in key for key in service["environment"]
-        )
-        assert service["volumes"] == [
-            deployment()["x-host-timezone"],
-            {"type": "volume", "source": "ollama-models", "target": "/root/.ollama"}
-        ]
-
-
-def test_pull_is_one_shot_and_runtime_waits_for_download_and_embedding():
-    services = deployment()["services"]
-    pull = services["ollama-pull"]
-    assert pull["restart"] == "no"
-    assert pull["environment"]["OLLAMA_HOST"] == "127.0.0.1:11434"
-    assert "ollama pull qwen3-embedding:0.6b" in pull["command"][0]
-    assert services["ollama"]["depends_on"] == {
-        "ollama-pull": {"condition": "service_completed_successfully"}
-    }
-    assert services["ollama"]["healthcheck"]["test"] == [
-        "CMD",
-        "ollama",
-        "show",
-        "qwen3-embedding:0.6b",
+    bot = config["services"]["bot"]
+    assert set(config["services"]) == {"bot"}
+    assert config["networks"] == {"outbound": None}
+    assert "volumes" not in config
+    assert bot["networks"] == ["outbound"]
+    assert "depends_on" not in bot
+    # bot.env is the only source of the embedding endpoint.
+    assert not [name for name in bot["environment"] if "EMBED" in name]
+    assert bot["entrypoint"] == [
+        "/bin/sh",
+        "-ec",
+        'python /opt/dame-curie/check_embeddings.py && exec "$$@"',
+        "--",
     ]
-    for name in ("bot",):
-        service = services[name]
-        assert service["depends_on"] == {"ollama": {"condition": "service_healthy"}}
-        assert service["entrypoint"] == [
-            "/bin/sh",
-            "-ec",
-            'python /opt/dame-curie/check_embeddings.py && exec "$$@"',
-            "--",
-        ]
-        assert "embeddings" in service["networks"]
 
 
 def test_image_contains_readiness_gate_and_explicit_build_provenance():

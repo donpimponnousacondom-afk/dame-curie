@@ -90,24 +90,18 @@ def test_inventory_ignores_other_instance_and_requires_labels():
         ops.select_owned([own], "dame-curie", "dame-curie")
 
 
-@pytest.mark.parametrize("service", ["ollama", "ollama-pull"])
-def test_inventory_accepts_owned_embedding_services(service):
-    own = container(service)
-    foreign = container(service, instance="other")
-    assert ops.select_owned([foreign, own], "dame-curie", "dame-curie") == [own]
-
-
-def test_inventory_rejects_unknown_compose_service():
+@pytest.mark.parametrize("service", ["unexpected", "ollama", "ollama-pull"])
+def test_inventory_rejects_unknown_compose_service(service):
     with pytest.raises(ValueError, match="unexpected service"):
-        ops.select_owned([container("unexpected")], "dame-curie", "dame-curie")
+        ops.select_owned([container(service)], "dame-curie", "dame-curie")
 
 
-def test_stop_quiesces_embedding_clients_before_server(tmp_path):
+def test_stop_quiesces_the_bot_first(tmp_path):
     app = instance(tmp_path)
-    app.inventory = Mock(return_value=[container("ollama"), container("bot"), container("api"), container("web"), container("ollama-pull", running=False)])
+    app.inventory = Mock(return_value=[container("web"), container("api", running=False), container("bot")])
     app.docker = Mock()
     ops.lifecycle(app, "stop")
-    assert [call.args[-1] for call in app.docker.call_args_list] == ["bot", "api", "web", "ollama"]
+    assert [call.args[-1] for call in app.docker.call_args_list] == ["bot", "web"]
 
 
 def test_inventory_rejects_foreign_checkout():
