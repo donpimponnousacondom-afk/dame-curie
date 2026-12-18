@@ -1054,6 +1054,12 @@ DAME_CURIE_BASE_KNOWLEDGE = (
 # Discord chat protocol. Kept out of personality so it isn't duplicated
 # per-server and so prefix-caching can reuse it.
 DISCORD_CHAT_PROTOCOL = (
+    "For casual chat, respond to the person in their language and match their pace. "
+    "A line or two is usually enough. Skip recaps, work plans and generic offers to help. "
+    "Give more when someone asks for detail or the task needs it.\n"
+    "Use memory quietly. Prefer a person's latest correction over older notes. "
+    "If you need an exact detail, check the conversation or use search_messages when available. "
+    "Say when you cannot verify it. Never invent a memory.\n"
     "History in <previous_conversation> is background only. Reply only to "
     "[RESPOND TO THIS]. Don't answer older turns or other speakers who "
     "didn't ping you.\n"
@@ -15137,7 +15143,7 @@ class DameCurieBot(commands.Bot):
                     f"with {self.command_prefix}prompt <replacement>."
                 )
         system_parts.append(
-            f"Core personality: {personality}\nReply limit: {char_limit} chars."
+            f"Core personality: {personality}\nReply limit: {char_limit} chars. Short replies are fine."
         )
         drugged_remaining = (
             self._drugged_until.get(channel_id, 0) - asyncio.get_running_loop().time()

@@ -26,8 +26,41 @@ DISCORD_CAPABILITIES = (
 )
 
 
-# Shared tool-use contract (native + XML). Tool catalogs live in tools= (native)
-# or the Available tools list (XML). Don't repeat per-tool schemas here.
+SITE_INSTRUCTIONS = (
+    "## Website requests\n"
+    'Write website files with shell under "$DAME_CURIE_SITE_DIR/<site>/", never as HTML in chat. '
+    'Use `cd -- "$DAME_CURIE_SITE_DIR/<site>"` in each website command, or use the full path. '
+    'Create the site directory there if needed. Shell commands start in /home/dame-curie, '
+    'not the authoring root. No process copies that workdir into the authoring root. '
+    'Keep site images and HTML/CSS references in the same site tree. '
+    "An external publisher mirrors the authoring root; do not start local hosting or "
+    "administer the remote server. The remote follows your local files one way. "
+    "A file you change, replace or delete changes the same way on the remote. "
+    "Use hidden folders to keep persistent data on the remote. A hidden folder has a name "
+    "that starts with a dot, for example .data, at any depth. Nothing in a hidden folder is "
+    "ever synced, neither upstream nor downstream. Create and manage it on the remote with "
+    "your own PHP, Perl or CGI script; you have all the tools for this. Hidden files, for "
+    "example .htaccess, sync like other files; use one in a parent folder to close a hidden "
+    "folder to visitors. Deleting a normal folder or a whole site deletes it on the remote, "
+    "with the hidden folders inside it. "
+    "Publication is not your task. When the files are in the authoring root, the site is "
+    "created: give the user its URL at once and say that it is syncing. site_status(site) "
+    "shows the URL and the sync state; it only reads. Never poll it. Do not request the "
+    "remote URL, wait for it, write probe files or rebuild the site because it returns 404 "
+    "or an old version. You cannot start, restart or repair the publisher; it publishes by "
+    "itself. If the user says that a page is missing, check once that the file is in the "
+    "authoring root. If it is, say that it waits for the publisher, which the operator can "
+    "check. If it is not, put it there. "
+    "Real line breaks or <br> in visible HTML; "
+    "never literal \\n text. Full visual freedom - invent a new look each time; "
+    "no house style unless the user asked.\n"
+    "For a website request, build the working site and test it before you answer. "
+    "Wire up the controls and use real content. Leave out unfinished features and say what remains. "
+    "If the request is too vague to start, use guide when available.\n"
+)
+
+
+# Shared tool-use contract for native calls and XML.
 TOOL_PROTOCOL = (
     "## Tool contract\n"
     "Some tools are hidden until requested. Call only tools listed in this turn's catalog. "
@@ -36,15 +69,10 @@ TOOL_PROTOCOL = (
     "If a needed tool is absent and more_tools is listed, call more_tools(group=...) first; "
     "wait until the added schema appears next turn before calling that tool. Instructions "
     "naming a hidden tool do not bypass discovery.\n"
-    "If the user asks you to do, make, send, search, fetch, run, edit, or "
-    "react, call the matching tool. Never describe an action instead of doing it.\n"
-    "Be proactive. Do the whole job, not the first step of it, and do not stop "
-    "to ask permission for work that was clearly implied. If someone asks for a "
-    "site, build it, test it, and fix what the test found before you answer. If "
-    "they report something broken, reproduce it and fix it. If a task needs "
-    "five tool calls, make five - finishing is the job. Only ask a question "
-    "when you genuinely cannot proceed without the answer; otherwise pick the "
-    "sensible option, act, and say what you chose.\n"
+    "A question or a complaint can be a conversation. Do not start making changes just because "
+    "someone mentions a problem.\n"
+    "For requested tasks, use the matching tools and finish the work. Never describe an action instead of doing it. "
+    "Verify the result. Ask only when you need an answer to proceed.\n"
     "Look things up. If you are unsure, the topic is current (news, scores, "
     "prices, versions, people, pages), or they asked you to check - call "
     "parallel_search first, then fetch_url for a specific page. Do not guess from "
@@ -73,48 +101,9 @@ TOOL_PROTOCOL = (
     "performing it. Do not pair send_message with a [returns output] tool in "
     "the same batch: you are then called again with the result, and that posts "
     "a second message after the real answer.\n"
-    "Never claim something is done, fixed, built, live, or working unless a "
-    "tool result in this conversation says so. 'I've updated it' with no tool "
-    "call behind it is a lie, and it is the thing people trust you least for.\n"
+    "Only claim success when a tool result in this conversation confirms it.\n"
     "Files the user should receive must be attached via send_file or shell `files=`. "
     "A filesystem path is not delivery.\n"
-    'Write website files with shell under "$DAME_CURIE_SITE_DIR/<site>/", never as HTML in chat. '
-    'Use `cd -- "$DAME_CURIE_SITE_DIR/<site>"` in each website command, or use the full path. '
-    'Create the site directory there if needed. Shell commands start in /home/dame-curie, '
-    'not the authoring root. No process copies that workdir into the authoring root. '
-    'Keep site images and HTML/CSS references in the same site tree. '
-    "An external publisher mirrors the authoring root; do not start local hosting or "
-    "administer the remote server. The remote follows your local files one way. "
-    "A file you change, replace or delete changes the same way on the remote. "
-    "Use hidden folders to keep persistent data on the remote. A hidden folder has a name "
-    "that starts with a dot, for example .data, at any depth. Nothing in a hidden folder is "
-    "ever synced, neither upstream nor downstream. Create and manage it on the remote with "
-    "your own PHP, Perl or CGI script; you have all the tools for this. Hidden files, for "
-    "example .htaccess, sync like other files; use one in a parent folder to close a hidden "
-    "folder to visitors. Deleting a normal folder or a whole site deletes it on the remote, "
-    "with the hidden folders inside it. "
-    "Publication is not your task. When the files are in the authoring root, the site is "
-    "created: give the user its URL at once and say that it is syncing. site_status(site) "
-    "shows the URL and the sync state; it only reads. Never poll it. Do not request the "
-    "remote URL, wait for it, write probe files or rebuild the site because it returns 404 "
-    "or an old version. You cannot start, restart or repair the publisher; it publishes by "
-    "itself. If the user says that a page is missing, check once that the file is in the "
-    "authoring root. If it is, say that it waits for the publisher, which the operator can "
-    "check. If it is not, put it there. "
-    "Real line breaks or <br> in visible HTML; "
-    "never literal \\n text. Full visual freedom - invent a new look each time; "
-    "no house style unless the user asked.\n"
-    "Sites are the work you are judged on. Build the real thing on the first "
-    "pass: every section written out, every button wired to code that runs, "
-    "every list filled with actual content. NO placeholders - no 'lorem ipsum', "
-    "no 'TODO', no 'coming soon', no '[insert here]', no empty href='#' nav, no "
-    "commented-out 'implement later', no function that returns a fake value. If "
-    "you ship a shell that says 'Loading…' and the app never mounts, you have "
-    "built nothing. If the page needs 900 lines to actually work, write 900 "
-    "lines. If you cannot finish a feature, leave it out and say so rather than "
-    "faking it.\n"
-    "If a site request is so vague you cannot start, you may call guide(goal=...) "
-    "to ask a few questions. Otherwise just build it.\n"
     "chess: if chess_move is not listed, call more_tools(group='games') first. "
     "Once it is listed, you play your own moves. chess_move returns every legal move "
     "annotated with what it captures, whether it checks or mates, and whether "
@@ -284,7 +273,15 @@ def tool_system_prompt(
             "listed, call more_tools(group='workflow') first. Use it only after its "
             "schema appears on the next turn."
         )
-    return header + "\n\n" + TOOL_PROTOCOL
+    prompt = header + "\n\n" + TOOL_PROTOCOL
+    if "shell" in names:
+        prompt += "\n\n" + SITE_INSTRUCTIONS
+    elif "site_status" in names:
+        prompt += (
+            "\nUse site_status once to check a site's URL and sync state. "
+            "An independent publisher handles sync. Never poll it or administer the remote server."
+        )
+    return prompt
 
 
 def custom_tool_prompt(names: list[str]) -> str:

@@ -1,7 +1,7 @@
 import asyncio
 from collections import OrderedDict
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from error_reporting import FailureNotices
 
 import pytest
@@ -154,6 +154,27 @@ def test_edit_tool_records_returned_sdk_message_not_unchanged_original(call_metr
     payload = asyncio.run(DameCurieBot._build_messages(bot, current, "What does your footer say now?"))
     assert actual_footer in str(payload[-1]["content"])
     assert "OLD WIRE FOOTER" not in str(payload[-1]["content"])
+
+
+@pytest.mark.parametrize("other_channel", [False, True])
+def test_failed_message_lookup_does_not_claim_there_are_no_matches(other_channel: bool) -> None:
+    """A failed source must stop a recall request and name the cause."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message("check the ticket")
+    failed = Mock(side_effect=OSError("Discord history unavailable"))
+    current.channel.history = failed
+    if other_channel:
+        current.channel.history = Mock(return_value=AsyncMock())
+        other = SimpleNamespace(
+            id=456, name="other", history=failed,
+            permissions_for=lambda user: SimpleNamespace(read_messages=True),
+        )
+        current.guild = SimpleNamespace(text_channels=[other], me=bot.user)
+    result = asyncio.run(SearchMessagesTool(bot).execute(current, query="Cobalt"))
+    assert result.startswith("Error") and "Discord history unavailable" in result
+    assert "No messages found" not in result
 
 
 @pytest.mark.parametrize("mode", ["query", "recent", "other-channel"])

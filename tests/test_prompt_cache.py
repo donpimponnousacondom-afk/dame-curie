@@ -154,6 +154,18 @@ def test_static_prefix_and_transcript_are_identical_across_turns():
     assert "reply_to" not in history
 
 
+def test_chat_guidance_keeps_the_operator_personality_and_reply_limit() -> None:
+    """Make brevity the chat default without changing the configured voice or length."""
+    bot = _bot(FakeMemory())
+    bot._control.update(base_personality="local voice", max_response_chars=3579)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "how's the day?"))
+    system = messages[0]["content"]
+    assert "Core personality: local voice" in system
+    assert "Reply limit: 3579 chars" in system
+    assert "A line or two" in system and "latest correction" in system
+    assert "when someone asks for detail" in system
+
+
 def test_volatile_block_sits_after_the_transcript():
     old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
     memory = FakeMemory(
