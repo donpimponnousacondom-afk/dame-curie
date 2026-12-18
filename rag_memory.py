@@ -486,19 +486,37 @@ class _RecallRows:
         self.rows: OrderedDict[int, _RecallRow] = OrderedDict()
         self.size = 0
         self.version = -1
+        self.shared: OrderedDict[tuple[str, ...], list[dict]] = OrderedDict()
+        self.shared_version = -1
         db.create_function("invalidate_recall", -1, self._discard)
         for event, keys in (
-            ("INSERT", "NEW.rowid"),
-            ("UPDATE", "OLD.rowid, NEW.rowid"),
-            ("DELETE", "OLD.rowid"),
+            ("INSERT", "NEW.kind='shared_context', NEW.rowid"),
+            ("UPDATE", "'shared_context' IN (OLD.kind, NEW.kind), OLD.rowid, NEW.rowid"),
+            ("DELETE", "OLD.kind='shared_context', OLD.rowid"),
         ):
             db.execute(
                 f"CREATE TEMP TRIGGER invalidate_recall_{event} AFTER {event} ON main.vectors "
                 f"BEGIN SELECT invalidate_recall({keys}); END"
             )
 
-    def _discard(self, *positions: int) -> None:
+        self.schema = db.execute("PRAGMA main.schema_version").fetchone()[0]
+        self.temp_schema = db.execute("PRAGMA temp.schema_version").fetchone()[0]
+        self.triggers = self._invalidation_triggers(db)
+
+    @staticmethod
+    def _invalidation_triggers(db: sqlite3.Connection) -> tuple[str, ...]:
+        """Resume reuse after unrelated schema changes only when all invalidation triggers still match."""
+        return tuple(
+            row[0] for row in db.execute(
+                "SELECT sql FROM sqlite_temp_schema WHERE type='trigger' "
+                "AND name GLOB 'invalidate_recall_*' ORDER BY name"
+            )
+        )
+
+    def _discard(self, shared: int, *positions: int) -> None:
         """A rollback can evict a valid entry. It can never leave an uncommitted entry in the cache."""
+        if shared:
+            self.shared.clear()
         for position in positions:
             previous = self.rows.pop(position, None)
             if previous is not None:
@@ -545,7 +563,7 @@ class _RecallRows:
                 if cached is None or cached.row["id"] != mid:
                     missing.append(position)
                     if cached is not None:
-                        self._discard(position)
+                        self._discard(False, position)
                 else:
                     self.rows.move_to_end(position)
                     found[position] = cached
@@ -560,6 +578,51 @@ class _RecallRows:
                 for row in batch:
                     found[row["rowid"]] = self._remember(row)
             return [found[key] for key, _ in positions]
+
+    def read_shared(
+        self, db: sqlite3.Connection, scopes: tuple[str, ...], limit: int | None,
+    ) -> list[dict]:
+        """Reuse decoded notes for recent speakers before any visibility checks or ranking."""
+        placeholders = ",".join("?" * len(scopes))
+        source = f"FROM vectors WHERE kind='shared_context' AND scope IN ({placeholders})"
+        sql = (
+            f"SELECT id, content, scope, importance, timestamp, metadata {source} "
+            "ORDER BY importance DESC, created_at DESC LIMIT ?"
+        )
+        params = (*scopes, -1 if limit is None else limit)
+        if limit is not None or db.in_transaction:
+            return [_decode_shared_note(row) for row in db.execute(sql, params).fetchall()]
+
+        with db:
+            db.execute("BEGIN")
+            # The first read pins the snapshot. Schema changes can remove the triggers.
+            schema = db.execute("PRAGMA main.schema_version").fetchone()[0]
+            temp_schema = db.execute("PRAGMA temp.schema_version").fetchone()[0]
+            if schema != self.schema or temp_schema != self.temp_schema:
+                self.shared.clear()
+                if self._invalidation_triggers(db) != self.triggers:
+                    return [_decode_shared_note(row) for row in db.execute(sql, params).fetchall()]
+                self.schema, self.temp_schema = schema, temp_schema
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            if version != self.shared_version:
+                self.shared.clear()
+                self.shared_version = version
+            if scopes in self.shared:
+                notes = self.shared.pop(scopes)
+                # REPLACE can delete a shared note without firing its DELETE trigger.
+                if db.execute("SELECT COUNT(*) " + source, scopes).fetchone()[0] == len(notes):
+                    self.shared[scopes] = notes
+                    return notes
+            rows = db.execute(sql, params).fetchall()
+        notes = [_decode_shared_note(row) for row in rows]
+        if len(rows) <= SHARED_NOTE_CACHE_ROWS and all(
+            len(value) <= SHARED_NOTE_CACHE_CHARS
+            for row in rows for value in row if isinstance(value, (str, bytes))
+        ):
+            while len(self.shared) >= 4 or sum(map(len, self.shared.values())) + len(notes) > SHARED_NOTE_CACHE_ROWS:
+                self.shared.popitem(last=False)
+            self.shared[scopes] = notes
+        return notes
 
 
 _COSINE_BATCH_ROWS = 128
@@ -728,6 +791,22 @@ def _shared_metadata(raw: str) -> dict:
     if "tags" in meta:
         meta["tags"] = shared_note_tags(meta["tags"])
     return meta
+
+
+def _decode_shared_note(row: sqlite3.Row) -> dict:
+    """Keep metadata overrides and errors identical for limited and full reads."""
+    note_id, content, scope, importance, timestamp, metadata = row
+    entry = {
+        "id": note_id, "content": content, "scope": scope,
+        "importance": importance, "timestamp": timestamp,
+    }
+    try:
+        raw = metadata or "{}"
+        parse = _shared_metadata if len(raw) <= SHARED_NOTE_CACHE_CHARS else _shared_metadata.__wrapped__
+        entry.update(parse(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"shared fact {note_id} metadata: {type(exc).__name__}: {exc}") from exc
+    return entry
 
 
 def _detect_source(message: dict) -> str:
@@ -3160,28 +3239,9 @@ class RAGMemoryManager:
         if is_dm and user_id:
             scopes.append(f"dm:{user_id}")
 
-        placeholders = ",".join("?" * len(scopes))
-        rows = self._db.execute(
-            f"SELECT id, content, scope, importance, timestamp, metadata FROM vectors WHERE kind='shared_context' AND scope IN ({placeholders}) ORDER BY importance DESC, created_at DESC LIMIT ?",
-            (*scopes, -1 if query is not None else max_items * 2),
-        ).fetchall()
-
-        result = []
-        for row in rows:
-            entry = {
-                "id": row["id"],
-                "content": row["content"],
-                "scope": row["scope"],
-                "importance": row["importance"],
-                "timestamp": row["timestamp"],
-            }
-            try:
-                raw = row["metadata"] or "{}"
-                parse = _shared_metadata if len(raw) <= SHARED_NOTE_CACHE_CHARS else _shared_metadata.__wrapped__
-                entry.update(parse(raw))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"shared fact {row['id']} metadata: {type(exc).__name__}: {exc}") from exc
-            result.append(entry)
+        result = self._recall_rows.read_shared(
+            self._db, tuple(scopes), None if query is not None else max_items * 2,
+        )
 
         # Filter DM-to-admin-only
         if not is_admin:

@@ -71,7 +71,7 @@ The chat prompt reads channel headers in one SQLite snapshot. It loads bodies fo
 
 Every semantic search selects eligible rows from SQLite again. It scores those rows against the turn's query vector. The process can reuse unchanged rows and vector lengths within 8,192 entries and a 48 MiB content budget. A scan that exceeds the estimated capacity reads directly without displacing smaller cached searches. Temporary triggers evict local writes. A database version change clears the cache after a write from another connection. An open transaction reads directly without publishing its changes to the cache.
 
-Shared recall reuses parsed metadata and terms by value. Text and tags over 1,024 characters bypass the terms cache. Larger metadata also bypasses its cache. It checks visibility, expiry and query relevance on each call. The graph uses a case-insensitive name index for whole tokens.
+Shared recall reuses parsed metadata and terms by value. It can reuse up to four sets of decoded rows for recent speakers. The sets share an 8,192 row limit. Local writes and external changes invalidate the set. Limited reads and caller transactions bypass it. Text and tags over 1,024 characters bypass the terms cache. Larger metadata also bypasses its cache. It checks visibility, expiry and query relevance on each call. The graph uses a case-insensitive name index for whole tokens.
 
 ### Fact watcher
 
