@@ -268,13 +268,13 @@ def tool_system_prompt(
         header += "\nUse context_status to check request size, compaction, failures and recap sources in this room."
     if "search_notes" in names:
         header += (
-            "\nUse search_notes for saved global summaries about a person or subject. Search by name or a short phrase."
+            "\nUse search_notes for global summaries and visible shared notes from the fact watcher. Search by name or a short phrase."
         )
     if "manage_note" in names:
         header += (
             "\nUse manage_note for a lasting fact an admin asks you to save or correct. "
-            "A saved global note can surface in other conversations. "
-            "For a change, search first and check the exact match. Keep the latest wording. "
+            "Search first. Replace or retire the matching note by its full ID to keep its scope. "
+            "Save creates a global note. Do not copy a personal or room correction into a new global note. "
             "Your own replies cannot confirm a fact. "
             "Confirm a successful change briefly. Do not recite IDs unless asked."
         )

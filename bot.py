@@ -412,7 +412,7 @@ from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool, _history_error, transcript_disabled_reason  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
 from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool, watcher_status  # noqa: E402 - load after the voice patch
-from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
+from note_recall import SHARED_SCOPE_LABELS, NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
 from tool_prompts import (  # noqa: E402
@@ -15818,13 +15818,9 @@ class DameCurieBot(commands.Bot):
                 )
                 _mark("shared_context")
                 if facts:
-                    scope_labels = {
-                        "user": "current speaker", "dm": "this DM", "channel": "this channel",
-                        "guild": "this server", "global": "general",
-                    }
                     lines = []
                     for fact in facts:
-                        label = scope_labels[fact["scope"].partition(":")[0]]
+                        label = SHARED_SCOPE_LABELS[fact["scope"].partition(":")[0]]
                         lines.append(f"- [{label}] {_context_note_line(fact, memory_gaps)}")
                     lines, facts_dropped = fit_lines(
                         lines, ctx_plan.budget_for("facts") + ctx_spare

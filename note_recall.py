@@ -20,6 +20,36 @@ SPEAKER_STOP_WORDS = COMMON_TERMS | frozenset(
 )
 
 
+SHARED_SCOPE_LABELS = {
+    "user": "current speaker", "dm": "this DM", "channel": "this channel",
+    "guild": "this server", "global": "general",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SharedScope:
+    """Use the same conversation and permission actor for chat, lookup and corrections."""
+
+    user: str
+    guild: str
+    channel: str
+    is_dm: bool
+    is_admin: bool
+
+    def keys(self) -> tuple[str, ...]:
+        """Do not derive the conversation or its speaker from model arguments."""
+        scopes = ["global"]
+        if self.guild:
+            scopes.append(f"guild:{self.guild}")
+        if self.channel:
+            scopes.append(f"channel:{self.channel}")
+        if self.user:
+            scopes.append(f"user:{self.user}")
+            if self.is_dm:
+                scopes.append(f"dm:{self.user}")
+        return tuple(scopes)
+
+
 @dataclass(frozen=True, slots=True)
 class NoteQuery:
     """Keep live references separate from the previous exchange used for embeddings."""
@@ -171,6 +201,15 @@ def rank_subject_notes(
         )
         ranked.insert(1, ranked.pop(other))
     return [mid for _, _, _, mid in ranked]
+
+
+def note_order(note: dict) -> tuple[int, float]:
+    """Sort both collections by evidence date. A retry can save an older fact later."""
+    stamp = note.get("source_timestamp") or note["timestamp"]
+    return (
+        note["downvotes"],
+        -note_time(stamp).timestamp() if stamp else float("inf"),
+    )
 
 
 def note_line(note: dict, self_id: str = "") -> str:

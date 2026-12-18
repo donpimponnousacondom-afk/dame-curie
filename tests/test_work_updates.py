@@ -716,6 +716,9 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
     ]
     assert "[returns output]" in spec["description"]
     assert "Use manage_note" in messages[0]["content"]
+    assert "visible shared notes from the fact watcher" in messages[0]["content"]
+    assert "full ID to keep its scope" in messages[0]["content"]
+    assert "global or shared note" in spec["parameters"]["properties"]["action"]["description"]
     work_bot._control["disabled_tools"] = ["manage_note"]
     assert "manage_note" not in work_bot._tool_system_prompt(message=request)
     assert [
