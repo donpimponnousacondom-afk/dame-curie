@@ -15,6 +15,7 @@ from typing import Any
 
 import discord
 
+from context_budget import Lookup
 from context_tokens import token_count, token_prefix
 from utils import (
     _atomic_json_write_sync,
@@ -81,6 +82,12 @@ def _is_friend(rel: Any) -> bool:
 
 def friend_item_id(user_id: str) -> str:
     return f"friend_{str(user_id).strip()}"
+
+
+class InboxPreview(Lookup):
+    """Keep the rendered notice versions with one optional prompt block."""
+
+    notices: frozenset[tuple[str, str]]
 
 
 class InboxStore:
@@ -181,16 +188,37 @@ class InboxStore:
         if not pending:
             return ""
         lines = ["=== INBOX (unread / actionable - you may ignore) ==="]
-        for index, item in enumerate(pending[:14], 1):
+        notices = set()
+        for item in pending[:14]:
             line = self.render_item(item)
-            notice = [f"… and {len(pending) - index} more (inbox_list to see them)"] if index < len(pending) else []
+            left = len(pending) - len(lines)
+            notice = [f"… and {left} more (inbox_list to see them)"] if left else []
             if token_count("\n".join([*lines, line, *notice])) > INBOX_PLANNER_TOKENS:
-                break
+                continue
             lines.append(line)
-        omitted = len(pending) - (len(lines) - 1)
+            if item.get("state") == "unread" and not needs_decision(item):
+                notices.add((item["id"], item.get("updated_at", "")))
+        shown = len(lines) - 1
+        omitted = len(pending) - shown
         if omitted:
             lines.append(f"… and {omitted} more (inbox_list to see them)")
-        return "\n".join(lines)
+        preview = InboxPreview.render("inbox items", shown, "\n".join(lines))
+        preview.notices = frozenset(notices)
+        return preview
+
+    async def mark_announced(self, preview: InboxPreview) -> None:
+        """A newer notice or a decision made during generation must survive the reply."""
+        async with self._lock:
+            items = await self._load_unlocked()
+            changed = False
+            for item in self.actionable(items):
+                if (item["id"], item.get("updated_at", "")) not in preview.notices:
+                    continue
+                if item.get("state") == "unread" and not needs_decision(item):
+                    item.update(state="read", updated_at=_utcnow_iso())
+                    changed = True
+            if changed:
+                await self._save_unlocked(items)
 
     async def upsert(self, item: dict) -> dict:
         iid = str(item.get("id") or f"inb_{uuid.uuid4().hex[:8]}")

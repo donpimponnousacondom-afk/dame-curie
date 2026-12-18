@@ -299,21 +299,25 @@ def topic_excerpt(text: str, anchor: str, limit: int) -> str:
     offset = folded.find(anchor)
     if not anchor or offset < 0:
         return token_prefix(text, limit, marker)
-    if offset and len(folded) != len(text):
+    match_end = offset + len(anchor)
+    if len(folded) != len(text):
         used = 0
         for index, character in enumerate(text):
-            used += len(character.casefold())
-            if used > offset:
+            next_used = used + len(character.casefold())
+            if used <= offset < next_used:
                 offset = index
+            if next_used >= match_end:
+                match_end = index + 1
                 break
-    # Keep the whole matching line if it fits. Otherwise center the excerpt on the match.
+            used = next_used
+    # The match may span several lines. Find the first newline after its last character.
     start = text.rfind("\n", 0, offset) + 1
-    end = text.find("\n", offset)
+    end = text.find("\n", match_end)
     if end < 0:
         end = len(text)
     if token_count(text[start:end]) + 2 * token_count(marker) > limit:
         start = offset
-        end = start + len(anchor)
+        end = match_end
     left, right = text[:start], text[start:]
     room = limit
     while room > 0:

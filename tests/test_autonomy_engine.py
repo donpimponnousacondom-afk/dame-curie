@@ -1,7 +1,9 @@
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 
 from autonomy import (
@@ -1222,3 +1224,31 @@ def test_the_newest_action_errors_stay_and_a_state_failure_is_named(tmp_path):
     feedback = "=== YOUR RECENT ACTIONS ===\n" + context.split("=== YOUR RECENT ACTIONS ===\n", 1)[1].split("\n\n===", 1)[0]
     assert "[older context truncated]" in feedback
     assert token_count(feedback) <= CTX_BUDGET_RECENT_ACTIONS
+
+
+def test_active_goals_share_tokens_without_losing_later_ids(tmp_path: Path) -> None:
+    """A long first goal cannot hide a short last goal at the planner boundary."""
+    from autonomy import CTX_BUDGET_GOALS
+
+    bot = _bot_with_user(tmp_path)
+    bot.guilds = []
+    bot.private_channels = []
+    bot.rem_log = None
+    bot.memory = None
+    bot.ai_provider = SimpleNamespace(generate_response=AsyncMock(return_value='{"actions":[{"kind":"do_nothing"}]}'))
+    bot._acquire_ai_slot = AsyncMock()
+    bot._release_ai_slot = AsyncMock()
+    engine = AutonomyEngine(bot)
+    goals = [{"id": f"goal_{i:08d}", "description": "123" * 550, "active": True} for i in range(50)]
+    goals[-1]["description"] = "Review the last landing."
+    engine.store.load_goals = AsyncMock(return_value=goals)
+    context = asyncio.run(engine.gather_context())
+    asyncio.run(engine.plan(context))
+    prompt = bot.ai_provider.generate_response.await_args.args[0][0]["content"]
+    section = prompt.split("\nGOALS:\n", 1)[1].split("\n\nCURRENT CONTEXT:", 1)[0]
+    assert token_count(section) <= CTX_BUDGET_GOALS
+    for goal in goals:
+        assert goal["id"] in section
+        assert goal["id"] in context
+    assert "Review the last landing." in section
+    assert prompt.count("Review the last landing.") == 1

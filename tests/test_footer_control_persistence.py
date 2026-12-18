@@ -88,3 +88,22 @@ def test_chat_control_migrates_character_limits_only_once(tmp_path: Path) -> Non
     _atomic_json_write_sync(path, saved | {"prompt_context_budget": 96_000})
     bot._load_control(force=True)
     assert bot._control == saved
+
+
+def test_legacy_numeric_strings_survive_footer_changes(tmp_path: Path) -> None:
+    """Loading old controls must not change the units of unrelated settings on disk."""
+    import json
+    from context_tokens import memory_tokens, prompt_tokens
+
+    path = tmp_path / "bot_control.json"
+    old = {"memory_context_budget": "96000", "prompt_context_budget": " 240000 "}
+    _atomic_json_write_sync(path, old)
+    bot = control_bot(tmp_path)
+    for enabled in (True, False):
+        update_footer_control(path, "footer_enabled", enabled)
+        bot._load_control(force=True)
+        assert prompt_tokens(bot._control) == 45_000
+        assert memory_tokens(bot._control) == 24_000
+        assert json.loads(path.read_text()) == {**old, "footer_enabled": enabled}
+    with pytest.raises(ValueError, match="prompt_context_tokens"):
+        prompt_tokens({"prompt_context_tokens": "45000"})

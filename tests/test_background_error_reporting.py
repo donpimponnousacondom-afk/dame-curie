@@ -578,3 +578,28 @@ def test_job_time_budget_note_is_harness_text_not_her_result(tmp_path, monkeypat
     assert block.endswith(note)
     assert note not in rest
     assert harness_block(f"Finished. {note}") in thread.sent
+
+
+def test_autonomy_sends_text_feedback_without_binary_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Large image and audio envelopes must never enter the tokenizer or hide later text."""
+    import context_tokens
+
+    raw = "".join(f"__{kind}_B64__{'Q' * 8192}__END_{kind}_B64__" for kind in ("IMAGE", "AUDIO"))
+    tool = SimpleNamespace(execute=AsyncMock(return_value="Inspection.\n" + raw + "\nMissing frame 8."))
+    engine, _ = autonomous(tmp_path, tools={"see_video": tool})
+    lengths = []
+
+    def measure(text: str) -> int:
+        """Observe the input before any truncation."""
+        lengths.append(len(text))
+        return token_count(text)
+
+    monkeypatch.setattr(context_tokens, "token_count", measure)
+    result = {}
+    action = {"kind": "run_tool", "tool_name": "see_video", "target_channel_id": "222"}
+    asyncio.run(engine._exec_run_tool(action, result))
+    assert result["result"] == "success"
+    assert "Missing frame 8." in result["tool_output"]
+    assert "B64" not in result["tool_output"]
+    assert "Q" * 100 not in result["content_summary"]
+    assert max(lengths) < 1024

@@ -1,6 +1,7 @@
 """Inbox store, friend-request actions, and VC presence tools."""
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 from bot_tools import (
@@ -326,3 +327,54 @@ def test_needs_decision_reads_the_actions(tmp_path):
     assert needs_decision({"actions": ["ACCEPT"]}) is True
     assert needs_decision({"actions": ["read", "dismiss"]}) is False
     assert needs_decision({}) is False
+
+
+def test_announce_only_notices_in_the_sent_prompt(tmp_path: Path) -> None:
+    """A clipped or skipped notice stays unread even when a different channel builds its prompt."""
+    from bot import DameCurieBot
+    from test_prompt_tiers import _bot, _Memory, _message
+
+    async def run() -> None:
+        """Pass the renderer through both the inbox and final request budgets."""
+        bot = _bot(_Memory())
+        store = bot.inbox = InboxStore(str(tmp_path))
+        bot._append_inbox_dynamic = DameCurieBot._append_inbox_dynamic.__get__(bot)
+        keys = [f"notice_{n}" for n in range(4)]
+        for n, key in enumerate(keys):
+            await store.upsert(_item(key, "news", f"2026-08-24T11:0{n}:00Z", summary="🌌" * 100))
+        prompt = await DameCurieBot._build_messages(bot, _message(), "Any news?")
+        text = "\n".join(m["content"] for m in prompt)
+        included = {key for key in keys if f"[{key}]" in text}
+        assert 0 < len(included) < len(keys)
+        await store.upsert(_item("new", "news", "2026-08-24T12:00:00Z", summary="⚓" * 100))
+        await DameCurieBot._build_messages(bot, _message(), "Other room")
+        await DameCurieBot._mark_inbox_announced(bot, "123", prompt)
+        items = await store.load_items()
+        assert {item["id"] for item in items if item["state"] == "read"} == included
+        assert "[new]" in store.render_planner(items)
+        await DameCurieBot._mark_inbox_announced(bot, "123", [{"role": "user", "content": text}])
+        assert await store.load_items() == items
+
+        # A later catalog expansion can remove the entire inbox before the first request.
+        from context_budget import TurnDetails
+        from tool_schemas import message_tokens
+
+        next_prompt = await DameCurieBot._build_messages(bot, _message(), "Any more news?")
+        details = next(m for m in next_prompt if isinstance(m.get("content"), TurnDetails))
+        minimal = [
+            {"role": "system", "content": "core"},
+            details,
+            {"role": "user", "content": "hello"},
+        ]
+        bot._control["prompt_context_tokens"] = sum(map(message_tokens, minimal)) - 1
+        fitted = DameCurieBot._apply_prompt_budget(bot, minimal)
+        assert not any("[new]" in str(m["content"]) for m in fitted)
+        await DameCurieBot._mark_inbox_announced(bot, "123", fitted)
+        assert await store.load_items() == items
+
+        # An action taken after assembly also wins over the stale receipt.
+        await store.mark("new", "dismissed")
+        await DameCurieBot._mark_inbox_announced(bot, "123", next_prompt)
+        assert (await store.get("new"))["state"] == "dismissed"
+
+    asyncio.run(run())

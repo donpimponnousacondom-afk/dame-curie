@@ -92,3 +92,15 @@ def test_lookup_counts_the_join_with_the_last_word() -> None:
     assert fit_lines(rows, cost) == (rows, 0)
     assert fit_lines(["large " * 200, *rows], cost) == (rows, 1)
     assert fit_lines(rows, cost - 1) == (rows[:1], 1)
+
+
+def test_rounding_respects_every_tier_ceiling() -> None:
+    """Rounding must not spend a spare token on a full transcript or recap."""
+    for total in range(17_400, 17_420):
+        caps = {"recent": 1024, "recap": 4096}
+        plan = allocate(total, caps=caps)
+        assert _total(plan) == total
+        for name, ceiling in caps.items():
+            assert plan.budget_for(name) <= ceiling
+    caps = dict.fromkeys(TIER_ORDER, 1000)
+    assert _total(allocate(6001, caps=caps, weights=dict.fromkeys(TIER_ORDER, 1))) == 6000

@@ -56,6 +56,7 @@ from typing import Any, ClassVar, cast
 import discord
 
 from context_tokens import memory_tokens, token_count, token_prefix, token_suffix
+from tool_schemas import TOOL_AUDIO, TOOL_IMAGE
 from error_reporting import capture_incident, describe_failure, redact_sensitive_text
 from control_defaults import (
     DEFAULT_CONTROL,
@@ -599,7 +600,8 @@ AUTONOMY_POST_TOOLS = frozenset(
 )
 
 # Each section gets its own token budget. Activity cannot crowd out earlier memory.
-CTX_BUDGET_GOALS = 256
+CTX_BUDGET_GOALS = 4_096
+_GOAL_PREVIEW_TOKENS = 256
 CTX_BUDGET_RECENT_EVENTS = 640
 CTX_BUDGET_CHANNEL_ACTIVITY = 8192
 CTX_BUDGET_CHANNEL_MEMORY = 8192
@@ -1771,13 +1773,9 @@ class AutonomyEngine:
                     stale_tag = ""
                     if age is not None and age >= stale_days:
                         stale_count += 1
-                        stale_tag = (
-                            f" [STALE: {age:.0f}d untouched - retire with "
-                            f"complete_goal or act to refresh]"
-                        )
+                        stale_tag = f" [STALE: {age:.0f}d untouched]"
                     goal_lines.append(
-                        f"- [{g['id']}] {g.get('description', '')} "
-                        f"(last acted: {g.get('last_acted_on', 'never')}){stale_tag}"
+                        f"- [{g['id']}] last acted: {g.get('last_acted_on') or 'never'}{stale_tag}"
                     )
                 if stale_count:
                     goal_lines.append(
@@ -1786,15 +1784,15 @@ class AutonomyEngine:
                     )
                 sections.append(
                     token_prefix(
-                        "=== ACTIVE GOALS ===\n" + "\n".join(goal_lines),
+                        "=== GOAL ACTIVITY AT OBSERVATION ===\n" + "\n".join(goal_lines),
                         CTX_BUDGET_GOALS,
                         marker=_TRUNCATED,
                     )
                 )
             else:
-                sections.append("=== ACTIVE GOALS ===\n(no active goals)")
+                sections.append("=== GOAL ACTIVITY AT OBSERVATION ===\n(no active goals)")
         except Exception as e:
-            sections.append(f"=== ACTIVE GOALS ===\n(error: {e})")
+            sections.append(f"=== GOAL ACTIVITY AT OBSERVATION ===\n(error: {e})")
 
         # 3. Recent REM events (what just happened in the server?)
         events = []
@@ -2529,13 +2527,8 @@ class AutonomyEngine:
                 )
                 result = await yt_tool.execute(syn, url=url)
                 if result:
-                    # Strip frame image blobs - autonomy is text-only planning.
-                    result = re.sub(
-                        r"__IMAGE_B64__.*?__END_IMAGE_B64__",
-                        "[frame available]",
-                        result,
-                        flags=re.DOTALL,
-                    )
+                    result = TOOL_IMAGE.sub("[frame available]", result)
+                    result = TOOL_AUDIO.sub("[audio omitted from text plan]", result)
                     preview = token_prefix(result, TOOL_OUTPUT_FEEDBACK_TOKENS, marker=_TRUNCATED)
                     blocks.append(f"URL {url}:\n{preview}")
             except Exception as e:
@@ -2980,20 +2973,15 @@ class AutonomyEngine:
             "\n".join(tool_desc_lines) if tool_desc_lines else "(no tools available)"
         )
 
-        # goals text
-        try:
-            goals = await self.store.load_goals()
-            active_goals = [g for g in goals if g.get("active")]
-            goals_text = (
-                "\n".join(
-                    f"- [{g['id']}] (last acted: {g.get('last_acted_on') or 'never'}) {g.get('description', '')}"
-                    for g in active_goals
-                )
-                if active_goals
-                else "(no active goals)"
+        # Recheck the active set on each planner round. A long description cannot hide a later goal.
+        active_goals = [g for g in await self.store.load_goals() if g.get("active")]
+        goals_text = "(no active goals)"
+        if active_goals:
+            line_limit = min(_GOAL_PREVIEW_TOKENS, CTX_BUDGET_GOALS // len(active_goals) - token_count("\n"))
+            goals_text = "\n".join(
+                token_prefix(f"- [{g['id']}] {g.get('description', '')}", line_limit, marker=_TRUNCATED)
+                for g in active_goals
             )
-        except Exception:
-            goals_text = "(error loading goals)"
 
         # Pull the real personality so autonomy posts sound like the same bot
         base_personality = str(
@@ -3019,7 +3007,7 @@ class AutonomyEngine:
         system_prompt = _planner_system_prompt(
             base_personality=base_personality,
             tool_descriptions=tool_descriptions,
-            goals_text=token_prefix(goals_text, CTX_BUDGET_GOALS, marker=_TRUNCATED),
+            goals_text=goals_text,
             context=context,
         )
 
@@ -4215,6 +4203,9 @@ class AutonomyEngine:
             else:
                 tool_result = await tool.execute(syn_msg, **exec_kwargs)
             text = str(tool_result) if tool_result is not None else ""
+            # This planner receives text only. Keep the text on both sides of each media payload.
+            text = TOOL_IMAGE.sub("[image omitted from text plan]", text)
+            text = TOOL_AUDIO.sub("[audio omitted from text plan]", text)
             # Many tools (especially permission/admin guards) return "Error: ..." strings
             # instead of raising. Treat those as failures for accurate autonomy auditing.
             marked_failure = hasattr(tool_result, "incident_id")

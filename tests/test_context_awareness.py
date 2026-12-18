@@ -906,3 +906,24 @@ def test_meter_counts_its_own_final_digits(limit: int) -> None:
     count = sum(map(message_tokens, fitted))
     assert f"{count:06}/{limit:06}" in fitted[1]["content"]
     assert DameCurieBot._apply_prompt_budget(bot, fitted) == fitted
+
+
+def test_recap_can_stand_alone_when_no_post_fits() -> None:
+    """An empty transcript must not hide both an open point and the same durable fact."""
+    line = "Return the boat keys tomorrow."
+    memory = _Memory(ltm=[{"content": line}])
+    memory.get_channel_recap.return_value = [
+        SimpleNamespace(open=True, text=line, time=datetime.now(timezone.utc).isoformat(), sources=(("9", "8"),))
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "9", "author": "Ash", "content": "The original message."}
+    ])
+    bot = _bot(memory, {"memory_history_messages": 40, "memory_context_tokens": 1, "long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Any plans?"))
+    text = "\n".join(m["content"] for m in messages)
+    assert text.count(line) == 1
+    assert "Recap 1/1" in text and "[open]" in text
+    assert "The original message." not in text
+    assert "Posts 0/1" in text

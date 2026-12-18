@@ -1284,6 +1284,9 @@ def normalize_native_tool_calls(
 
 # ── tool-loop transcript bounds ──────────────────────────────────────────
 # Tool history has an independent allowance. It can hold up to 21 single-call rounds.
+# Both foreground chat and the text planner must separate tool media before counting text.
+TOOL_IMAGE = re.compile(r"__IMAGE_B64__([A-Za-z0-9+/=\s]+)__END_IMAGE_B64__")
+TOOL_AUDIO = re.compile(r"__AUDIO_B64__([A-Za-z0-9+/=\s]+)__END_AUDIO_B64__")
 TOOL_TAIL_MAX_MESSAGES = 42
 TOOL_TAIL_MAX_TOKENS = 32_768
 TOOL_TAIL_NEWEST_GROUP_TOKENS = 8_192

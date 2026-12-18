@@ -150,6 +150,9 @@ def migrate_context_limits(loaded: dict) -> None:
         value = loaded.pop(old)
         if new in loaded:
             continue
+        # Legacy prompt and transcript controls accepted integers written as strings.
+        if old != "short_turn_max_chars" and isinstance(value, str) and value.strip().isdecimal():
+            value = int(value)
         if type(value) is not int or value <= 0:
             loaded[new] = value
             continue

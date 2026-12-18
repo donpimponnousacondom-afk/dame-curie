@@ -858,3 +858,16 @@ def test_topic_recall_needs_evidence_beyond_the_request(
         min_similarity=0.8, note_query=query,
     ))
     assert [row["id"] for row in hits] == expected
+
+
+@pytest.mark.parametrize("leading", ["123", "Straße "])
+def test_multiline_excerpt_includes_the_whole_literal_hit(leading: str) -> None:
+    """A search match can span a line break and include an expanding casefold."""
+    from context_tokens import token_count
+    from note_recall import topic_excerpt
+
+    phrase = "START\nStraße " + "123" * 24
+    body = leading * 145 + phrase + " tail" * 400
+    result = topic_excerpt(body, phrase.upper(), 160)
+    assert phrase in result
+    assert token_count(result) <= 160

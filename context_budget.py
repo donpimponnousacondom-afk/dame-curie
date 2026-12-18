@@ -8,6 +8,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Self
 
 from context_tokens import TOKENIZER_NAME, token_count, token_prefix
 
@@ -452,7 +453,7 @@ class Lookup(str):
     count: int
 
     @classmethod
-    def render(cls, label: str, count: int, text: str) -> Lookup:
+    def render(cls, label: str, count: int, text: str) -> Self:
         """Keep the original string in the provider message."""
         section = cls(text)
         section.label = label
@@ -709,14 +710,13 @@ def allocate(
                 settled = (name, pay if pay <= pool else 0)
                 break
         if settled is None:
-            # Nobody is over a cap or under a floor - split what is left and
-            # hand the integer-division remainder to the highest-priority
-            # tier still in play rather than dropping it.
+            # Integer rounding can leave several tokens. Pass them on when a tier is already full.
+            remainder = pool - sum(provisional.values())
             for name in unsettled:
-                shares[name] = provisional[name]
-            shares[unsettled[0]] += max(
-                0, pool - sum(provisional[name] for name in unsettled)
-            )
+                cap = ceilings[name]
+                extra = min(remainder, cap - provisional[name]) if cap else remainder
+                shares[name] = provisional[name] + extra
+                remainder -= extra
             break
 
         name, amount = settled

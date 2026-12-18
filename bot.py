@@ -391,7 +391,7 @@ from control_defaults import (  # noqa: E402
 import guild_onboarding  # noqa: E402
 from inbox import (  # noqa: E402
     InboxStore,
-    needs_decision as inbox_needs_decision,
+    InboxPreview,
 )
 from providers import (  # noqa: E402
     LiveInput,
@@ -442,6 +442,8 @@ from tool_schemas import (  # noqa: E402
     _NATIVE_MAX_CALLS as NATIVE_MAX_CALLS,
     normalize_native_tool_calls,
     returns_result as tool_schemas_returns_result,
+    TOOL_IMAGE,
+    TOOL_AUDIO,
     TOOL_TAIL_MAX_TOKENS,
     trim_tool_tail,
     tool_tail_groups,
@@ -2211,7 +2213,6 @@ class DameCurieBot(commands.Bot):
         )
         self.inbox = InboxStore(self.config.DATA_DIR)
         # Notice ids the last prompt carried, marked read once he speaks.
-        self._inbox_shown_ids: list[str] = []
 
     def _setup_tools(self):
         # Every tool is gated by an ENABLE_* env var so a fresh install
@@ -3874,46 +3875,31 @@ class DameCurieBot(commands.Bot):
             return
         try:
             items = await store.load_items()
-            pending = store.planner_items(items, exclude_announced=True)
             text = store.render_planner(items)
-        except Exception as e:
+        except (OSError, ValueError, TypeError, KeyError) as e:
             cause = f"{type(e).__name__}: {e}"
-            logger.warning("Inbox notices could not be loaded: %s", cause)
+            logger.error("Inbox notices could not be loaded: %s", cause)
             if gaps is not None:
                 gaps.append(f"the inbox notices could not be loaded ({cause})")
             return
-        if not text:
-            return
-        dynamic_parts.append(text)
-        # Remember which notices this prompt carried, so they can be marked
-        # read once he actually says something. Marking them here instead
-        # would burn a notice on a turn he stayed silent for, and *not*
-        # marking them at all is what made the same notice get announced on
-        # every turn until someone dismissed it by hand.
-        self._inbox_shown_ids = [
-            str(i.get("id"))
-            for i in pending
-            if not inbox_needs_decision(i) and i.get("state") == "unread"
-        ]
+        if text:
+            dynamic_parts.append(text)
 
-    async def _mark_inbox_announced(self) -> None:
-        """Mark the notices the last prompt carried as read. Called after a send.
-
-        Only notices - anything still awaiting an accept/decline keeps showing
-        until it is actually answered. Never raises: a reply has already gone
-        out by the time this runs, and failing to update the inbox is not
-        worth turning a delivered message into an error.
-        """
-        shown = list(getattr(self, "_inbox_shown_ids", ()) or ())
-        if not shown:
-            return
-        self._inbox_shown_ids = []
-        store = getattr(self, "inbox", None)
-        if store is None:
-            return
-        for item_id in shown:
-            with contextlib.suppress(Exception):
-                await store.mark(item_id, "read")
+    async def _mark_inbox_announced(self, channel_id: str, prompt: list[dict]) -> None:
+        """Use only the fitted prompt of this reply. Other channels can build prompts at the same time."""
+        for item in prompt:
+            details = item.get("content")
+            if not isinstance(details, TurnDetails):
+                continue
+            for part in details.parts:
+                if isinstance(part, InboxPreview) and part.notices:
+                    try:
+                        await self.inbox.mark_announced(part)
+                    except (OSError, ValueError, TypeError, KeyError) as exc:
+                        cause = f"Inbox notices could not be marked read: {describe_failure(exc)}"
+                        logger.error("%s", cause)
+                        self._failure_notices.record(channel_id, cause)
+                    return
 
     async def on_relationship_add(self, relationship):
         self._dispatch_plugin_event("on_relationship_add", relationship)
@@ -12472,6 +12458,7 @@ class DameCurieBot(commands.Bot):
             messages = DameCurieBot._apply_prompt_budget(
                 self, messages, provider_tools
             )
+            initial_prompt = messages
             if turn.status:
                 turn.status.stage = "Waiting for a response."
             await self._acquire_ai_slot(
@@ -13104,7 +13091,7 @@ class DameCurieBot(commands.Bot):
                                 message, "assistant", delivered_text
                             )
                         normal_reply_sent = True
-                        await self._mark_inbox_announced()
+                        await self._mark_inbox_announced(channel_id, initial_prompt)
         except asyncio.CancelledError as _exc:
             logger.info(f"Cancelled active request in channel {channel_id}")
             raise
@@ -14064,8 +14051,6 @@ class DameCurieBot(commands.Bot):
 
         # Strip embedded media before replay and admit only a bounded number of
         # distinct decoded payloads across the foreground turn.
-        _IMG_RE = re.compile(r"__IMAGE_B64__([A-Za-z0-9+/=\s]+)__END_IMAGE_B64__")
-        _AUDIO_RE = re.compile(r"__AUDIO_B64__([A-Za-z0-9+/=\s]+)__END_AUDIO_B64__")
         _MAX_TOOL_RESULT_TOKENS = 8192
         turn = current_foreground_turn()
         local_media_keys: set[str] = set()
@@ -14074,7 +14059,7 @@ class DameCurieBot(commands.Bot):
         # result never claims an attachment the model does not get.
         dropped_media: dict[str, str] = {}
         for tr in list(result_by_id.values()) + list(tool_results):
-            for match in _IMG_RE.finditer(tr):
+            for match in TOOL_IMAGE.finditer(tr):
                 raw = re.sub(r"\s+", "", match.group(1))
                 key = hashlib.sha256(raw.encode("ascii")).hexdigest()
                 if key in local_media_keys:
@@ -14095,7 +14080,7 @@ class DameCurieBot(commands.Bot):
                     tool_images.append(raw)
                 else:
                     dropped_media[key] = "the turn media limit (12 items, 20 MiB) is reached"
-            for match in _AUDIO_RE.finditer(tr):
+            for match in TOOL_AUDIO.finditer(tr):
                 raw = re.sub(r"\s+", "", match.group(1))
                 key = hashlib.sha256(raw.encode("ascii")).hexdigest()
                 if key in local_media_keys:
@@ -14135,14 +14120,15 @@ class DameCurieBot(commands.Bot):
         for call_id, tool_result in result_by_id.items():
             not_attached = sorted({
                 dropped_media[key]
-                for pattern in (_IMG_RE, _AUDIO_RE)
+                for pattern in (TOOL_IMAGE, TOOL_AUDIO)
                 for match in pattern.finditer(tool_result)
                 if (key := hashlib.sha256(re.sub(r"\s+", "", match.group(1)).encode("ascii")).hexdigest())
                 in dropped_media
             })
-            tool_result = _IMG_RE.sub("", _AUDIO_RE.sub("", tool_result)).strip()
+            tool_result = TOOL_IMAGE.sub("", TOOL_AUDIO.sub("", tool_result)).strip()
             if not_attached:
-                tool_result += "\nError: media not attached: " + "; ".join(not_attached)
+                # A later replay can shorten the end of the result. Keep the delivery error first.
+                tool_result = "Error: media not attached: " + "; ".join(not_attached) + "\n" + tool_result
             truncated_by_id[call_id] = trim_middle(tool_result, _MAX_TOOL_RESULT_TOKENS)
 
         # Build OpenAI tool-role follow-up messages (assistant + tool results)
@@ -14922,7 +14908,7 @@ class DameCurieBot(commands.Bot):
         if history_index is not None:
             history = out[history_index]["content"]
             fitted = history.fit(token_count(history) + budget - total)
-            if not fitted.rows:
+            if not fitted.rows and not fitted.recap:
                 del out[history_index]
                 history_index = None
                 total -= token_count(history)
@@ -15867,7 +15853,9 @@ class DameCurieBot(commands.Bot):
             messages.append({"role": "system", "content": server_prompt_diagnostic})
         if tool_prompt:
             messages.append({"role": "system", "content": tool_prompt})
-        if history is not None and history.rows:
+        if history is not None and not history.rows and not history.recap:
+            history = None
+        if history is not None:
             messages.append({"role": "user", "content": history})
         # Self-repetition across turns: the last six messages can all open
         # with the same "jajaja". That pattern is only visible over the
@@ -15885,7 +15873,7 @@ class DameCurieBot(commands.Bot):
             f"{compaction} {watcher_status(self, channel_id)}", echoes
         )
         details = TurnDetails.render(dynamic_parts, (0, 0, 0, 0))
-        messages.append({"role": "system", "content": snapshot.report(history if history and history.rows else None, details)})
+        messages.append({"role": "system", "content": snapshot.report(history, details)})
         messages.append({"role": "system", "content": details})
         if memory_gaps:
             messages.append({

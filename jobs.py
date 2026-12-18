@@ -1038,7 +1038,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                             limit_tokens=compact_at,
                             overhead_tokens=catalog_tokens,
                         )
-                    except (RuntimeError, ValueError, TypeError, KeyError, OSError, aiohttp.ClientError) as exc:
+                    except (RuntimeError, ValueError, TypeError, LookupError, AttributeError, OSError, aiohttp.ClientError) as exc:
                         terminal_failure = exc
                         failure_text = f"context compaction failed at step {step}: {exc}"
                         capture_incident("jobs", "Background context compaction failed", exception=exc, context=job_context | {"step": str(step)})

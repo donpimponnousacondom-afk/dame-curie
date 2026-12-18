@@ -29,7 +29,7 @@ The offline DeepSeek V4.1 Flash 1214 tokenizer counts text, compact tool schemas
 
 `prompt_context_tokens` sets the base limit to 98,304 tokens by default. This includes the live input, instructions, memory and active tool schemas. The harness rechecks the count after tool discovery. Protected instructions, notices and live input stay intact. If required content cannot fit, the turn stops with the cause. The context manager sends no generation settings.
 
-Old controls use a one-time estimate of four characters per token. For `prompt_context_budget`, the loader first subtracts the old output reserve. It converts `memory_context_budget` to `memory_context_tokens` and `short_turn_max_chars` to `short_turn_max_tokens`. Explicit token values take precedence. The next control save keeps only the token keys.
+Old controls use a one-time estimate of four characters per token. For `prompt_context_budget`, the loader first subtracts the old output reserve. It converts `memory_context_budget` to `memory_context_tokens` and `short_turn_max_chars` to `short_turn_max_tokens`. Explicit token values take precedence. Conversion happens in memory. An unrelated control edit preserves the original keys on disk.
 
 The foreground transcript has two separate limits. By default, `memory_history_messages` keeps 40 chat entries plus up to four entries for block alignment. `tool_history_messages` selects up to eight past calls. Zero disables the corresponding history. The current input is separate. The transcript has a separate limit of `memory_context_tokens`, normally 49,152 tokens. Both limits apply.
 

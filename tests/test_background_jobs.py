@@ -542,6 +542,7 @@ def test_runner_delivers_final_reply_with_mention(
         ("unresolved", False),
         ("compaction", False),
         ("summary_too_big", False),
+        ("summary_bad_payload", False),
     ],
 )
 def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure, discover):
@@ -553,6 +554,8 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
             return tools
 
         async def _generate_response(self, messages, **kwargs):
+            if failure == "summary_bad_payload" and messages[0]["content"] == JOB_COMPACT_PROMPT:
+                raise AttributeError("provider returned a null message")
             if failure in {"generation", "catalog"}:
                 raise RuntimeError("provider down api_key=sk-live-123")
             return await super()._generate_response(messages, **kwargs)
@@ -570,7 +573,7 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
             bot._control["bg_compact_at_tokens"] = 1
         if failure == "catalog_growth":
             bot._control["bg_compact_at_tokens"] = 1000
-        if failure == "summary_too_big":
+        if failure in {"summary_too_big", "summary_bad_payload"}:
             bot.long_steps = 6
             bot.summary_text = JOB_RESULT * 30
             step_tokens = estimate_job_tokens([
@@ -659,6 +662,9 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
         assert channel.thread.sent[-1] == PUBLIC_ERROR_TEXT
     if failure == "expired":
         assert bot.slot_priority is None and bot.catalog_groups == []
+    if failure == "summary_bad_payload":
+        assert "context compaction failed at step 3" in job.progress
+        assert "provider returned a null message" in notices
     if failure == "summary_too_big":
         assert job.progress.startswith(
             "context compaction failed at step 3: after compaction the prompt is still about "

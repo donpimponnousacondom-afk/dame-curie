@@ -203,7 +203,7 @@ def test_no_response_blocks_later_send_message():
                 streams_output=False, name="wait",
             ),
             "see_image": SimpleNamespace(
-                execute=lambda *a, **k: asyncio.sleep(0, result="Attached 13 images for visual inspection.\n" + "".join(
+                execute=lambda *a, **k: asyncio.sleep(0, result="Attached 13 images for visual inspection.\n" + "🌌" * 9000 + "".join(
                     f"__IMAGE_B64__{base64.b64encode(f'img{index}'.encode()).decode()}__END_IMAGE_B64__"
                     for index in range(13)
                 )),
@@ -342,7 +342,7 @@ def test_no_response_blocks_later_send_message():
         DameCurieBot._process_native_tool_calls(bot, message, "", see_calls, include_images=True)
     )
     assert len(see_images) == 12
-    assert see_results[0].endswith(
-        "Error: media not attached: the turn media limit (12 items, 20 MiB) is reached"
-    )
+    cause = "Error: media not attached: the turn media limit (12 items, 20 MiB) is reached"
+    assert cause in see_results[0]
     assert "__IMAGE_B64__" not in see_results[0]
+    assert cause in trim_tool_tail(bot._last_native_followup_messages)[-1]["content"]
