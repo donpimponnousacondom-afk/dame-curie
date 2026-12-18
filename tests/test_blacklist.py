@@ -14,6 +14,7 @@ import pytest
 from discord.ext import commands
 
 from bot import DameCurieBot
+from response_observability import HARNESS_OPEN
 
 SERVER, OTHER_SERVER = 100, 200
 CATEGORY, RSS, CHAT, THREAD, OTHER_CHAT = 110, 111, 112, 113, 211
@@ -322,7 +323,8 @@ def test_the_command_takes_servers_channels_and_users(tmp_path):
     labels = [f"Red Room ({server})", f"rss-channel ({channel})", f"user {user}"]
     assert bot._blacklist == {server, user}
     assert set(json.loads((tmp_path / "blacklist.json").read_text())) == {server, user}
-    assert [answer.rstrip("⁣⁠") for answer in answers] == [
+    assert all(answer.startswith(HARNESS_OPEN) and answer.endswith("\n```") for answer in answers)
+    assert [answer.removeprefix(HARNESS_OPEN).removesuffix("\n```").rstrip("⁣⁠") for answer in answers] == [
         *(f"Blacklisted {label}" for label in labels),
         "Blacklisted: " + ", ".join(labels),
         f"Unblacklisted {labels[1]}",
@@ -350,7 +352,7 @@ def test_the_answers_of_the_command_stay_out_of_her_memory(tmp_path):
 def test_the_command_refuses_a_value_that_is_not_an_id(tmp_path, args):
     bot, answers = _run_command(tmp_path, ("blacklist", args))
     assert bot._blacklist == set()
-    assert answers[0].startswith("usage: `!blacklist")
+    assert answers[0].startswith(HARNESS_OPEN + "usage: `!blacklist")
 
 
 def test_a_command_is_saved_before_its_answer(tmp_path):

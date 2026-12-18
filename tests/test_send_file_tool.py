@@ -5,6 +5,7 @@ from bot_tools import SendFileTool
 from bot_tools import ShellTool
 from bot_tools import ReasoningLogTool
 from bot_tools import forget_shell_progress
+from response_observability import harness_block
 
 
 class FakePosted:
@@ -75,7 +76,7 @@ def test_shell_tool_truncates_captured_output_to_max_output(monkeypatch):
         assert len(result) <= 150
         assert len(message.channel.sent) == 1
         posted = message.channel.sent[0]
-        assert posted.content == "working on it…"
+        assert posted.content == harness_block("working on it…")
 
     asyncio.run(run())
 

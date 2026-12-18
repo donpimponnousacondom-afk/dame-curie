@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 # Cosmetic progress tasks remain detached and need a strong reference until
 # they finish. Final reply delivery is awaited by its originating turn.
-from response_observability import notice_send  # noqa: E402
+from response_observability import harness_block, notice_send  # noqa: E402
 from utils import _spawn_background as _fire_and_forget  # noqa: E402
 
 
@@ -512,9 +512,11 @@ class ToolProgress:
                 sentence = head2.strip()
             tag = f" → {self._current_tool}" if self._current_tool else ""
             head = f"thinking: {sentence}{tag}"
+        # Root, 18 December 2026: progress is harness text, so it goes in a code block.
+        # Her final reply replaces it in transition_to_final, without a block.
         if self._snippet_buffer:
-            return f"{head}\n⤷ {self._snippet_buffer}"
-        return head
+            return harness_block(f"{head}\n⤷ {self._snippet_buffer}")
+        return harness_block(head)
 
     def _schedule_deferred_flush(self) -> None:
         if self._stopped:

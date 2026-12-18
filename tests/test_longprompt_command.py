@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import bot as bot_module
 from bot import DameCurieBot
+from response_observability import harness_block
 from prompt_storage import PromptStore
 
 
@@ -250,7 +251,7 @@ def test_prompt_and_clearprompt_retain_their_existing_command_behavior(longpromp
     asyncio.run(DameCurieBot._handle_command(bot, message))
 
     memory.set_server_prompt.assert_called_once_with("31", prompt)
-    assert message.channel.sent[0]["content"] == "Prompt updated."
+    assert message.channel.sent[0]["content"] == harness_block("Prompt updated.")
     assert prompt not in message.channel.sent[0]["content"]
     allowed_mentions = message.channel.sent[0]["allowed_mentions"]
     assert not allowed_mentions.everyone
@@ -262,9 +263,9 @@ def test_prompt_and_clearprompt_retain_their_existing_command_behavior(longpromp
     memory.get_server_prompt.return_value = prompt
     message.content = "?prompt"
     asyncio.run(DameCurieBot._handle_command(bot, message))
-    assert message.channel.sent[0]["content"] == (
-        f"Current prompt for this server:\n```\n{prompt}\n```"
-    )
+    # The stored prompt ends with a fence. The escape keeps it inside the one harness block.
+    assert message.channel.sent[0]["content"] == harness_block(f"Current prompt for this server:\n{prompt}")
+    assert message.channel.sent[0]["content"].count("```") == 2
     assert not message.channel.sent[0]["allowed_mentions"].everyone
 
     memory.set_server_prompt.reset_mock()
@@ -280,5 +281,5 @@ def test_prompt_and_clearprompt_retain_their_existing_command_behavior(longpromp
     message.content = "?clearprompt"
     asyncio.run(DameCurieBot._handle_command(bot, message))
     memory.clear_server_prompt.assert_called_once_with("31")
-    assert [item["content"] for item in message.channel.sent] == ["Server prompt cleared."]
+    assert [item["content"] for item in message.channel.sent] == [harness_block("Server prompt cleared.")]
     assert not message.channel.sent[0]["allowed_mentions"].everyone

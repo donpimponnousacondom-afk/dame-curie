@@ -16,6 +16,7 @@ import pytest
 from autonomy import AutonomyEngine
 from bot import DameCurieBot
 from control_defaults import DEFAULT_CONTROL
+from response_observability import harness_block
 
 
 def run(coro):
@@ -180,7 +181,7 @@ def test_an_autonomy_command_changes_only_its_own_key_in_the_file(bot, tmp_path,
 
 def test_a_bad_autonomy_interval_is_refused(bot, tmp_path):
     message = _autonomy(bot, "interval banana")
-    assert _last(message) == "Invalid number."
+    assert _last(message) == harness_block("Invalid number.")
     assert not (tmp_path / "bot_control.json").exists()
 
 

@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import tool_progress  # noqa: E402
+from response_observability import harness_block  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +88,7 @@ def test_initial_post_is_generic():
     prog = tool_progress.ToolProgress(msg)
     asyncio.run(prog.start())
     assert len(msg.channel.sent) == 1
-    assert msg.channel.sent[0].content == "working on it…"
+    assert msg.channel.sent[0].content == harness_block("working on it…")
     asyncio.run(prog.stop())
 
 
@@ -100,11 +101,11 @@ def test_update_replaces_in_place():
     # First update - tool name + reasoning appended to buffer.
     prog._last_edit = 0
     asyncio.run(prog.update("shell", "checking disk usage."))
-    assert msg_obj.content == "thinking: checking disk usage. → shell"
+    assert msg_obj.content == harness_block("thinking: checking disk usage. → shell")
     # New tool - buffer resets to the new reasoning (new tool = new line).
     prog._last_edit = 0
     asyncio.run(prog.update("web_search", "searching the docs."))
-    assert msg_obj.content == "thinking: searching the docs. → web_search"
+    assert msg_obj.content == harness_block("thinking: searching the docs. → web_search")
     asyncio.run(prog.stop())
 
 
@@ -118,7 +119,7 @@ def test_rate_limit_coalesces_rapid_updates():
     # treats the post-start window as already-elapsed).
     prog._last_edit = 0
     asyncio.run(prog.update("shell", "doing thing one."))
-    assert msg_obj.content == "thinking: doing thing one. → shell"
+    assert msg_obj.content == harness_block("thinking: doing thing one. → shell")
     # Second update immediately - should be cached but NOT edited
     edits_before = len(msg.channel.edited)
     asyncio.run(prog.update("shell", "doing thing two."))
@@ -252,11 +253,11 @@ def test_tick_tool_name_only_shows_using_when_no_reasoning():
     # Tool announced first, no reasoning yet.
     prog._last_edit = 0
     asyncio.run(prog.tick(reasoning_delta="", tool_name="lookup_user"))
-    assert msg_obj.content == "using lookup_user…"
+    assert msg_obj.content == harness_block("using lookup_user…")
     # Reasoning arrives, transitions to '<reasoning> → <tool>'.
     prog._last_edit = 0
     asyncio.run(prog.tick(reasoning_delta="looking that up."))
-    assert msg_obj.content == "thinking: looking that up. → lookup_user"
+    assert msg_obj.content == harness_block("thinking: looking that up. → lookup_user")
     asyncio.run(prog.stop())
 
 

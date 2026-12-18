@@ -18,7 +18,7 @@ from smoke_runtime import _NoticeInput
 from provider_telemetry import CallMetrics
 from providers import OpenAICompatibleProvider, ProviderIncompleteResponseError, ProviderResult
 from turn_budget import TurnBudgetExceeded, current_foreground_turn
-from response_observability import DeliveryMeasurements, FOOTER_MARKER, RunningBuild
+from response_observability import DeliveryMeasurements, FOOTER_MARKER, RunningBuild, harness_block
 from tool_schemas import CORE_TOOL_NAMES, TOOL_DISCOVERY_GROUPS, TOOL_PARAMETERS, build_openai_tools
 
 
@@ -758,8 +758,10 @@ def test_real_foreground_handler_preserves_producing_call(
             assert refused == ["Looking it up now."]
             assert not bot._dispatch_tool_calls.await_args_list
             assert [sent.content for sent in message.channel.sent] == [
-                "Stopped: the progress update could not be posted "
-                "(403 Forbidden (error code: 0): Missing Permissions)."
+                harness_block(
+                    "Stopped: the progress update could not be posted "
+                    "(403 Forbidden (error code: 0): Missing Permissions)."
+                )
             ]
             assert (
                 "failed: the tool loop stopped: the progress update could not be posted. "
@@ -792,7 +794,7 @@ def test_real_foreground_handler_preserves_producing_call(
         if mode == "blank_followup":
             # A tool round followed by a blank answer is stated, not silent.
             assert [sent.content for sent in message.channel.sent] == [
-                "No reply: my final response was empty.",
+                harness_block("No reply: my final response was empty."),
             ]
             assert (
                 "- Your reply to message 7 failed: your final response after the tools was empty. "
@@ -823,8 +825,8 @@ def test_real_foreground_handler_preserves_producing_call(
             # The stop notice names the failure once; the empty reply only
             # gets its public text.
             assert [sent.content for sent in message.channel.sent] == [
-                "Stopped: the tool round limit (0) was reached with 1 tool call(s) not run.",
-                "No reply: my final response was empty.",
+                harness_block("Stopped: the tool round limit (0) was reached with 1 tool call(s) not run."),
+                harness_block("No reply: my final response was empty."),
             ]
             notices = bot._failure_notices.pending("100")[1]
             assert notices.count("- Your reply to message 7 failed") == 1
@@ -835,7 +837,7 @@ def test_real_foreground_handler_preserves_producing_call(
             # stop and the empty reply are both stated, not silent.
             assert session.post.call_count == 5
             assert [sent.content for sent in message.channel.sent] == [
-                "Stopped: the tool round limit (4) was reached with 1 tool call(s) not run.",
+                harness_block("Stopped: the tool round limit (4) was reached with 1 tool call(s) not run."),
             ]
             assert (
                 "failed: the tool loop stopped: the tool round limit (4) was reached"
@@ -1067,7 +1069,7 @@ def test_real_foreground_handler_preserves_producing_call(
             # without a footer; the empty follow-up is stated, not silent.
             assert [sent.content for sent in message.channel.sent] == [
                 "partial answer",
-                "No reply: my final response was empty.",
+                harness_block("No reply: my final response was empty."),
             ]
             assert (
                 "- Your reply to message 7 failed: your final response after the tools was empty. "

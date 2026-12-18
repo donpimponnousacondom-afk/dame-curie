@@ -7,6 +7,7 @@ import pytest
 from bot import DameCurieBot
 from control_defaults import DEFAULT_CONTROL
 from providers import OpenAICompatibleProvider
+from response_observability import harness_block
 
 
 class Channel:
@@ -47,7 +48,7 @@ def command(bot, content):
 @pytest.mark.parametrize("setting", ["reasoning low", "reasoning off", "effort 50", "effort 75", "effort 100", "effort 1"])
 def test_nonadmins_cannot_change_settings(tmp_path, setting):
     bot = reasoning_bot(tmp_path, admin=False)
-    assert command(bot, "!" + setting) == "not authorized"
+    assert command(bot, "!" + setting) == harness_block("not authorized")
     assert not (tmp_path / "bot_control.json").exists()
 
 

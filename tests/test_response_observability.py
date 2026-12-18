@@ -10,11 +10,13 @@ from provider_telemetry import CallMetrics
 from response_observability import (
     DEFAULT_FOOTER_FORMAT,
     FOOTER_MARKER,
+    HARNESS_OPEN,
     TURN_INPUT,
     DeliveryMeasurements,
     RunningBuild,
     footer_template_error,
     format_debug,
+    harness_block,
     prepare_delivery,
     record_delivery,
     render_footer,
@@ -266,19 +268,19 @@ def test_footer_commands_auth_validation_and_static_replies(
         await DameCurieBot._handle_footer_command(bot, message, "format " + "x" * 301)
         message.author.id = 8
         await DameCurieBot._handle_footer_command(bot, message, "off")
-        assert message.channel.sent[-1].content.startswith("not authorized\n")
+        assert message.channel.sent[-1].content.startswith(HARNESS_OPEN + "not authorized\n")
         await DameCurieBot._handle_footer_command(bot, message, "status")
         assert "Footer: on" in message.channel.sent[-1].content
         assert FOOTER_MARKER not in message.channel.sent[0].content
         assert message.channel.sent[1].content.endswith(
-            "-# TTFT - | TPS -" + FOOTER_MARKER
+            "\nTTFT - | TPS -" + FOOTER_MARKER + "\n```"
         )
         assert all(
-            sent.content.endswith("-# - -" + FOOTER_MARKER)
-            and not sent.content.startswith("```")
+            sent.content.endswith("\n- -" + FOOTER_MARKER + "\n```")
+            and sent.content.startswith(HARNESS_OPEN)
             for sent in message.channel.sent[2:-1]
         )
-        assert message.channel.sent[-1].content.startswith("```\nFooter: on\n")
+        assert message.channel.sent[-1].content.startswith(HARNESS_OPEN + "Footer: on\n")
         assert message.channel.sent[-1].content.endswith("- -" + FOOTER_MARKER + "\n```")
         assert message.channel.sent[-1].content.count("```") == 2
         assert bot._delivery_measurements.lookup("100")[0] == "999"
@@ -311,21 +313,21 @@ def test_debug_command_exact_reference_and_version_are_unmeasured(metrics):
         await DameCurieBot._handle_command(bot, message)
         assert "Provenance: checkout at boot" in message.channel.sent[-1].content
         assert all(
-            sent.content.startswith("```\n") and sent.content.endswith("\n```")
+            sent.content.startswith(HARNESS_OPEN) and sent.content.endswith("\n```")
             and FOOTER_MARKER not in sent.content
             for sent in message.channel.sent[:-1]
         )
         assert message.channel.sent[-1].content == (
-            "```\n" + build.format() + "\nTTFT - | TPS -" + FOOTER_MARKER + "\n```"
+            HARNESS_OPEN + build.format() + "\nTTFT - | TPS -" + FOOTER_MARKER + "\n```"
         )
         assert len(bot._delivery_measurements.records) == 1
         bot._control["footer_enabled"] = False
         await DameCurieBot._handle_command(bot, message)
-        assert message.channel.sent[-1].content == "```\n" + build.format() + "\n```"
+        assert message.channel.sent[-1].content == harness_block(build.format())
         message.content = "!debug"
         message.author.id = 8
         await DameCurieBot._handle_command(bot, message)
-        assert message.channel.sent[-1].content == "not authorized"
+        assert message.channel.sent[-1].content == harness_block("not authorized")
 
     asyncio.run(scenario())
 
@@ -363,7 +365,7 @@ def test_debug_fences_every_chunk_and_neutralizes_embedded_fences(runtime_provid
         await DameCurieBot._handle_command(bot, message)
         assert len(message.channel.sent) > 1
         for sent in message.channel.sent:
-            assert sent.content.startswith("```\n") and sent.content.endswith("\n```")
+            assert sent.content.startswith(HARNESS_OPEN) and sent.content.endswith("\n```")
             assert sent.content.count("```") == 2
             assert len(sent.content) <= 2000
             assert FOOTER_MARKER not in sent.content
@@ -386,7 +388,7 @@ def test_fenced_report_bounds_footer_hygiene_and_embedded_fences(enabled):
     )
     assert len(wire) > 1
     assert all(len(chunk) <= 2000 for chunk in wire)
-    assert all(chunk.startswith("```\n") and chunk.endswith("\n```") for chunk in wire)
+    assert all(chunk.startswith(HARNESS_OPEN) and chunk.endswith("\n```") for chunk in wire)
     assert all(chunk.count("```") == 2 for chunk in wire)
     assert sum(FOOTER_MARKER in chunk for chunk in wire) == int(enabled)
     assert [strip_footer(chunk, self_authored=True) for chunk in wire] == clean

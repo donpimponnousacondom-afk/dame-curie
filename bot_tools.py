@@ -38,7 +38,7 @@ from turn_budget import current_tool_groups
 from tools import Tool
 from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text, register_secrets
 from image_media import ImageMediaError, image_mime, normalize_image
-from response_observability import FOOTER_MARKER, clean_message_content, discord_message_excerpt, prepare_delivery, record_delivery, strip_footer
+from response_observability import FOOTER_MARKER, clean_message_content, discord_message_excerpt, harness_block, prepare_delivery, record_delivery, strip_footer
 from control_defaults import parse_bool
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
@@ -4149,15 +4149,17 @@ class GuideTool(Tool):
         short = re.sub(r"\s+", " ", raw_goal)[:50].strip() or "project"
         thread_name = f"guide: {short}"
         questionnaire = (
-            f"**Guided build - {short}**\n"
-            f"<@{message.author.id}> let's nail the spec before I build it:\n"
-            "1) **Purpose / audience** - who is it for, what problem does it solve?\n"
-            "2) **Must-have features** - list 3-5 things it must do\n"
-            "3) **Look & feel** - style, vibe, colors, any reference?\n"
-            "4) **Realtime / backend** - live updates, multiplayer, accounts, or a static page?\n"
-            "5) **Data / persistence** - save state? how long should it live?\n"
+            f"Guided build - {short}\n"
+            "Let's nail the spec before I build it:\n"
+            "1) Purpose / audience - who is it for, what problem does it solve?\n"
+            "2) Must-have features - list 3-5 things it must do\n"
+            "3) Look & feel - style, vibe, colors, any reference?\n"
+            "4) Realtime / backend - live updates, multiplayer, accounts, or a static page?\n"
+            "5) Data / persistence - save state? how long should it live?\n"
             "Reply in this thread with your answers (numbers are fine). I'll then build it."
         )
+        # Root, 18 December 2026: harness text goes in a code block. The mention stays outside, so it pings.
+        questionnaire = f"<@{message.author.id}>\n{harness_block(questionnaire)}"
         thread = None
         err = None
         failure = None
@@ -5562,7 +5564,12 @@ class ShellTool(Tool):
     async def _flush_shell_progress_unlocked(
         self, message: Message, sess: _ShellProgressTurn
     ) -> None:
-        rendered = PUBLIC_ERROR_TEXT if PUBLIC_ERROR_TEXT in sess.parts else "\n\n".join(part for part in sess.parts if part)
+        # Root, 18 December 2026: shell progress is harness text in a code block. PUBLIC_ERROR_TEXT stays plain.
+        rendered = (
+            PUBLIC_ERROR_TEXT
+            if PUBLIC_ERROR_TEXT in sess.parts
+            else harness_block("\n\n".join(part for part in sess.parts if part), 1990)
+        )
         formatted = self._format_ansi_message(rendered)
         if sess.posted is None:
             sess.posted = await message.channel.send(formatted)
