@@ -130,7 +130,10 @@ def _patch_voice_recv_dm_hook() -> None:
         elif op == VIDEO:
             uid = int(data["user_id"])
             vc._add_ssrc(uid, data["audio_ssrc"])
-            streams = VoiceVideoStreams(data=cast("Any", data), vc=vc)
+            # discord.py-self 2.2 turns the stream payloads into VoiceStream
+            # objects before this hook runs. voice_recv reads payload dicts.
+            payload = {**data, "streams": [s.to_dict() for s in data["streams"]]}
+            streams = VoiceVideoStreams(data=cast("Any", payload), vc=vc)
             vc.dispatch("voice_member_video", _vc_member(vc, uid), streams)
 
         elif op == CLIENT_DISCONNECT:

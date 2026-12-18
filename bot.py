@@ -5330,7 +5330,7 @@ class DameCurieBot(commands.Bot):
             return False
 
     async def _disconnect_all_voice(self):
-        """User accounts can only be in one voice session. Leave guild VC before a DM call."""
+        """User accounts can only be in one voice session. Leave it before a new connection."""
         left = []
         for key in list(self._vc_sinks):
             sink = self._vc_sinks.pop(key, None)
@@ -6621,6 +6621,14 @@ class DameCurieBot(commands.Bot):
         if voice_recv is None:
             raise RuntimeError(
                 f"voice receive module is unavailable: {_voice_recv_import_error}"
+            )
+        if self.voice_clients:
+            # discord.py-self 2.2 refuses a second voice connection in any server.
+            left = await self._disconnect_all_voice()
+            logger.info(
+                "Left existing voice before joining %s: %s",
+                getattr(channel, "id", "?"),
+                left,
             )
         attempts = (
             {"cls": voice_recv.VoiceRecvClient, "self_deaf": False, "self_mute": False},
