@@ -4963,7 +4963,14 @@ class MoreToolsTool(Tool):
         if group not in TOOL_DISCOVERY_GROUPS:
             return f"Unknown tool group: {group}"
         groups.add(group)
-        return f"Expanded the {group} tool group for the next model call."
+        platform = self.bot._message_tool_platform(message)
+        visible = self.bot._turn_tool_names(platform, message)
+        members = visible.intersection(TOOL_DISCOVERY_GROUPS[group])
+        if group == "plugins":
+            members.update(visible.difference(self.bot.tools))
+        if not members:
+            return f"Error: No tools in group '{group}' are available for this turn."
+        return f"{group} tools for the next call: {', '.join(sorted(members))}."
 
 
 def _shell_workspace() -> Path:
@@ -7861,15 +7868,15 @@ class UpdateServerPromptTool(Tool):
 
     Same effect as the `!prompt <text>` command but invokable from
     inside an LLM turn - Dame Curie can edit its own per-server instructions
-    when it has a reason. Pass server_id (numeric snowflake) or pass 'DM'
-    for the DM default. Pass empty text to clear the per-server prompt.
+    when an admin asks. The current server or DM is the default target.
+    Pass empty text to clear the per-server prompt.
     """
 
     def get_description(self) -> str:
         return (
             f"Admin-only: rewrite or clear the per-server custom prompt (same as `{getattr(self.bot, 'command_prefix', '!')}prompt`). "
-            "Params: server_id (snowflake or 'DM'), text (empty or '__CLEAR__' "
-            "to clear)."
+            "Provide text. Use empty text or '__CLEAR__' to clear. "
+            "Omit server_id for the current server or DM. Otherwise use a server id or 'DM'."
         )
 
     async def execute(
@@ -7881,17 +7888,21 @@ class UpdateServerPromptTool(Tool):
     ) -> str:
         if not tool_authorized(self.bot, message, "update_server_prompt"):
             return "Error: server-prompt rewrites are restricted to admins."
-        if not server_id or not str(server_id).strip():
-            return "Error: 'server_id' is required (numeric snowflake or 'DM')."
+        if text is None:
+            return "Error: 'text' is required. Use empty text to clear the prompt."
+        if server_id is None:
+            server_id = str(message.guild.id) if message.guild else "DM"
+        elif not server_id or not str(server_id).strip():
+            return "Error: 'server_id' cannot be blank. Omit it for the current server or DM."
         server_id = str(server_id).strip()
         # Soft cap mirrors the personality cap.
-        if text is not None and len(str(text)) > 4000:
+        if len(str(text)) > 4000:
             return (
                 f"Error: text is {len(text)} chars; the soft cap is 4000. "
                 "Per-server prompts over 4000 chars are context-killers."
             )
 
-        text_str = "" if text is None else str(text)
+        text_str = str(text)
         cleared = text_str.strip() in ("", "__CLEAR__")
 
         try:

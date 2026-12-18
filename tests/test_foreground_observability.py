@@ -391,7 +391,7 @@ def test_foreground_raw_update_preserves_file_and_final_reply(
     [
         "plain", "beside_update", "repeat_update", "beside_no_response", "ack_alone", "cleanup_empty", "blank_followup", "limit_cleanup_empty", "terminal", "followup", "followup_incomplete", "empty_followup", "incomplete",
         "beside_final_send", "beside_silent", "early_update_refused", "beside_disabled",
-        "expanded_catalog_fallback",
+        "expanded_catalog", "expanded_catalog_overflow",
         "incomplete_partial", "incomplete_truncated", "reasoning_only", "incomplete_empty",
         "configured_output_64000", "configured_output_omitted",
         "native_continuations_unlimited", "native_continuations_limited", "native_round_limit",
@@ -406,7 +406,8 @@ def test_real_foreground_handler_preserves_producing_call(
         bot, message = foreground_bot, Message()
         first = measured_call
         second = replace(first, call_id="B", model="model-B", ttft_ms=777)
-        if mode == "expanded_catalog_fallback":
+        expand_catalog = mode in {"expanded_catalog", "expanded_catalog_overflow"}
+        if expand_catalog:
             descriptions = {
                 name: name for name in CORE_TOOL_NAMES.union(*TOOL_DISCOVERY_GROUPS.values())
                 if name in TOOL_PARAMETERS
@@ -416,7 +417,8 @@ def test_real_foreground_handler_preserves_producing_call(
                 for name in descriptions
             }
             bare_chars = len(json.dumps(build_openai_tools(bot.tools), ensure_ascii=False, separators=(",", ":")))
-            padding = max(0, (74000 - bare_chars + len(bot.tools) - 1) // len(bot.tools))
+            target = 74000 if mode == "expanded_catalog_overflow" else 45000
+            padding = max(0, (target - bare_chars + len(bot.tools) - 1) // len(bot.tools))
             for name in descriptions:
                 descriptions[name] += " " + "synthetic".ljust(padding, "x")
             bot._control["prompt_context_budget"] = 96000
@@ -437,7 +439,7 @@ def test_real_foreground_handler_preserves_producing_call(
             budget_spy = Mock(wraps=DameCurieBot._apply_prompt_budget)
             monkeypatch.setattr(DameCurieBot, "_apply_prompt_budget", budget_spy)
         configure_dispatch(
-            bot, expand_catalog=mode == "expanded_catalog_fallback",
+            bot, expand_catalog=expand_catalog,
             native_continuations=mode in {"native_continuations_unlimited", "native_continuations_limited", "native_round_limit"},
         )
         flushed_turns = []
@@ -692,7 +694,7 @@ def test_real_foreground_handler_preserves_producing_call(
                 )
                 responses[1] = incomplete
             bot._generate_response = AsyncMock(side_effect=responses)
-        elif mode == "expanded_catalog_fallback":
+        elif expand_catalog:
             calls = [
                 {
                     "id": f"expand-{group}",
@@ -706,7 +708,7 @@ def test_real_foreground_handler_preserves_producing_call(
             ]
             responses = [
                 ProviderResult("expand the catalog", tool_calls=calls, metrics=first),
-                ProviderResult("fallback completed", metrics=second),
+                ProviderResult("catalog expanded", metrics=second),
             ]
             bot._generate_response = AsyncMock(side_effect=responses)
         else:
@@ -1012,36 +1014,38 @@ def test_real_foreground_handler_preserves_producing_call(
                     for sent in message.channel.sent
                 )
             return
-        if mode == "expanded_catalog_fallback":
-            assert bot._generate_response.await_count == 2
-            assert bot._dispatch_tool_calls.await_count == 2
+        if expand_catalog:
             budget_calls = budget_spy.call_args_list
             expanded_tools = max((call.args[2] for call in budget_calls), key=len)
-            core_tools = budget_calls[-1].args[2]
+            core_tools = budget_calls[0].args[2]
             expanded_schema_chars = len(json.dumps(expanded_tools, ensure_ascii=False, separators=(",", ":")))
-            assert 73000 <= expanded_schema_chars < 78000
-            # The tool tail has its own allowance, so the expanded catalog is
-            # shed because it alone exceeds the base budget.
-            assert any(call.args[2] == expanded_tools for call in budget_calls)
             assert {
                 tool["function"]["name"] for tool in core_tools
             } == CORE_TOOL_NAMES.intersection(bot.tools)
             assert DameCurieBot._prompt_budget_chars(bot) == 72000
+            if mode == "expanded_catalog_overflow":
+                assert 73000 <= expanded_schema_chars < 78000
+                assert bot._generate_response.await_count == 1
+                assert bot._dispatch_tool_calls.await_count == 1
+                assert "exceed the prompt budget" in message.channel.sent[-1].content
+                assert "the prompt did not fit" in bot._failure_notices.pending("100")[1]
+                return
+            assert bot._generate_response.await_count == 2
+            assert bot._dispatch_tool_calls.await_count == 2
             followup_call = bot._generate_response.call_args_list[1]
             followup_messages = followup_call.args[0]
             followup_tools = followup_call.kwargs["tools"]
-            assert {
-                tool["function"]["name"] for tool in followup_tools
-            } == CORE_TOOL_NAMES.intersection(bot.tools)
+            assert followup_tools == expanded_tools
+            assert {tool["function"]["name"] for tool in followup_tools} == set(bot.tools)
             followup_chars = len(json.dumps(followup_tools, ensure_ascii=False, separators=(",", ":"))) + sum(
                 DameCurieBot._message_content_chars(item) for item in followup_messages
             )
-            assert followup_chars <= DameCurieBot._prompt_budget_chars(bot)
+            assert followup_chars <= DameCurieBot._prompt_budget_chars(bot) + 24000
             assert followup_messages[0]["content"] == personality
             assert followup_messages[1]["content"] == server
             assert followup_messages[2]["content"].startswith("## Tools\n")
             assert "send_message" in followup_messages[2]["content"]
-            assert "inbox_list" not in followup_messages[2]["content"]
+            assert "inbox_list" in followup_messages[2]["content"]
             assert followup_messages[3]["content"] == "Protected live input sentinel"
             assistant_calls = next(
                 item for item in followup_messages if item.get("role") == "assistant"

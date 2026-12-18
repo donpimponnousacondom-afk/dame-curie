@@ -1919,7 +1919,10 @@ class RAGMemoryManager:
 
         import hashlib as _hashlib
 
-        content_hash = _hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        # Two identical tool calls are separate events. Content deduplication
+        # moved the old row to the end with its original timestamp.
+        dedup_key = f"tool:{msg_id}" if message.get("is_tool") else normalized
+        content_hash = _hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()
 
         # Build metadata from extra fields. We ENRICH with structured
         # signals the embed model can't see: author (formatted as

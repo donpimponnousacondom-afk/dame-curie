@@ -349,6 +349,7 @@ from operator_commands import (  # noqa: E402
 from prompt_storage import PromptStorageError, get_prompt_store  # noqa: E402
 from context_budget import (  # noqa: E402
     BudgetPlan,
+    Transcript,
     allocate,
     fit_lines,
     weights_from_control,
@@ -1055,10 +1056,9 @@ DISCORD_CHAT_PROTOCOL = (
     "[RESPOND TO THIS]. Don't answer older turns or other speakers who "
     "didn't ping you.\n"
     "Ping with exactly <@USER_ID> - no backticks, no markdown, no @Name(id).\n"
-    "In that history each line starts with its time. On a user line, the speaker's "
-    "name and id follow, then optional reply and mention notes in braces. Your own "
-    "lines hold your text, then an optional reply note in braces. A run of your "
-    "lines starts with [Dame Curie]. "
+    "Each history entry has a time. User entries give a name and id, then optional "
+    "reply and mention notes in braces. Your entries start with [Dame Curie]. "
+    "Entries marked [Tool] are past calls. Their results can be shortened. "
     "Attribute by ID, never by a similar nickname. If unsure who said it, say so.\n"
     "The times, the Name(id) labels, [Dame Curie] and the notes in braces are "
     "history metadata. Never copy them into a reply.\n"
@@ -12520,53 +12520,9 @@ class DameCurieBot(commands.Bot):
                     else:
                         for index in reversed(custom_indices):
                             del messages[index]
-                    expanded_groups = current_tool_groups()
-                    try:
-                        messages = DameCurieBot._apply_prompt_budget(
-                            self, messages, provider_tools
-                        )
-                    except PromptBudgetExceeded:
-                        if not expanded_groups:
-                            raise
-                        expanded_groups.clear()
-                        visible_tool_names = tuple(
-                            sorted(self._turn_tool_names(platform, message, content))
-                        )
-                        openai_tools = self._build_openai_tools(
-                            platform, message=message, content=content
-                        )
-                        custom_tool_calls, provider_tools = self._select_tool_protocol(
-                            openai_tools
-                        )
-                        refreshed_tool_prompt = DameCurieBot._tool_system_prompt(
-                            self, platform, message=message, content=content
-                        )
-                        for item in messages:
-                            if item.get("role") == "system" and str(
-                                item.get("content") or ""
-                            ).startswith(("## Tools\n", "## Available tools\n")):
-                                item["content"] = refreshed_tool_prompt
-                                break
-                        custom_indices = [
-                            index
-                            for index, item in enumerate(messages)
-                            if item.get("role") == "system"
-                            and str(item.get("content") or "").startswith(
-                                "Custom tool protocol:"
-                            )
-                        ]
-                        if custom_tool_calls:
-                            custom_text = custom_tool_prompt(list(visible_tool_names))
-                            if custom_indices:
-                                messages[custom_indices[0]]["content"] = custom_text
-                            else:
-                                messages.insert(2, {"role": "system", "content": custom_text})
-                        else:
-                            for index in reversed(custom_indices):
-                                del messages[index]
-                        messages = DameCurieBot._apply_prompt_budget(
-                            self, messages, provider_tools
-                        )
+                    messages = DameCurieBot._apply_prompt_budget(
+                        self, messages, provider_tools
+                    )
                 if not tool_results:
                     break
                 if not _tool_results_need_followup(tool_results):
@@ -12589,57 +12545,9 @@ class DameCurieBot(commands.Bot):
                 # whole rounds so an assistant turn is never separated from
                 # the role=tool messages holding its tool_call_ids.
                 conversation_tail = trim_tool_tail(conversation_tail)
-                expanded_groups = current_tool_groups()
-                try:
-                    result_messages = DameCurieBot._apply_prompt_budget(
-                        self,
-                        [dict(item) for item in messages] + list(conversation_tail),
-                        provider_tools,
-                    )
-                except PromptBudgetExceeded:
-                    if not expanded_groups:
-                        raise
-                    expanded_groups.clear()
-                    visible_tool_names = tuple(
-                        sorted(self._turn_tool_names(platform, message, content))
-                    )
-                    openai_tools = self._build_openai_tools(
-                        platform, message=message, content=content
-                    )
-                    custom_tool_calls, provider_tools = self._select_tool_protocol(
-                        openai_tools
-                    )
-                    refreshed_tool_prompt = DameCurieBot._tool_system_prompt(
-                        self, platform, message=message, content=content
-                    )
-                    for item in messages:
-                        if item.get("role") == "system" and str(
-                            item.get("content") or ""
-                        ).startswith(("## Tools\n", "## Available tools\n")):
-                            item["content"] = refreshed_tool_prompt
-                            break
-                    custom_indices = [
-                        index
-                        for index, item in enumerate(messages)
-                        if item.get("role") == "system"
-                        and str(item.get("content") or "").startswith(
-                            "Custom tool protocol:"
-                        )
-                    ]
-                    if custom_tool_calls:
-                        custom_text = custom_tool_prompt(list(visible_tool_names))
-                        if custom_indices:
-                            messages[custom_indices[0]]["content"] = custom_text
-                        else:
-                            messages.insert(2, {"role": "system", "content": custom_text})
-                    else:
-                        for index in reversed(custom_indices):
-                            del messages[index]
-                    result_messages = DameCurieBot._apply_prompt_budget(
-                        self,
-                        [dict(item) for item in messages] + list(conversation_tail),
-                        provider_tools,
-                    )
+                result_messages = DameCurieBot._apply_prompt_budget(
+                    self, messages + conversation_tail, provider_tools
+                )
                 await self._acquire_ai_slot(
                     timeout=ai_timeout, priority="user", key=channel_id
                 )
@@ -14351,8 +14259,16 @@ class DameCurieBot(commands.Bot):
         descriptions = {} if native else {
             name: tools[name].get_description() for name in names
         }
+        discoverable = set()
+        if "more_tools" in names:
+            disabled = set(self._control.get("disabled_tools", []) or [])
+            discoverable = {
+                name for name in self._compatible_tool_names(platform) - disabled
+                if name in tools and tool_authorized(self, message, name)
+            }
         return tool_system_prompt(
-            names, descriptions, native=native, background=JOB_TURN.get()
+            names, descriptions, native=native, background=JOB_TURN.get(),
+            discoverable=discoverable,
         )
 
     @staticmethod
@@ -14965,16 +14881,24 @@ class DameCurieBot(commands.Bot):
             ),
             None,
         )
-        # The tool tail of the current turn has its own allowance, so the model
-        # keeps its own work without growing plain chat prompts.
+        # Notices and automatic lookups after the live input use the base
+        # budget. Only the current tool rounds have a separate allowance.
         base_budget = budget
-        tail_chars = (
-            sum(DameCurieBot._message_content_chars(m) for m in out[live_input + 1 :])
-            if live_input is not None
-            else 0
-        )
+        tail_start = live_input + 1 if live_input is not None else len(out)
+        while tail_start < len(out) and out[tail_start].get("role") == "system":
+            tail_start += 1
+        tail_chars = sum(DameCurieBot._message_content_chars(m) for m in out[tail_start:])
         budget = base_budget + min(tail_chars, TOOL_TAIL_MAX_CHARS)
-        if total <= budget:
+        history_index = next(
+            (i for i, item in enumerate(out[:live_input]) if isinstance(item.get("content"), Transcript)),
+            None,
+        )
+        history_limit = max(
+            1000, min(_safe_int(self._control.get("memory_context_budget"), 48000), 96000)
+        )
+        if total <= budget and (
+            history_index is None or len(out[history_index]["content"]) <= history_limit
+        ):
             return out
 
         protected_messages = {id(out[0])} if out else set()
@@ -14998,7 +14922,6 @@ class DameCurieBot(commands.Bot):
                 protected_messages.add(id(item))
         if live_input is not None:
             protected_messages.add(id(out[live_input]))
-            tail_start = live_input + 1
             groups = tool_tail_groups(out[tail_start:])
             dropped_groups = 0
             dropped_chars = 0
@@ -15022,26 +14945,24 @@ class DameCurieBot(commands.Bot):
                     "Prompt budget dropped %d older tool round(s), %d chars",
                     dropped_groups, dropped_chars,
                 )
-            for item in out:
-                content = item.get("content")
-                if (
-                    total > budget
-                    and item.get("role") == "user"
-                    and isinstance(content, str)
-                    and content.startswith("<previous_conversation>\n")
-                ):
-                    lines = content.splitlines(keepends=True)
-                    original_chars = len(content)
-                    while total > budget and len(lines) > 3:
-                        total -= len(lines.pop(1))
-                    item["content"] = "".join(lines)
-                    discarded_chars = original_chars - len(item["content"])
-                    if discarded_chars:
-                        logger.info(
-                            "Prompt budget discarded %s oldest transcript characters",
-                            discarded_chars,
-                        )
-                    break
+
+        if history_index is not None:
+            history = out[history_index]["content"]
+            available = min(history_limit, len(history) + budget - total)
+            fitted = history.fit(available)
+            if not fitted.rows or len(fitted) > history_limit:
+                del out[history_index]
+                history_index = None
+                total -= len(history)
+            else:
+                out[history_index]["content"] = fitted
+                total -= len(history) - len(fitted)
+            if len(fitted.rows) != len(history.rows) or history_index is None:
+                logger.info(
+                    "Prompt budget kept %d of %d transcript entries",
+                    len(fitted.rows) if history_index is not None else 0,
+                    len(history.rows),
+                )
 
         for index in range(len(out) - 1, -1, -1):
             if total <= budget:
@@ -15056,6 +14977,9 @@ class DameCurieBot(commands.Bot):
             item["content"] = DameCurieBot._trim_middle(old, target)
             total -= len(old) - len(item["content"])
 
+        if total > budget and history_index is not None:
+            total -= len(out.pop(history_index)["content"])
+            logger.info("Prompt budget dropped the last transcript entry")
         if total > budget:
             raise PromptBudgetExceeded()
         return out
@@ -15147,8 +15071,9 @@ class DameCurieBot(commands.Bot):
         custom_prompt = self.memory.get_server_prompt(server_id)
         server_prompt_text = ""
         server_prompt_diagnostic = ""
+        platform = DameCurieBot._message_tool_platform(self, message)
         tool_prompt = DameCurieBot._tool_system_prompt(
-            self, message=message, content=user_message
+            self, platform, message=message, content=user_message
         )
         personality = (
             self._get_personality()
@@ -15219,21 +15144,10 @@ class DameCurieBot(commands.Bot):
             f"User: {message.author.display_name} ({message.author.id}, {user_kind}) | {local_now.strftime('%a %Y-%m-%d %H:%M %Z')} | Channel: #{channel_name} ({channel_id}, {channel_kind})"
         )
         # ─── per-tier context budget ────────────────────────────────────
-        # Every lookup tier below (long-term facts, recalled messages, cached
-        # web results, cross-context facts, and the entity profile) used to be
-        # capped only by an item count. Item counts are a bad proxy for size -
-        # fifty one-line facts and fifty paragraphs differ by two orders of
-        # magnitude - so their combined size swung wildly, and the transcript,
-        # which is assembled last and sits in the middle of the message list
-        # where _apply_prompt_budget cannot reach it, absorbed every overshoot.
-        #
-        # Now each tier gets a hard character budget carved out of what the
-        # prompt can actually afford. The transcript's own share is not spent
-        # here: its budget is computed further down from what is genuinely
-        # left, so anything a lookup tier does not use flows to the running
-        # conversation, which is the tier worth protecting.
+        # Bound each lookup tier. The transcript can use any space left
+        # after the actual system blocks, live input and schemas are known.
         planned_tools = DameCurieBot._build_openai_tools(
-            self, "discord", message=message, content=user_message
+            self, platform, message=message, content=user_message
         )
         schema_chars = (
             len(json.dumps(planned_tools, ensure_ascii=False, separators=(",", ":")))
@@ -15702,126 +15616,38 @@ class DameCurieBot(commands.Bot):
         memory = await self.memory.get_channel_memory(channel_id)
         _mark("history")
         if memory:
-            # 2026-07-19: Discord chat does not need a 200k-char dump. Keep
-            # the running thread, not every shell log from an hour ago.
-            # Operators can still raise memory_context_budget; this clamp
-            # stops a fat control file from walking the request past the
-            # model's useful window.
-            budget = max(
-                1000,
-                min(
-                    _safe_int(
-                        self._control.get("memory_context_budget", 48000) or 48000,
-                        48000,
-                    ),
-                    96000,
-                ),
-            )
-            # The transcript is a single message in the MIDDLE of the list, and
-            # _apply_prompt_budget only trims system messages plus the two ends
-            # - so an oversized transcript survives every later trim and takes
-            # the request past the context window. Default memory_context_budget
-            # (200k) is on its own larger than the default whole-prompt budget
-            # (180k after the output reserve), so clamp the transcript to what
-            # is actually left once the system blocks are paid for.
-            reserved = (
-                sum(DameCurieBot._message_content_chars(m) for m in messages)
-                + sum(len(p) for p in dynamic_parts)
-                + len(JAILBREAK_PROMPT)
-                + 4000  # live user turn, media summary, music context
-            )
-            budget = max(
-                1000, min(budget, DameCurieBot._prompt_budget_chars(self) - reserved)
-            )
-            count = max(
-                0,
-                min(
-                    _safe_int(
-                        self._control.get("memory_history_messages", 500) or 500,
-                        500,
-                    ),
-                    2000,
-                ),
-            )
+            count = max(0, min(_safe_int(self._control.get("memory_history_messages"), 40), 2000))
             if self._is_short_live_turn(message, user_message):
-                # With the short-turn gate on, a short turn keeps 40 lines of
-                # this channel's transcript and skips RAG and cross-context.
                 count = min(count, 40)
+            tool_limit = max(0, min(_safe_int(self._control.get("tool_history_messages"), 8), 50))
             current_message_id = getattr(message, "id", None)
-            # Slide the history window in BLOCKS, not one message per turn.
-            # `memory[-count:]` drops exactly one old turn every time a new
-            # message arrives, so the transcript starts at different bytes on
-            # every single request and no provider-side prefix cache can ever
-            # hit once a channel has filled the window. Snapping the cut to a
-            # fixed boundary keeps the same start for a block of turns; the
-            # window overshoots `count` by at most one block, which the char
-            # budget below still bounds.
-            block = max(1, min(16, count // 8))
-            start = max(0, len(memory) - count)
-            recent_memory = memory[start - (start % block) :] if count else []
-            recent_ids = {id(msg) for msg in recent_memory}
-            tool_limit = max(
-                0,
-                min(
-                    _safe_int(self._control.get("tool_history_messages", 20) or 20, 20),
-                    50,
-                ),
-            )
-            tool_history = (
-                [
-                    msg
-                    for msg in memory
-                    if msg.get("is_tool") and id(msg) not in recent_ids
-                ][-tool_limit:]
-                if tool_limit
-                else []
-            )
-            context_memory = tool_history + list(recent_memory)
-            self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
-            # 2026-07-21: build the channel history as a real conversation
-            # transcript (user/assistant turns), not a single flat system
-            # block. The previous form labelled prior turns "background only;
-            # do not answer these" and the model took that literally - the
-            # bot lost track of who said what two messages ago. With proper
-            # role alternation the provider can attribute turns to authors
-            # and the model genuinely "remembers" the running conversation.
-            # Walks oldest→newest and tracks role so the last turn in the
-            # list always has the opposite role of the next live user
-            # message (which is appended below). Consecutive same-author
-            # turns are merged into one turn so the model doesn't see
-            # "Alice: ... Alice: ... Alice: ..." split across roles.
-            turn_sequences: list[dict] = []
-            current_turn: dict | None = None
-
-            def _flush_turn():
-                nonlocal current_turn
-                if current_turn is not None and current_turn.get("parts"):
-                    current_turn["content"] = "\n".join(current_turn["parts"])
-                    turn_sequences.append(current_turn)
-                current_turn = None
-
-            def _new_turn(role: str):
-                nonlocal current_turn
-                _flush_turn()
-                current_turn = {"role": role, "parts": []}
-
-            for msg in context_memory:
-                if current_message_id is not None and str(msg.get("message_id")) == str(
-                    current_message_id
-                ):
+            chat_indices = []
+            tool_indices = []
+            for index, msg in enumerate(memory):
+                if current_message_id is not None and str(msg.get("message_id")) == str(current_message_id):
                     continue
-                # relative=False: see _format_context_timestamp - a re-rendered
-                # "12m ago" on every replayed line invalidates the cached prefix.
-                stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
                 if msg.get("is_tool"):
-                    line = (
-                        f"[{stamp}] [Tool] {msg.get('content', '')[:4000]}"
-                        if stamp
-                        else f"[Tool] {msg.get('content', '')[:4000]}"
-                    )
-                    if current_turn is None or current_turn.get("role") != "user":
-                        _new_turn("user")
-                    current_turn["parts"].append(line)
+                    tool_indices.append(index)
+                else:
+                    chat_indices.append(index)
+
+            # Count chat separately so a tool batch cannot move the chat window.
+            block = max(1, min(16, count // 8))
+            start = max(0, len(chat_indices) - count)
+            chat_indices = chat_indices[start - start % block :] if count else []
+            tool_indices = tool_indices[-tool_limit:] if tool_limit else []
+            self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
+            history_rows: list[tuple[bool, str]] = []
+            for index in sorted(chat_indices + tool_indices):
+                msg = memory[index]
+                stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
+                header = f"[{stamp}] " if stamp else ""
+                if msg.get("is_tool"):
+                    recent = index in tool_indices[-2:] and (not chat_indices or index >= chat_indices[0])
+                    preview = DameCurieBot._trim_middle(msg.get("content", ""), 4000 if recent else 600)
+                    if not recent:
+                        preview = " ".join(preview.splitlines())
+                    history_rows.append((True, f"{header}[Tool] {preview}"))
                     continue
                 author = str(msg.get("author", "?"))
                 author_id = str(msg.get("author_id") or "")
@@ -15842,7 +15668,6 @@ class DameCurieBot(commands.Bot):
                 is_self = bool(self_user_id and author_id == self_user_id) or (
                     not author_id and author in self_names
                 )
-                role = "assistant" if is_self else "user"
                 if not is_self:
                     if author_id:
                         author_label = f"{author}({author_id})"
@@ -15868,8 +15693,7 @@ class DameCurieBot(commands.Bot):
                 relation = (
                     " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
                 )
-                header = f"[{stamp}] " if stamp else ""
-                content_str = str(msg.get("content", ""))[:2500]
+                content_str = DameCurieBot._trim_middle(msg.get("content", ""), 2500)
                 # User lines get a 'Name(id) {notes}:' prefix so the model
                 # knows who is speaking. Your own lines get your text, then
                 # the reply note in braces: in a busy channel it shows which
@@ -15877,7 +15701,7 @@ class DameCurieBot(commands.Bot):
                 # your text. Root, 1 November 2026: braces, not square
                 # brackets; the model copied "[reply_to=@SirRooT]" before.
                 if is_self:
-                    line = f"{header}{content_str}"
+                    line = f"[Dame Curie] {header}{content_str}"
                     if reply_bit:
                         line += " {" + reply_bit + "}"
                 else:
@@ -15888,76 +15712,9 @@ class DameCurieBot(commands.Bot):
                 reactions = annotate(msg) if callable(annotate) else ""
                 if reactions:
                     line = f"{line} {reactions}"
-                if current_turn is None or current_turn.get("role") != role:
-                    _new_turn(role)
-                current_turn["parts"].append(line)
-            _flush_turn()
-            # Walk the sequence and merge consecutive same-author messages
-            # into a single turn so role alternation isn't broken by a user
-            # who posts twice in a row (the OpenAI-style API requires
-            # alternating user/assistant turns; same-role adjacent turns
-            # are dropped by some providers and confuse others).
-            merged: list[dict] = []
-            for turn in turn_sequences:
-                if merged and merged[-1]["role"] == turn["role"]:
-                    merged[-1]["content"] = (
-                        merged[-1].get("content", "") + "\n" + turn.get("content", "")
-                    )
-                else:
-                    merged.append(dict(turn))
-            # The live message is appended as a final user turn below. To
-            # avoid two same-role user turns back-to-back (which providers
-            # reject), if the last merged turn is also a user turn we merge
-            # the live message into it; otherwise we leave the alternation
-            # alone. (The live message is always user role.)
-            used = 0
-            for turn in merged:
-                # Each line already starts with its own time. 1 November 2026:
-                # a second turn-level time doubled it on the first line.
-                content = turn.get("content", "").strip()
-                turn["_rendered"] = content
-                used += len(content)
-            # Apply budget by trimming oldest turns first (front of the
-            # list). Drop whole turns so we never cut a turn in half or
-            # break role alternation. We keep at least the most recent turn
-            # so the model always sees the latest exchange.
-            #
-            # Trim with hysteresis: once eviction is needed, go down to 85% of
-            # the budget rather than stopping at the first turn that fits.
-            # Stopping exactly at the budget means the next turn pushes it over
-            # again and evicts one more - a transcript whose first bytes move
-            # on every request, which no prefix cache can reuse.
-            if merged and used > budget:
-                target = int(budget * 0.85)
-                while len(merged) > 1 and used > target:
-                    used -= len(merged[0].get("_rendered", ""))
-                    merged.pop(0)
-            # 2026-07-25: wrap ALL conversation history in a single user
-            # message with <previous_conversation> delimiters. The old code
-            # appended each turn as a separate user/assistant message with
-            # `Name(snowflake_id): text` format - the model (minimax-m3)
-            # couldn't tell "history I read" from "content I produce" and
-            # just parroted the transcript back verbatim, including its own
-            # previous replies and the internal metadata block. Wrapping
-            # everything in one delimited block makes the model treat it as
-            # CONTEXT to read, not content to echo. Bot's own lines get a
-            # [Dame Curie] prefix since we lose the role=assistant signal.
-            if merged:
-                history_lines = []
-                for turn in merged:
-                    content = turn.get("_rendered", "")
-                    if turn["role"] == "assistant":
-                        history_lines.append(f"[Dame Curie] {content}")
-                    else:
-                        history_lines.append(content)
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "<previous_conversation>\n"
-                        + "\n".join(history_lines)
-                        + "\n</previous_conversation>",
-                    }
-                )
+                history_rows.append((False, line))
+            if history_rows:
+                messages.append({"role": "user", "content": Transcript.render(history_rows, block)})
         # Self-repetition across turns: the last six messages can all open
         # with the same "jajaja". That pattern is only visible over the
         # transcript, and the model fails to notice it in its own history.
@@ -16063,7 +15820,7 @@ class DameCurieBot(commands.Bot):
             messages[-1]["content"] += "\n\n" + current
         else:
             messages.append({"role": "user", "content": current})
-        messages = DameCurieBot._apply_prompt_budget(self, messages)
+        messages = DameCurieBot._apply_prompt_budget(self, messages, planned_tools)
         _mark("budget")
         _cpu_total = time.thread_time() - _build_cpu
         if _cpu_total >= 0.2:

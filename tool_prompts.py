@@ -219,7 +219,8 @@ LEAN_TOOL_PROTOCOL = (
 
 
 def tool_system_prompt(
-    names: list[str], descriptions: dict[str, str], *, native: bool, background: bool = False
+    names: list[str], descriptions: dict[str, str], *, native: bool, background: bool = False,
+    discoverable: set[str] | None = None,
 ) -> str:
     """Render already-selected tools without reading identity, controls or storage."""
     groups = contract_groups(names)
@@ -260,10 +261,16 @@ def tool_system_prompt(
             "Do not invent tags beyond the schema above."
         )
     if "more_tools" in names:
-        groups = ", ".join(TOOL_DISCOVERY_GROUPS)
+        directory = []
+        for group, members in TOOL_DISCOVERY_GROUPS.items():
+            available = sorted(members.intersection(discoverable or ()))
+            if group == "plugins":
+                available.append("enabled plugins")
+            if available:
+                directory.append(f"{group} -> {', '.join(available)}")
         header += (
-            "\n\nCall only tools listed above. If a needed tool is absent, call more_tools "
-            f"with one group: {groups}; use it only after its schema arrives on the next turn."
+            "\n\nCall only tools listed above. For an absent tool, call more_tools(group=...) first. "
+            "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
     if "spawn_background" in names:
         header += (

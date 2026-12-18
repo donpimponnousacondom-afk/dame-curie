@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from bot import DameCurieBot, ToolCircuitBreaker
+from bot_tools import MoreToolsTool, UpdateServerPromptTool
+from turn_budget import TOOL_GROUPS_CONTEXT
 
 
 class FakeTool:
@@ -116,6 +118,39 @@ def test_disabled_tools_still_hidden():
     assert "shell" not in catalog
     assert "youtube" not in catalog
     assert "image_generator" not in catalog
+
+
+def test_tool_directory_leads_to_the_authorized_schema() -> None:
+    """The directory can describe a tool without enabling it before discovery."""
+    bot = _live_bot()
+    bot.tools["more_tools"] = MoreToolsTool(bot)
+    bot._message_tool_platform = DameCurieBot._message_tool_platform.__get__(bot)
+    bot.tools["update_server_prompt"] = UpdateServerPromptTool(bot)
+    bot._control["disabled_tools"] = ["send_meme"]
+    msg = _msg("prompt")
+    msg.author = SimpleNamespace(id=1)
+    token = TOOL_GROUPS_CONTEXT.set(set())
+    try:
+        for native in (True, False):
+            bot._control["native_tool_calls"] = native
+            directory = bot._tool_system_prompt(message=msg).split("## Tool contract")[0]
+            assert "workflow -> update_server_prompt" in directory
+            assert "send_meme" not in directory
+        bot._control["native_tool_calls"] = True
+        assert "update_server_prompt" not in _tool_names(bot, msg, msg.content)
+        result = asyncio.run(bot.tools["more_tools"].execute(msg, group="workflow"))
+        assert result == "workflow tools for the next call: update_server_prompt."
+        tools = bot._build_openai_tools(message=msg)
+        update = next(t["function"] for t in tools if t["function"]["name"] == "update_server_prompt")
+        assert "server_id" not in update["parameters"]["required"]
+        assert "text" in update["parameters"]["required"]
+        msg.author.id = 2
+        denied = asyncio.run(bot.tools["more_tools"].execute(msg, group="workflow"))
+        assert "No tools in group 'workflow'" in denied
+        assert "update_server_prompt" not in _tool_names(bot, msg, msg.content)
+        assert "update_server_prompt" not in bot._tool_system_prompt(message=msg).split("## Tool contract")[0]
+    finally:
+        TOOL_GROUPS_CONTEXT.reset(token)
 
 
 def test_short_live_turn_for_watch_followup_not_hard_ping():

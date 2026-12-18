@@ -607,8 +607,8 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     ),
     "update_server_prompt": _obj(
         {
-            "text": _str("New per-server prompt"),
-            "server_id": _str("Optional guild id; defaults to the current server"),
+            "text": _str("New prompt. Use empty text or '__CLEAR__' to clear it."),
+            "server_id": _str("Optional server id or 'DM'. Defaults to the current server or DM."),
         },
         ["text"],
     ),

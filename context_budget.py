@@ -5,11 +5,7 @@ transcript, semantically-recalled long-term facts, what we know about the
 person talking, cross-context facts, and cached web results. Before this
 module each tier was capped by an *item count* (``long_term_memory_max_items``,
 ``cross_context_max_items``, …) and only the transcript had a character
-budget. Item counts are a terrible proxy for size: fifty one-line facts and
-fifty paragraph-long ones differ by two orders of magnitude, so the real
-prompt size swung wildly and the transcript - trimmed last, in the middle of
-the message list where ``_apply_prompt_budget`` cannot reach it - absorbed
-every overshoot.
+budget. A count alone cannot bound the size of the prompt.
 
 What this does instead: take the characters actually available for memory,
 split them across tiers by weight, and hand each tier a hard character
@@ -66,6 +62,43 @@ DEFAULT_MINIMUMS: dict[str, int] = {
     "facts": 300,
     "web": 0,
 }
+
+
+class Transcript(str):
+    """Keep row boundaries for later tool calls. The provider receives one string."""
+
+    rows: tuple[tuple[bool, str], ...]
+    block: int
+
+    @classmethod
+    def render(cls, rows: list[tuple[bool, str]], block: int) -> Transcript:
+        """Each row contains its tool flag and its complete labelled text."""
+        body = "\n".join(text for _, text in rows)
+        history = cls(f"<previous_conversation>\n{body}\n</previous_conversation>")
+        history.rows = tuple(rows)
+        history.block = block
+        return history
+
+    def fit(self, budget: int) -> Transcript:
+        """Evict old tool records first. Keep the newest chat row until other memory can shrink."""
+        used = len(self)
+        if used <= budget:
+            return self
+        kept = []
+        for is_tool, text in self.rows:
+            if is_tool and used > budget:
+                used -= len(text) + 1
+            else:
+                kept.append((is_tool, text))
+        if used > budget:
+            # Keep the same start across small changes in the live input.
+            start = 0
+            while used > budget and start + 1 < len(kept):
+                end = min(start + self.block, len(kept) - 1)
+                used -= sum(len(text) + 1 for _, text in kept[start:end])
+                start = end
+            kept = kept[start:]
+        return Transcript.render(kept, self.block)
 
 
 @dataclass
