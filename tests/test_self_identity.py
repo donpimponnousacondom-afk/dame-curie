@@ -185,6 +185,7 @@ def test_build_messages_names_the_model_that_answers_each_turn():
     second = asyncio.run(run())
 
     assert "Your model for this reply: synthetic-model" in _volatile(first)
+    assert first[0] == second[0]
     assert "synthetic-model" not in first[0]["content"]
     assert "Your model for this reply: glm/next-model" in _volatile(second)
     assert "synthetic-model" not in _volatile(second)

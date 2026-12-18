@@ -294,3 +294,34 @@ def test_is_connected_uses_the_gateway_websocket():
     bot.is_closed = lambda: True
     bot.ws = SimpleNamespace(open=True)
     assert DameCurieBot.is_connected(bot) is False
+
+
+def test_a_model_change_only_changes_the_volatile_block():
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    memory = FakeMemory(
+        [
+            {"author": "alice", "author_id": "456", "content": "hi", "timestamp": old},
+            {"author": "Curie", "author_id": "1", "content": "hey", "timestamp": old},
+        ]
+    )
+    bot = _bot(memory)
+
+    async def run():
+        return await DameCurieBot._build_messages(bot, _message(), "latest")
+
+    first = asyncio.run(run())
+    # A provider reload replaces the main provider between turns.
+    bot.ai_provider = SimpleNamespace(model="deepseek/next-model")
+    second = asyncio.run(run())
+
+    volatile = [i for i, m in enumerate(first) if str(m["content"]).startswith("Your model for this reply: ")]
+    transcript = [i for i, m in enumerate(first) if "<previous_conversation>" in str(m["content"])]
+    assert len(volatile) == 1 and transcript and transcript[-1] < volatile[0]
+    v = volatile[0]
+    assert first[:v] == second[:v]
+    assert first[v + 1 :] == second[v + 1 :]
+    assert first[v]["content"].startswith("Your model for this reply: synthetic-model\n")
+    assert second[v]["content"].startswith("Your model for this reply: deepseek/next-model\n")
+    # A prompt budget trim keeps the head of the volatile block.
+    trimmed = DameCurieBot._trim_middle(second[v]["content"] + "x" * 5000, 512)
+    assert trimmed.startswith("Your model for this reply: deepseek/next-model\n")

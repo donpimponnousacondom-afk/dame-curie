@@ -15136,7 +15136,10 @@ class DameCurieBot(commands.Bot):
         # prefix-based caching (DeepSeek, Moonshot/Qwen via Ollama cloud,
         # xAI, etc.) match on a byte-identical PREFIX, so the volatile block
         # has to sit behind everything we want cached - not in front of it.
-        dynamic_parts: list[str] = []
+        # Root, 18 December 2026: she knows the model that answers her.
+        # A provider reload replaces ai_provider, so read it each turn.
+        # It is first, because a prompt budget trim keeps the head of this block.
+        dynamic_parts: list[str] = [f"Your model for this reply: {self.ai_provider.model}"]
         server_id = str(message.guild.id) if message.guild else "DM"
         custom_prompt = self.memory.get_server_prompt(server_id)
         server_prompt_text = ""
@@ -15212,9 +15215,6 @@ class DameCurieBot(commands.Bot):
         dynamic_parts.append(
             f"User: {message.author.display_name} ({message.author.id}, {user_kind}) | {local_now.strftime('%a %Y-%m-%d %H:%M %Z')} | Channel: #{channel_name} ({channel_id}, {channel_kind})"
         )
-        # Root, 18 December 2026: she knows the model that answers her.
-        # A provider reload replaces ai_provider, so read it each turn.
-        dynamic_parts.append(f"Your model for this reply: {self.ai_provider.model}")
         # ─── per-tier context budget ────────────────────────────────────
         # Every lookup tier below (long-term facts, recalled messages, cached
         # web results, cross-context facts, and the entity profile) used to be
