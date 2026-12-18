@@ -9367,6 +9367,7 @@ class DameCurieBot(commands.Bot):
         # Prune idle channel locks and per-channel state every 10 minutes,
         # then embed the rows that have no vector for the configured model.
         while True:
+            logger.info("%s", self.memory.recall_cache_status())
             await asyncio.sleep(600)
             try:
                 await self._prune_idle_channel_state()

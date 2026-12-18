@@ -300,7 +300,9 @@ def test_status_tool_uses_this_room_and_current_source_eligibility(
         ]
     )
     asyncio.run(manager.summarize_recent_to_ltm())
-    msg = SimpleNamespace(guild=SimpleNamespace(id=20), channel=SimpleNamespace(id=10))
+    msg = _message()
+    msg.guild = SimpleNamespace(id=20)
+    msg.channel.id = 10
     tool = ContextStatusTool(_bot(manager, {"long_term_memory_enabled": True}))
     read = asyncio.run(tool.execute(msg, channel_id="11", guild_id="33"))
     assert "Oregano" in read and "IDs 101" in read and "sentinel" not in read
@@ -316,6 +318,57 @@ def test_status_tool_uses_this_room_and_current_source_eligibility(
     assert "0 retained posts" in after and "Last committed" not in after
     assert "3 retained posts" in manager.compaction_status("20", "11")
     manager._db.close()
+
+
+@pytest.mark.parametrize("dm", [True, False])
+def test_admin_context_status_reports_only_aggregate_vector_cache_use(
+    tmp_path: Path, dm: bool
+) -> None:
+    """Report exact process totals on demand without revealing the rows or taking a new measurement."""
+    from memory_tools import ContextStatusTool
+
+    memory = RAGMemoryManager(str(tmp_path))
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    tool = ContextStatusTool(bot)
+    msg = _message()
+    if not dm:
+        msg.guild = SimpleNamespace(id=20)
+    memory._db.execute(
+        "INSERT INTO vectors (id,kind,content,timestamp,created_at) VALUES ('private-id','ltm','hidden fact','',1)"
+    )
+    cache = memory._recall_rows
+    for _ in range(2):
+        cache.read(memory._db, "kind='ltm'", [], memory.embed_dim)
+    assert "Vector cache" not in asyncio.run(tool.execute(msg, is_admin=True))
+    bot._is_admin = lambda uid: uid == msg.author.id
+    report = asyncio.run(tool.execute(msg))
+    assert "Vector cache in RAM" in report and "1/32768 rows" in report
+    assert f"{cache.size} bytes" in report and "/256 MiB" in report
+    assert "Row hits=1, misses=1" in report
+    assert "evictions=0" in report and "rows bypassed=0" in report
+    assert "private-id" not in report and "hidden fact" not in report
+    assert asyncio.run(tool.execute(msg)) == report
+    memory._db.close()
+
+
+def test_cache_report_reuses_the_existing_cleanup_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The operator can read usage after startup and on the next sweep without generating a chat turn."""
+    memory = RAGMemoryManager(str(tmp_path))
+    bot = _bot(memory)
+    bot._conversation_summary_loop = AsyncMock()
+    bot._track_task = Mock()
+    bot._prune_idle_channel_state = AsyncMock()
+    bot._catch_up_embeddings = AsyncMock()
+    pause = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    with caplog.at_level("INFO"), pytest.raises(asyncio.CancelledError):
+        asyncio.run(DameCurieBot._memory_cleanup_loop(bot))
+    assert caplog.text.count("Vector cache in RAM") == 2
+    assert all(call.args == (600,) for call in pause.await_args_list)
+    bot._catch_up_embeddings.assert_awaited_once()
+    memory._db.close()
 
 
 @pytest.mark.parametrize(
