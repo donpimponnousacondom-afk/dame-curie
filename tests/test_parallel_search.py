@@ -146,11 +146,24 @@ def test_a_timeout_and_a_bad_body_are_named(monkeypatch):
 
 
 @pytest.mark.parametrize("background", [False, True])
-def test_the_prompt_names_parallel_search_first(background):
+def test_the_prompt_names_parallel_search_first(background: bool) -> None:
+    """Prefer Parallel when both engines and the page reader are available."""
     prompt = tool_system_prompt(
-        ["parallel_search", "web_search"], {}, native=True, background=background
+        ["parallel_search", "web_search", "fetch_url"], {}, native=True, background=background
     )
 
     assert "call parallel_search first, then fetch_url" in prompt
-    assert "Look things up with parallel_search / fetch_url" in prompt
     assert "web_search first" not in prompt
+
+
+@pytest.mark.parametrize("names", [["web_search"], ["parallel_search"], ["fetch_url"], []])
+@pytest.mark.parametrize("native", [True, False])
+def test_search_guidance_uses_the_current_catalog(names: list[str], native: bool) -> None:
+    """The model must not be sent to a missing search engine or page reader."""
+    prompt = tool_system_prompt(names, dict.fromkeys(names, "tool"), native=native)
+    for name in ("web_search", "parallel_search", "fetch_url"):
+        if name not in names:
+            assert name not in prompt
+    for engine in ("web_search", "parallel_search"):
+        if engine in names:
+            assert f"call {engine}" in prompt

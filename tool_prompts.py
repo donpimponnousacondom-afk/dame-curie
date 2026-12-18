@@ -73,13 +73,9 @@ TOOL_PROTOCOL = (
     "someone mentions a problem.\n"
     "For requested tasks, use the matching tools and finish the work. Never describe an action instead of doing it. "
     "Verify the result. Ask only when you need an answer to proceed.\n"
-    "For chat memories, use the conversation and earlier notes first. To check what someone wrote, "
+    "For chat memories, use the conversation and earlier notes first. "
+    "A public web result cannot establish what someone said here. To check what someone wrote, "
     "use search_messages with their author_id when available. A name in a query only matches message text.\n"
-    "For public web questions, if you are unsure, the topic is current (news, scores, "
-    "prices, versions, people, pages), or they asked you to check - call "
-    "parallel_search first, then fetch_url for a specific page. Do not guess from "
-    "training data. Skip lookup only for banter, opinions, and things you "
-    "already fetched this turn.\n"
     "Visible replies go through send_message (or no_response to stay silent). "
     "Do not also write the same text as raw assistant content. Text you write next "
     "to tool calls is posted to the chat before the calls run, as a progress "
@@ -234,8 +230,7 @@ def tool_system_prompt(
             "hand-write tool markup, tags, or argument JSON. "
             "Visible replies go through "
             "send_message (or no_response). Each call has an `explanation` argument: "
-            "one sentence that gives the reason for the call. "
-            "Look things up with parallel_search / fetch_url for current or uncertain public web facts.\n" + catalog
+            "one sentence that gives the reason for the call.\n" + catalog
         )
     else:
         catalog_descriptions = [
@@ -251,6 +246,15 @@ def tool_system_prompt(
             "<tool:name>\n<param>value</param>\n</tool:name>\n"
             "Do not invent tags beyond the schema above."
         )
+    if "parallel_search" in names or "web_search" in names:
+        engine = "parallel_search" if "parallel_search" in names else "web_search"
+        header += (
+            "\nFor public web facts, decide whether you need a lookup. "
+            f"If you need current information or they ask you to check, call {engine}"
+        )
+        if "fetch_url" in names:
+            header += " first, then fetch_url for a specific page"
+        header += "."
     if "more_tools" in names:
         directory = []
         for group, members in TOOL_DISCOVERY_GROUPS.items():

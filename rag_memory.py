@@ -328,7 +328,6 @@ def embedding_status(
 RECENCY_TAU_SECONDS = 14 * 86400.0
 
 MAX_MEMORY_CHARS = 1000
-MAX_LTM_LINES = 999
 DEFAULT_REM_EVENT_BUFFER_MAX = 500
 
 # ─── global user entity memory ──────────────────────────────────────────
@@ -1051,6 +1050,9 @@ class RAGMemoryManager:
             )
 
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_kind ON vectors(kind)")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ltm_created ON vectors(kind, created_at) WHERE kind='ltm'"
+        )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_channel ON vectors(channel_id)"
         )
@@ -2045,19 +2047,14 @@ class RAGMemoryManager:
         except Exception:
             return {"entries": 0, "oldest": None, "newest_used": None, "total_hits": 0}
 
-    def get_long_term_memory(self) -> list[dict]:
-        """Return all LTM entries (sync, for backwards compat)."""
+    def get_long_term_memory(self, *, limit: int | None = None) -> list[dict]:
+        """Return the newest facts in creation order. Omit the limit to read the archive."""
         rows = self._db.execute(
-            "SELECT id, content, timestamp FROM vectors WHERE kind='ltm' ORDER BY created_at ASC"
+            "SELECT id, content, timestamp FROM vectors WHERE kind='ltm' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (-1 if limit is None else limit,),
         ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "content": row["content"],
-                "timestamp": row["timestamp"],
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in reversed(rows)]
 
     async def add_long_term_memory(self, content: str) -> str:
         """Store one durable fact. Returns the row id, new or existing."""
@@ -2111,16 +2108,6 @@ class RAGMemoryManager:
                 (ch,),
             ).fetchone()
             return (str(row["id"]) if row else mid), False
-        # Prune if exceeding max
-        count_row = self._db.execute(
-            "SELECT COUNT(*) as c FROM vectors WHERE kind='ltm'"
-        ).fetchone()
-        if count_row and count_row["c"] > MAX_LTM_LINES:
-            excess = count_row["c"] - MAX_LTM_LINES
-            self._db.execute(
-                "DELETE FROM vectors WHERE id IN (SELECT id FROM vectors WHERE kind='ltm' ORDER BY created_at ASC LIMIT ?)",
-                (excess,),
-            )
         # Embed in background
         self._spawn(self._embed_and_store(mid, content))
         return mid, True

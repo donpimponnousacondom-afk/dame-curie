@@ -3,22 +3,25 @@
 import asyncio
 import logging
 import time
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from types import MethodType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import discord
+import pytest
 
 import bot_tools
 from autonomy import AutonomyEngine, _action_feedback_line
-from bot import DameCurieBot
+from bot import DameCurieBot, ToolCircuitBreaker
 from error_reporting import (
     FAILURE_NOTICE_HEADER,
     TURN_FAILURE_HEADER,
     FailureNotices,
     describe_failure,
 )
+from provider_telemetry import CallMetrics
 from providers import ProviderRequestError, ProviderResult
-from test_foreground_observability import Message, foreground_bot, measured_call  # noqa: F401 - pytest fixtures, used by name
+from test_foreground_observability import Message, tool_call
+from test_foreground_observability import foreground_bot, measured_call  # noqa: F401 - pytest fixtures, used by name
 from test_prompt_tiers import LONG_TURN, _bot, _Memory, _message
 from turn_budget import (
     ForegroundTurn,
@@ -444,74 +447,112 @@ def test_her_request_names_the_missing_reply_parent(foreground_bot, measured_cal
     } in _sent_messages(bot)
 
 
-def test_a_failed_automatic_web_search_is_not_an_empty_search(
-    foreground_bot, measured_call, monkeypatch
-):
-    bot, message = foreground_bot, Message()
-    search = SimpleNamespace(
-        execute=AsyncMock(side_effect=RuntimeError("search down api_key=sk-live-123"))
-    )
-    bot.tools = {"web_search": search}
-    monkeypatch.setattr(
-        DameCurieBot, "_needs_up_to_date_info", staticmethod(lambda content: True)
-    )
-    monkeypatch.setattr(
-        DameCurieBot, "_extract_search_query", staticmethod(lambda content: "news")
-    )
-    bot._generate_response = AsyncMock(
-        return_value=ProviderResult("ok", metrics=measured_call)
-    )
-    asyncio.run(DameCurieBot._handle_message(bot, message))
-    assert {
-        "role": "system",
-        "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed "
-        "(RuntimeError: search down api_key=[REDACTED]). No search results were retrieved.",
-    } in _sent_messages(bot)
-    search.execute = AsyncMock(return_value="Error: rate limited")
-    bot._generate_response.reset_mock()
-    asyncio.run(DameCurieBot._handle_message(bot, Message()))
-    assert {
-        "role": "system",
-        "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed (Error: rate limited). "
-        "No search results were retrieved.",
-    } in _sent_messages(bot)
-
-
-def test_a_failed_automatic_web_search_keeps_the_chain_after_a_redacted_header(
-    foreground_bot, measured_call, monkeypatch
-):
+@pytest.mark.parametrize(
+    "line",
+    [
+        "What did Hazel say this week?",
+        "We talked last night.",
+        "Do not search for it. It is an old conversation.",
+        "What did you call our new model?",
+        "Search for python.org.",
+    ],
+)
+def test_chat_waits_for_the_model_to_request_search(
+    foreground_bot: SimpleNamespace, measured_call: CallMetrics, line: str
+) -> None:
+    """The first provider call gets no unsolicited search results."""
     bot = foreground_bot
     search = bot_tools.WebSearchTool(bot)
-
-    class Search:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def text(self, *args, **kwargs):
-            try:
-                raise TimeoutError
-            except TimeoutError as timeout:
-                raise RuntimeError("Authorization: Bearer sk-live-123") from timeout
-
-    monkeypatch.setattr(bot_tools, "_DDGS_AVAILABLE", True)
-    monkeypatch.setattr(bot_tools, "_DDGS", Search)
+    search.execute = AsyncMock(return_value="unrelated search result")
     bot.tools = {"web_search": search}
-    monkeypatch.setattr(
-        DameCurieBot, "_needs_up_to_date_info", staticmethod(lambda content: True)
-    )
-    monkeypatch.setattr(
-        DameCurieBot, "_extract_search_query", staticmethod(lambda content: "news")
-    )
     bot._generate_response = AsyncMock(
-        return_value=ProviderResult("ok", metrics=measured_call)
+        return_value=ProviderResult("Reply", metrics=measured_call)
     )
-    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    asyncio.run(DameCurieBot._handle_message(bot, Message(), line))
+    search.execute.assert_not_awaited()
+    assert "unrelated search result" not in str(_sent_messages(bot))
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_model_can_request_one_web_search(
+    foreground_bot: SimpleNamespace, measured_call: CallMetrics, monkeypatch: pytest.MonkeyPatch,
+    failure: bool,
+) -> None:
+    """Pass one model-selected query through the real schema, dispatcher and search tool."""
+    bot = foreground_bot
+    for name in ("_build_openai_tools", "_select_tool_protocol", "_native_tools_enabled", "_dispatch_tool_calls"):
+        setattr(bot, name, MethodType(getattr(DameCurieBot, name), bot))
+    bot._tool_breaker = ToolCircuitBreaker()
+    bot.memory.store_web_results = AsyncMock(return_value=1)
+    bot.tools = {"web_search": bot_tools.WebSearchTool(bot)}
+    service = Mock()
+    if failure:
+        error = RuntimeError("Authorization: Bearer sk-live-123")
+        error.__cause__ = TimeoutError()
+        service.return_value.text.side_effect = error
+    else:
+        service.return_value.text.return_value = [
+            {"title": "Official reference", "href": "https://example.org/ref", "body": "Python syntax."}
+        ]
+    monkeypatch.setattr(bot_tools, "_DDGS_AVAILABLE", True)
+    monkeypatch.setattr(bot_tools, "_DDGS", service)
+    requested = tool_call("web_search", query="Python language reference")
+    bot._generate_response = AsyncMock(
+        side_effect=[
+            ProviderResult("", tool_calls=[requested], metrics=measured_call),
+            ProviderResult("Found it.", metrics=measured_call),
+        ]
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, Message(), "Look this up: python.org"))
+    service.return_value.text.assert_called_once_with(
+        "Python language reference", max_results=5, backend="auto"
+    )
+    first, second = bot._generate_response.await_args_list
+    assert [item["function"]["name"] for item in first.kwargs["tools"]] == ["web_search"]
+    assert "Official reference" not in str(first.args[0])
+    result = next(item for item in second.args[0] if item["role"] == "tool")
+    assert result["tool_call_id"] == requested["id"]
+    if failure:
+        bot.memory.store_web_results.assert_not_awaited()
+        assert "sk-live-123" not in result["content"]
+        assert (
+            "Error searching: RuntimeError: Authorization: [REDACTED] "
+            "<- caused by TimeoutError (no message)"
+        ) in result["content"]
+    else:
+        bot.memory.store_web_results.assert_awaited_once()
+        assert "Official reference" in result["content"]
+
+
+def test_youtube_frames_and_transcript_survive_without_a_web_lookup(
+    foreground_bot: SimpleNamespace, measured_call: CallMetrics
+) -> None:
+    """A video link supplies transcript and frame data even when web search is available."""
+    bot = foreground_bot
+    video = "A transcript. __IMAGE_B64__YWJj__END_IMAGE_B64__"
+    bot.tools = {
+        "youtube": SimpleNamespace(execute=AsyncMock(return_value=video)),
+        "web_search": SimpleNamespace(execute=AsyncMock(return_value="unwanted web lookup")),
+    }
+    bot._reply_parent = lambda message: None
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Reply", metrics=measured_call))
+    turn = ForegroundTurn(None, time.monotonic() + 60)
+    token = set_foreground_turn(turn)
+    try:
+        asyncio.run(DameCurieBot._handle_message_inner(bot, Message(), "This week https://youtu.be/abc"))
+    finally:
+        reset_foreground_turn(token)
+    bot.tools["web_search"].execute.assert_not_awaited()
     assert {
         "role": "system",
-        "content": f"{TURN_FAILURE_HEADER}\n- Automatic web search failed (Error searching: "
-        "RuntimeError: Authorization: [REDACTED] <- caused by TimeoutError (no message)). "
-        "No search results were retrieved.",
+        "content": (
+            "YouTube tool was auto-invoked for the link(s) above. "
+            "Use this data (transcript, timestamps, frames) to answer; "
+            "do not just describe a thumbnail.\n\nTool youtube (auto): " + video
+        ),
     } in _sent_messages(bot)
+    assert [(item["source"], item["b64"]) for item in turn.request_media] == [("youtube_tool", "YWJj")]
+    assert bot._generate_response.await_args.kwargs["media"] == turn.request_media
 
 
 def test_a_failed_automatic_youtube_lookup_is_named(foreground_bot, measured_call):
@@ -583,19 +624,12 @@ def test_a_failed_media_extraction_does_not_skip_the_reply_parent(
 
 
 def test_a_long_turn_failure_keeps_its_start_and_end(
-    foreground_bot, measured_call, monkeypatch
-):
+    foreground_bot: SimpleNamespace, measured_call: CallMetrics
+) -> None:
+    """A long failure still identifies the cause at both ends."""
     bot, message = foreground_bot, Message()
-    bot.tools = {
-        "web_search": SimpleNamespace(
-            execute=AsyncMock(return_value="Error: " + "x" * 5000 + " END")
-        )
-    }
-    monkeypatch.setattr(
-        DameCurieBot, "_needs_up_to_date_info", staticmethod(lambda content: True)
-    )
-    monkeypatch.setattr(
-        DameCurieBot, "_extract_search_query", staticmethod(lambda content: "news")
+    bot._ensure_reply_chain_resolved = AsyncMock(
+        return_value="Reply fetch failed: " + "x" * 5000 + " END"
     )
     bot._generate_response = AsyncMock(
         return_value=ProviderResult("ok", metrics=measured_call)
@@ -607,6 +641,6 @@ def test_a_long_turn_failure_keeps_its_start_and_end(
         if str(item.get("content")).startswith(TURN_FAILURE_HEADER)
     )
     assert "characters omitted" in block
-    assert "\n- Automatic web search failed (Error: xxx" in block
-    assert block.endswith(" END). No search results were retrieved.")
+    assert "\n- Reply fetch failed: xxx" in block
+    assert block.endswith(" END")
     assert len(block) < len(TURN_FAILURE_HEADER) + 800
