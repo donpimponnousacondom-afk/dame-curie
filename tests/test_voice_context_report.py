@@ -154,3 +154,24 @@ def test_voice_read_failure_stops_the_request(
     assert cause in notice and cause in caplog.text
     assert "No voice request was sent." in notice
     assert bot._failure_notices.pending("301")[1] is None
+
+
+def test_incoming_call_uses_token_previews_for_recent_dm_text(voice_bot: SimpleNamespace) -> None:
+    """The call decision sees the recent conversation, including a mark for a shortened turn."""
+    compact, dense = "a" * 260, "春の空🪿" * 110
+    voice_bot.memory.get_channel_memory.return_value = [
+        {"author": "Ash", "content": compact}, {"author": "May", "content": dense}
+    ]
+    voice_bot._acquire_ai_slot = AsyncMock()
+    voice_bot._release_ai_slot = AsyncMock()
+    voice_bot._generate_response = AsyncMock(return_value="ANSWER")
+    call = DameCurieBot._llm_should_answer_call
+    channel = SimpleNamespace(id=12)
+    assert asyncio.run(call(voice_bot, channel, "Ash", "11"))
+    text = voice_bot._generate_response.await_args.args[0][-1]["content"]
+    assert compact in text and token_prefix(dense, 64, "…") in text
+    assert dense not in text
+    voice_bot.memory.get_channel_memory.side_effect = sqlite3.OperationalError("locked")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        asyncio.run(call(voice_bot, channel, "Ash", "11"))
+    voice_bot._generate_response.assert_awaited_once()

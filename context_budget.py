@@ -30,6 +30,7 @@ MENTION_POSTS = 2
 RECALLED_POSTS = 10
 MIN_AUTHOR_CHARS = 3
 RECALLED_TOKENS = 128
+_TRANSCRIPT_END = "\n</previous_conversation>"
 
 # Tier order is the order they are filled and, on a tie, the order in which
 # leftover tokens are offered. Transcript first: losing the running
@@ -330,9 +331,13 @@ class RecapPlan:
         footer = "\n</channel_recap>"
         chat = sum(not tool for tool, _ in history.rows)
         base = history
-        if not self.spent_block and chat < self.original_posts and chat - history.block >= Transcript.FRESH_MESSAGES:
-            base = Transcript.render(list(history.rows[history.block:]), history.block)
-        space = min(self.limit, budget - token_count(base)) - token_count(heading + footer)
+        protected = chat - history.block if chat - history.block >= Transcript.FRESH_MESSAGES else chat
+        if not self.spent_block and chat < self.original_posts and budget - token_count(history) < self.limit:
+            base = history.fit(budget - self.limit, min_chat=protected)
+        # The newline next to the closing tag can share a token with it.
+        wrapper = heading + footer
+        joined = token_count(_TRANSCRIPT_END + wrapper) - token_count(_TRANSCRIPT_END)
+        space = min(self.limit - token_count(wrapper), budget - token_count(base) - joined)
         entries = self._select(chat, space) if space > 0 else []
         while entries:
             # Show selected lines chronologically. Recount the actual joins, including the transcript wrapper.
@@ -346,10 +351,16 @@ class RecapPlan:
                     result.included = tuple(point.text for point in entries)
                     history = result
                     break
-                if base is not history:
-                    # Removing a block can make other points relevant. Check their sources again.
+                if base.rows != history.rows:
+                    # Remove only what the selected points need, starting with tool rows.
+                    target = max(token_count(base), budget - token_count(section))
+                    shorter = history.fit(target, min_chat=protected)
                     spent = RecapPlan(self.newest_first, self.limit, self.original_posts, spent_block=True)
-                    return spent.apply(base, budget)
+                    fitted = spent.apply(shorter, budget)
+                    if fitted.included:
+                        return fitted
+                    # A different set of eligible sources can change the fit. Never pay for an empty recap.
+                    base = history
             entries.pop()
         history.plan = self
         return history
@@ -406,7 +417,7 @@ class Transcript(str):
     def render(cls, rows: list[tuple[bool, str]], block: int, recap: str = "") -> Transcript:
         """Each row contains its tool flag and its complete labelled text."""
         body = "\n".join(text for _, text in rows)
-        history = cls(f"<previous_conversation>\n{body}\n</previous_conversation>{recap}")
+        history = cls(f"<previous_conversation>\n{body}{_TRANSCRIPT_END}{recap}")
         history.rows = tuple(rows)
         history.block = block
         history.recap = recap
@@ -414,8 +425,8 @@ class Transcript(str):
         history.included = ()
         return history
 
-    def fit(self, budget: int) -> Transcript:
-        """Evict old tool records first. Keep the newest chat row until other memory can shrink."""
+    def fit(self, budget: int, *, min_chat: int = 1) -> Transcript:
+        """Evict old tool records first. Keep protected chat until other memory can shrink."""
         used = token_count(self)
         if used <= budget:
             return self
@@ -435,8 +446,8 @@ class Transcript(str):
                 else:
                     rows.append((is_tool, text))
             start = 0
-            while used > budget and start + 1 < len(rows):
-                end = min(start + self.block, len(rows) - 1)
+            while used > budget and start + min_chat < len(rows):
+                end = min(start + self.block, len(rows) - min_chat)
                 used -= sum(token_count(text + "\n") for _, text in rows[start:end])
                 start = end
             kept = rows[start:]
@@ -465,7 +476,7 @@ class TurnDetails(str):
     """Keep the boundaries of independent lookups when the catalog grows."""
 
     parts: tuple[str, ...]
-    metered: bool
+    costs: tuple[int, int, int, int] | None
 
     @classmethod
     def render(
@@ -481,7 +492,7 @@ class TurnDetails(str):
             ))
         text = cls("\n\n".join(lines))
         text.parts = tuple(parts)
-        text.metered = costs is not None
+        text.costs = costs
         return text
 
     def fit(self, target: int) -> TurnDetails:
@@ -493,7 +504,7 @@ class TurnDetails(str):
                 break
             if isinstance(kept[i], Lookup):
                 kept.pop(i)
-                result = TurnDetails.render(kept, (0, 0, 0, 0) if self.metered else None)
+                result = TurnDetails.render(kept, self.costs)
         return result
 
 
@@ -553,10 +564,20 @@ class TierAllocation:
     used: int = 0
     items: int = 0
     dropped: int = 0
+    cap: int = 0
 
     @property
     def remaining(self) -> int:
-        return max(0, self.budget - self.used)
+        return self.available(0)
+
+    def available(self, spare: int) -> int:
+        """Only active tiers can borrow spare tokens. Explicit limits still apply."""
+        if not self.budget:
+            return 0
+        limit = self.budget + spare
+        if self.cap:
+            limit = min(limit, self.cap)
+        return max(0, limit - self.used)
 
 
 @dataclass
@@ -728,7 +749,7 @@ def allocate(
         unsettled.remove(name)
 
     plan.tiers = {
-        name: TierAllocation(name, shares.get(name, 0)) for name in TIER_ORDER
+        name: TierAllocation(name, shares[name], cap=ceilings[name]) for name in TIER_ORDER
     }
     return plan
 

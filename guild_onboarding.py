@@ -28,6 +28,8 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
+from context_tokens import token_prefix
+
 logger = logging.getLogger(__name__)
 
 # async (method, path_template, payload|None, **route_params) -> dict
@@ -295,15 +297,14 @@ def build_picker_messages(
     personality: str = "",
     preferences: str = "",
 ) -> list[dict]:
-    """Chat messages asking Dame Curie which roles/channels he wants."""
+    """Keep the personality and preference excerpts separate from the complete option list."""
     persona = (personality or "").strip()
+    guidance = (preferences or "").strip()
+    marker = "\n... (truncated)"
     if persona:
-        persona = f"Your personality:\n{persona[:1200]}\n\n"
-    guidance = (
-        f"\nThe user asked you to bias the picks like this: {preferences.strip()[:400]}\n"
-        if (preferences or "").strip()
-        else ""
-    )
+        persona = f"Your personality:\n{token_prefix(persona, 384, marker)}\n\n"
+    if guidance:
+        guidance = f"\nThe user asked you to bias the picks like this: {token_prefix(guidance, 128, marker)}\n"
     system = (
         "You are Dame Curie, choosing your own roles and channels in a Discord "
         "server you just joined. Pick what genuinely fits you - the topics "

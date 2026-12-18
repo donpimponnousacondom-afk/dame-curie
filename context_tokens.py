@@ -41,24 +41,25 @@ def context_tokenizer() -> CompiledTokenizer:
     return Tokenizer.from_str(raw.decode("utf-8")).compile()
 
 
-def _measure(text: str) -> _TextSize:
-    """Reuse counts of unchanged history and schemas without keeping another copy of chat."""
+def _measure(text: str, limit: int | None = None) -> tuple[_TextSize, list[int] | None]:
+    """Return fresh IDs for a pending cut. Cache only the size and checked slice lengths."""
     key = hashlib.sha256(text.encode("utf-8")).digest()
     with _count_lock:
         if key in _counts:
             _counts.move_to_end(key)
-            return _counts[key]
-    size = _TextSize(len(context_tokenizer().encode(text, add_special_tokens=False)))
+            return _counts[key], None
+    encoded = context_tokenizer().encode(text, add_special_tokens=False)
+    size = _TextSize(len(encoded))
     with _count_lock:
         _counts[key] = size
         if len(_counts) > _COUNT_CACHE_LIMIT:
             _counts.popitem(last=False)
-    return size
+    return size, encoded.ids if limit is not None and size.tokens > limit else None
 
 
 def token_count(text: str) -> int:
     """Count text tokens without adding message delimiters."""
-    return _measure(text).tokens if text else 0
+    return _measure(text)[0].tokens if text else 0
 
 
 def _edge(text: str, ids: list[int], limit: int, *, tail: bool) -> str:
@@ -76,14 +77,16 @@ def _edge(text: str, ids: list[int], limit: int, *, tail: bool) -> str:
 
 def _fit_edge(text: str, limit: int, marker: str, *, tail: bool) -> str:
     """Charge the marker and recheck the join because token boundaries can change there."""
-    if limit <= 0:
+    if limit <= 0 or not text:
         return ""
-    if token_count(text) <= limit:
+    measure, ids = _measure(text, limit)
+    if measure.tokens <= limit:
         return text
     room = limit - token_count(marker)
     if room <= 0:
         return marker if room == 0 else ""
-    ids = context_tokenizer().encode(text, add_special_tokens=False).ids
+    if ids is None:
+        ids = context_tokenizer().encode(text, add_special_tokens=False).ids
     while room > 0:
         part = _edge(text, ids, room, tail=tail)
         result = marker + part if tail else part + marker
@@ -108,7 +111,7 @@ def trim_middle(text: str, limit: int) -> str:
     """Preserve both ends of a long preview and count the omission notice."""
     if limit <= 0 or not text:
         return ""
-    measure = _measure(text)
+    measure, ids = _measure(text, limit)
     if measure.tokens <= limit:
         return text
     cut = measure.cut
@@ -117,7 +120,8 @@ def trim_middle(text: str, limit: int) -> str:
     room = limit - token_count(_TRIM)
     if room < 2:
         return token_prefix(text, limit, "…")
-    ids = context_tokenizer().encode(text, add_special_tokens=False).ids
+    if ids is None:
+        ids = context_tokenizer().encode(text, add_special_tokens=False).ids
     while room >= 2:
         left = _edge(text, ids, room // 2, tail=False)
         right = _edge(text, ids, room - room // 2, tail=True)

@@ -444,7 +444,9 @@ from tool_schemas import (  # noqa: E402
     returns_result as tool_schemas_returns_result,
     TOOL_IMAGE,
     TOOL_AUDIO,
+    TOOL_RESULT_OMISSION,
     TOOL_TAIL_MAX_TOKENS,
+    TOOL_TAIL_NEWEST_GROUP_TOKENS,
     trim_tool_tail,
     tool_tail_groups,
 )
@@ -3321,7 +3323,7 @@ class DameCurieBot(commands.Bot):
                 ).strip()
                 or "someone"
             )
-            text = " ".join(clean_message_content(self, item).split())[:240]
+            text = token_prefix(" ".join(clean_message_content(self, item).split()), 96, "…")
             if text:
                 rendered.append(f"{name}: {text}")
         if len(rendered) < 2:
@@ -5388,15 +5390,12 @@ class DameCurieBot(commands.Bot):
         self, channel, caller_name: str, caller_id: str
     ) -> bool:
         recent = []
-        try:
-            mem = await self.memory.get_channel_memory(str(channel.id))
-            for msg in (mem or [])[-8:]:
-                author = str(msg.get("author") or "user")[:40]
-                text = str(msg.get("content") or "").replace("\n", " ")[:160]
-                if text:
-                    recent.append(f"{author}: {text}")
-        except Exception:
-            recent = []
+        mem = await self.memory.get_channel_memory(str(channel.id))
+        for msg in (mem or [])[-8:]:
+            author = token_prefix(str(msg.get("author") or "user"), 24, "…")
+            text = token_prefix(str(msg.get("content") or "").replace("\n", " "), 64, "…")
+            if text:
+                recent.append(f"{author}: {text}")
         history = "\n".join(recent) if recent else "(no recent DM history)"
         messages = [
             {
@@ -13629,7 +13628,7 @@ class DameCurieBot(commands.Bot):
                     "tool_calls": history_tool_calls,
                 },
                 *(
-                    {"role": "tool", "tool_call_id": call["id"], "content": ""}
+                    {"role": "tool", "tool_call_id": call["id"], "content": TOOL_RESULT_OMISSION}
                     for call in calls
                 ),
             ]
@@ -14051,7 +14050,6 @@ class DameCurieBot(commands.Bot):
 
         # Strip embedded media before replay and admit only a bounded number of
         # distinct decoded payloads across the foreground turn.
-        _MAX_TOOL_RESULT_TOKENS = 8192
         turn = current_foreground_turn()
         local_media_keys: set[str] = set()
         local_media_bytes = 0
@@ -14129,7 +14127,9 @@ class DameCurieBot(commands.Bot):
             if not_attached:
                 # A later replay can shorten the end of the result. Keep the delivery error first.
                 tool_result = "Error: media not attached: " + "; ".join(not_attached) + "\n" + tool_result
-            truncated_by_id[call_id] = trim_middle(tool_result, _MAX_TOOL_RESULT_TOKENS)
+            truncated_by_id[call_id] = await asyncio.to_thread(
+                trim_middle, tool_result, TOOL_TAIL_NEWEST_GROUP_TOKENS
+            )
 
         # Build OpenAI tool-role follow-up messages (assistant + tool results)
         assistant_msg: dict[str, Any] = {
@@ -14557,7 +14557,7 @@ class DameCurieBot(commands.Bot):
             disabled.add("facts")
         if not control.get("entity_memory_enabled", True):
             disabled.add("entity")
-        if not message.guild or not note_limits(control)[0]:
+        if not message.guild or not note_limits(control)[0] or _safe_int(control.get("memory_history_messages"), 40) <= 0:
             disabled.add("recap")
         return allocate(
             total, weights=weights_from_control(control), disabled=disabled,
@@ -14819,33 +14819,36 @@ class DameCurieBot(commands.Bot):
         tail_tokens = sum(message_tokens(m) for m in out[tail_start:])
         budget = base_budget + min(tail_tokens, TOOL_TAIL_MAX_TOKENS)
 
-        def measure() -> list[dict]:
-            """Keep the live input and all earlier rounds in the cache prefix while more tools run."""
+        def measure() -> int:
+            """Count the meter itself before fitting. Only base usage belongs in the cached prefix."""
             measured = total
             for item in out:
                 details = item.get("content")
-                if not isinstance(details, TurnDetails) or not details.metered:
+                if not isinstance(details, TurnDetails) or details.costs is None:
                     continue
-                # A seven-digit limit or total takes one more token than the placeholder.
                 other = measured - token_count(details)
                 while True:
-                    updated = TurnDetails.render(
-                        details.parts, (measured - tail_tokens, base_budget, catalog_tokens, TOOL_TAIL_MAX_TOKENS)
-                    )
-                    counted = other + token_count(updated)
+                    costs = (measured - tail_tokens, base_budget, catalog_tokens, TOOL_TAIL_MAX_TOKENS)
+                    if details.costs == costs:
+                        break
+                    details = TurnDetails.render(details.parts, costs)
+                    counted = other + token_count(details)
                     if measured == counted:
                         break
                     measured = counted
-                item["content"] = updated
-            if measured > budget:
-                raise PromptBudgetExceeded()
+                item["content"] = details
+            return measured
+
+        def accepted() -> list[dict]:
+            """Report only the request that passed both limits."""
             turn = current_foreground_turn()
             if turn is not None and not JOB_TURN.get():
-                turn.context_usage = (measured, catalog_tokens, tail_tokens)
+                turn.context_usage = (total, catalog_tokens, tail_tokens)
             return out
 
+        total = measure()
         if total <= budget and tail_tokens <= TOOL_TAIL_MAX_TOKENS:
-            return measure()
+            return accepted()
         history_index = next(
             (i for i, item in enumerate(out[:live_input]) if isinstance(item.get("content"), Transcript)),
             None,
@@ -14904,88 +14907,94 @@ class DameCurieBot(commands.Bot):
                     "Prompt budget dropped %d older tool round(s), %d tokens",
                     dropped_groups, dropped_tokens,
                 )
-
-        if history_index is not None:
-            history = out[history_index]["content"]
-            fitted = history.fit(token_count(history) + budget - total)
-            if not fitted.rows and not fitted.recap:
-                del out[history_index]
-                history_index = None
-                total -= token_count(history)
-            else:
-                out[history_index]["content"] = fitted
-                total -= token_count(history) - token_count(fitted)
-            if len(fitted.rows) != len(history.rows) or history_index is None:
-                logger.info(
-                    "Prompt budget kept %d of %d transcript entries",
-                    len(fitted.rows) if history_index is not None else 0,
-                    len(history.rows),
-                )
-
-        for index in range(len(out) - 1, -1, -1):
-            if total <= budget:
-                break
-            item = out[index]
-            if id(item) in protected_messages or item.get("role") != "system":
-                continue
-            old = item.get("content")
-            if not isinstance(old, str):
-                continue
-            target = token_count(old) - (total - budget)
-            if isinstance(old, TurnDetails):
-                whole = old.fit(target)
-                reduced = reduced or len(whole.parts) < len(old.parts)
-                if 0 < token_count(whole) <= target:
-                    item["content"] = whole
-                    total -= token_count(old) - token_count(whole)
-                    continue
-                total -= token_count(old) - token_count(whole)
-                old = whole
-                if target <= 64 and old.metered:
-                    meter = TurnDetails.render((), (0, 0, 0, 0))
-                    if token_count(meter) <= target:
-                        item["content"] = meter
-                        total -= token_count(old) - token_count(meter)
-                        continue
-            if target <= 64:
-                # Too short for a marked preview. Omit this optional block.
-                total -= token_count(old)
-                del out[index]
-                if history_index is not None and index < history_index:
-                    history_index -= 1
-                continue
-            if isinstance(old, TurnDetails) and old.metered:
-                # All optional lookups have gone. Shorten the remaining text without cutting through the meter.
-                body = "\n\n".join(old.parts)
-                meter = TurnDetails.render((), (0, 0, 0, 0))
-                room = target - token_count(meter) - token_count("\n\n")
-                while room > 0:
-                    shortened = TurnDetails.render([trim_middle(body, room)], (0, 0, 0, 0))
-                    excess = token_count(shortened) - target
-                    if excess <= 0:
-                        item["content"] = shortened
-                        break
-                    room -= excess
-                else:
-                    item["content"] = meter
-            else:
-                item["content"] = trim_middle(old, target)
-            total -= token_count(old) - token_count(item["content"])
-
-        if total > budget and history_index is not None:
-            total -= token_count(out.pop(history_index)["content"])
-            history_index = None
-            logger.info("Prompt budget dropped the last transcript entry")
-        if report_message is not None:
-            previous = report_message["content"]
-            visible = out[history_index]["content"] if history_index is not None else None
-            details = next((m["content"] for m in out if isinstance(m.get("content"), TurnDetails)), None)
-            updated = previous.snapshot.report(visible, details, reduced=previous.reduced or reduced)
-            total += token_count(updated) - token_count(previous)
-            report_message["content"] = updated
-        if total > budget or tail_tokens > TOOL_TAIL_MAX_TOKENS:
+                total = measure()
+        if tail_tokens > TOOL_TAIL_MAX_TOKENS:
             raise PromptBudgetExceeded()
-        return measure()
+        # A recap that just became visible can require an extra digit group in the report.
+        while total > budget:
+            if history_index is not None:
+                history = out[history_index]["content"]
+                fitted = history.fit(token_count(history) + budget - total)
+                if not fitted.rows and not fitted.recap:
+                    del out[history_index]
+                    history_index = None
+                    total -= token_count(history)
+                else:
+                    out[history_index]["content"] = fitted
+                    total -= token_count(history) - token_count(fitted)
+                if len(fitted.rows) != len(history.rows) or history_index is None:
+                    logger.info(
+                        "Prompt budget kept %d of %d transcript entries",
+                        len(fitted.rows) if history_index is not None else 0,
+                        len(history.rows),
+                    )
+
+            for index in range(len(out) - 1, -1, -1):
+                if total <= budget:
+                    break
+                item = out[index]
+                if id(item) in protected_messages or item.get("role") != "system":
+                    continue
+                old = item.get("content")
+                if not isinstance(old, str):
+                    continue
+                target = token_count(old) - (total - budget)
+                if isinstance(old, TurnDetails):
+                    whole = old.fit(target)
+                    reduced = reduced or len(whole.parts) < len(old.parts)
+                    if 0 < token_count(whole) <= target:
+                        item["content"] = whole
+                        total -= token_count(old) - token_count(whole)
+                        continue
+                    total -= token_count(old) - token_count(whole)
+                    old = whole
+                    if target <= 64 and old.costs is not None:
+                        meter = TurnDetails.render((), old.costs)
+                        if token_count(meter) <= target:
+                            item["content"] = meter
+                            total -= token_count(old) - token_count(meter)
+                            continue
+                if target <= 64:
+                    # Too short for a marked preview. Omit this optional block.
+                    total -= token_count(old)
+                    del out[index]
+                    if history_index is not None and index < history_index:
+                        history_index -= 1
+                    continue
+                if isinstance(old, TurnDetails) and old.costs is not None:
+                    # All optional lookups have gone. Shorten the remaining text without cutting through the meter.
+                    body = "\n\n".join(old.parts)
+                    meter = TurnDetails.render((), old.costs)
+                    room = target - token_count(meter) - token_count("\n\n")
+                    while room > 0:
+                        shortened = TurnDetails.render([trim_middle(body, room)], old.costs)
+                        excess = token_count(shortened) - target
+                        if excess <= 0:
+                            item["content"] = shortened
+                            break
+                        room -= excess
+                    else:
+                        item["content"] = meter
+                else:
+                    item["content"] = trim_middle(old, target)
+                total -= token_count(old) - token_count(item["content"])
+
+            if total > budget and history_index is not None:
+                total -= token_count(out.pop(history_index)["content"])
+                history_index = None
+                logger.info("Prompt budget dropped the last transcript entry")
+            exhausted = total > budget
+            if report_message is not None:
+                previous = report_message["content"]
+                visible = out[history_index]["content"] if history_index is not None else None
+                details = next((m["content"] for m in out if isinstance(m.get("content"), TurnDetails)), None)
+                updated = previous.snapshot.report(visible, details, reduced=previous.reduced or reduced)
+                total += token_count(updated) - token_count(previous)
+                report_message["content"] = updated
+            total = measure()
+            if exhausted and total > budget:
+                raise PromptBudgetExceeded()
+        return accepted()
 
     async def _build_messages(
         self,
@@ -15421,7 +15430,9 @@ class DameCurieBot(commands.Bot):
         )
         if graph_block:
             dynamic_parts.append(Lookup.render("graph block", 1, graph_block))
-            ctx_spare = max(0, ctx_spare - token_count(graph_block))
+            tier = ctx_plan.tiers["entity"]
+            ctx_plan.note_usage("entity", tier.used + token_count(graph_block), items=tier.items + 1)
+            ctx_spare = ctx_plan.spare_after("entity")
 
         if long_term:
             try:
@@ -15471,6 +15482,7 @@ class DameCurieBot(commands.Bot):
                                 "recap", token_count(history.recap), items=len(history.included)
                             )
                     _mark("channel_recap")
+                ctx_spare = ctx_plan.spare_after("entity", "recap")
                 semantic = hasattr(self.memory, "rag_search") and (
                     not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
                 )
@@ -15595,7 +15607,7 @@ class DameCurieBot(commands.Bot):
                     # sees both: the curated truths and the live context.
                     if rag_context and ltm_cap:
                         # Leave space for the original conversation, including corrections.
-                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
+                        allowance = ctx_plan.tiers["ltm"].available(ctx_spare)
                         if rag_recent:
                             allowance //= 2
                         rendered = {}
@@ -15629,7 +15641,7 @@ class DameCurieBot(commands.Bot):
                                 dropped=rag_dropped,
                             )
                     if rag_recent:
-                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
+                        allowance = ctx_plan.tiers["ltm"].available(ctx_spare)
                         linked = []
                         rec_lines = []
                         for index, r in enumerate(rag_recent):
@@ -15707,8 +15719,7 @@ class DameCurieBot(commands.Bot):
                             )
                         web_lines, web_dropped = fit_lines(
                             web_lines,
-                            ctx_plan.budget_for("web")
-                            + ctx_plan.spare_after("entity", "ltm"),
+                            ctx_plan.tiers["web"].available(ctx_plan.spare_after("entity", "recap", "ltm")),
                         )
                         if web_lines:
                             body = "\n".join(web_lines)
@@ -15728,7 +15739,7 @@ class DameCurieBot(commands.Bot):
                     "the long-term memory and older-message sections could not be "
                     f"built ({cause})"
                 )
-            ctx_spare = ctx_plan.spare_after("entity", "ltm", "web")
+            ctx_spare = ctx_plan.spare_after("entity", "recap", "ltm", "web")
         if warm_recall is not None:
             # The warm vector serves only the memory sections above. Later
             # searches in this turn (tools) embed their own text.
@@ -15753,7 +15764,7 @@ class DameCurieBot(commands.Bot):
                         label = SHARED_SCOPE_LABELS[fact["scope"].partition(":")[0]]
                         lines.append(f"- [{label}] {_context_note_line(fact, memory_gaps)}")
                     lines, facts_dropped = fit_lines(
-                        lines, ctx_plan.budget_for("facts") + ctx_spare
+                        lines, ctx_plan.tiers["facts"].available(ctx_spare)
                     )
                     if lines:
                         body = "\n".join(lines)

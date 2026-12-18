@@ -76,6 +76,17 @@ def test_usage_reporting_and_remaining():
     assert plan.as_dict()["tiers"]["ltm"]["items"] == 4
 
 
+def test_spare_tokens_respect_explicit_limits_and_disabled_tiers() -> None:
+    """A quiet recap can extend a lookup only within the configured maximum."""
+    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 96})
+    plan.note_usage("ltm", 12)
+    spare = plan.spare_after("recap")
+    assert spare > 96
+    assert plan.tiers["ltm"].available(spare) == 84
+    assert plan.tiers["web"].available(spare) == 0
+    assert plan.tiers["recent"].available(spare) == plan.budget_for("recent") + spare
+
+
 def test_minimums_are_honored_when_affordable():
     plan = allocate(10_000, weights={"recent": 99, "ltm": 1})
     # One percent of 10k cannot reach the 128-token minimum.
