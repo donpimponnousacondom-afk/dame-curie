@@ -297,7 +297,11 @@ def test_the_tail_stays_inside_its_budget(tmp_path):
         for n in range(40)
     ]
     text = store.render_planner(items)
-    assert len(text) <= 900
+    from context_tokens import token_count
+
+    assert token_count(text) <= 192
+    assert "more (inbox_list to see them)" in text
+    assert all(line.endswith("]") for line in text.splitlines()[1:-1])
 
 
 # ─── an announced notice stops being announced ──────────────────────────

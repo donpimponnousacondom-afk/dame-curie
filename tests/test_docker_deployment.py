@@ -125,6 +125,8 @@ def test_image_uses_allowlisted_source_and_locked_dependencies():
     assert "error_reporting.py" in allowed
     assert "operator_commands.py" in dockerfile.split()
     assert "operator_commands.py" in allowed
+    assert "context_tokens.py" in dockerfile.split()
+    assert "context_tokens.py" in allowed
     assert "provider_telemetry.py" in dockerfile.split()
     assert "provider_telemetry.py" in allowed
     assert "response_observability.py" in dockerfile.split()

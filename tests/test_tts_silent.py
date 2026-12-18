@@ -495,7 +495,7 @@ def test_build_messages_caps_tool_history_outside_recent_count():
             "cross_context_enabled": False,
             "emoji_context_enabled": False,
             "long_term_memory_enabled": False,
-            "memory_context_budget": 30000,
+            "memory_context_tokens": 30000,
             "memory_history_messages": 1,
             "tool_history_messages": 3,
             "music_context_enabled": False,
@@ -550,19 +550,21 @@ def test_no_response_tool_results_do_not_trigger_followup():
 
 def test_prompt_budget_trims_large_background_blocks():
     from context_budget import Transcript
+    from context_tokens import schema_tokens
+    from tool_schemas import message_tokens
 
     bot = SimpleNamespace(
         _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
-        _control={"prompt_context_budget": 96000},
+        _control={"prompt_context_tokens": 18000},
     )
     core = {"role": "system", "content": "core"}
     contract = {"role": "system", "content": "## Tool contract\n" + "c" * 300}
     catalog = {"role": "system", "content": "## Available tools\n" + "t" * 300}
     server = {"role": "system", "content": "Server-specific instructions:\n" + "s" * 300}
-    filler = {"role": "system", "content": "Unprotected system filler " + "u" * 20000}
+    filler = {"role": "system", "content": "Unprotected system filler " + "123" * 5000}
     history = Transcript.render(
-        [(False, f"history {index} " + "h" * 140) for index in range(350)], block=5
+        [(False, f"history {index} " + "123" * 46) for index in range(350)], block=5
     )
     paired_call = {
         "role": "assistant",
@@ -577,11 +579,11 @@ def test_prompt_budget_trims_large_background_blocks():
     paired_result = {
         "role": "tool",
         "tool_call_id": "paired-result",
-        "content": "r" * 24000,
+        "content": "r" * 18000,
     }
     messages = [
         core,
-        {"role": "system", "content": "RAG summary mentions ## Available tools\nCustom tool protocol: " + "x" * 50000},
+        {"role": "system", "content": "RAG summary mentions ## Available tools\nCustom tool protocol: " + "123" * 12500},
         contract,
         catalog,
         filler,
@@ -591,7 +593,7 @@ def test_prompt_budget_trims_large_background_blocks():
         paired_call,
         paired_result,
     ]
-    schemas = [{"type": "function", "function": {"name": "all_tools", "description": "z" * 14000}}]
+    schemas = [{"type": "function", "function": {"name": "all_tools", "description": "123" * 3500}}]
 
     trimmed = DameCurieBot._apply_prompt_budget(bot, messages, schemas)
     transcript = next(
@@ -599,10 +601,8 @@ def test_prompt_budget_trims_large_background_blocks():
         if str(item.get("content") or "").startswith("<previous_conversation>\n")
     )
 
-    tail_allowance = DameCurieBot._message_content_chars(paired_call) + DameCurieBot._message_content_chars(paired_result)
-    assert sum(DameCurieBot._message_content_chars(m) for m in trimmed) + len(
-        json.dumps(schemas, ensure_ascii=False, separators=(",", ":"))
-    ) <= 72000 + tail_allowance
+    tail_allowance = message_tokens(paired_call) + message_tokens(paired_result)
+    assert sum(message_tokens(m) for m in trimmed) + schema_tokens(schemas) <= 18000 + tail_allowance
     assert "history 0" not in transcript
     assert "history 349" in transcript
     assert "</previous_conversation>" in transcript
@@ -632,14 +632,12 @@ def test_prompt_budget_trims_large_background_blocks():
         if str(item.get("content") or "").startswith("<previous_conversation>\n")
     )
     assert "history 349" in text_transcript
-    text_total = sum(DameCurieBot._message_content_chars(m) for m in text_trimmed) + len(
-        json.dumps(schemas, ensure_ascii=False, separators=(",", ":"))
-    )
-    assert 72000 < text_total <= 72000 + DameCurieBot._message_content_chars(text_call) + DameCurieBot._message_content_chars(text_result)
+    text_total = sum(message_tokens(m) for m in text_trimmed) + schema_tokens(schemas)
+    assert 18000 < text_total <= 18000 + message_tokens(text_call) + message_tokens(text_result)
 
     too_large = [
         core,
-        {"role": "system", "content": "## Available tools\n" + "t" * 80000},
+        {"role": "system", "content": "## Available tools\n" + "123" * 20000},
         {"role": "user", "content": "[RESPOND TO THIS]\nlatest"},
     ]
     with pytest.raises(PromptBudgetExceeded):
@@ -683,7 +681,7 @@ def test_bare_ping_prompt_uses_room_context_not_look_at_this():
             "cross_context_enabled": False,
             "emoji_context_enabled": False,
             "long_term_memory_enabled": False,
-            "memory_context_budget": 30000,
+            "memory_context_tokens": 30000,
             "memory_history_messages": 20,
             "music_context_enabled": False,
             "tools_enabled": False,

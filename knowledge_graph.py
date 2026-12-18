@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
+from context_tokens import token_count
+
 logger = logging.getLogger(__name__)
 
 ALLOWED_RELS = frozenset(
@@ -603,7 +605,7 @@ class KnowledgeGraph:
             frontier = nxt
         return edges
 
-    def prompt_block(self, *, query: str, user_id: str = "", budget: int = 800) -> str:
+    def prompt_block(self, *, query: str, user_id: str = "", budget: int = 320) -> str:
         """Crisp graph triples for the system prompt, or ``""``."""
         budget = max(0, int(budget or 0))
         if budget < 80:
@@ -626,17 +628,10 @@ class KnowledgeGraph:
                 origin = "chat extraction"
             lines.append(f"- [{origin}] {src_name} --{rel}--> {dst_name}")
         text = "\n".join(lines)
-        if len(text) <= budget:
-            return text
-        kept = [lines[0]]
-        used = len(lines[0]) + 1
-        for line in lines[1:]:
-            extra = len(line) + 1
-            if used + extra > budget:
-                break
-            kept.append(line)
-            used += extra
-        return "\n".join(kept) if len(kept) > 1 else ""
+        while len(lines) > 1 and token_count(text) > budget:
+            lines.pop()
+            text = "\n".join(lines)
+        return text if len(lines) > 1 else ""
 
 
 def graph_from_bot(bot: Any) -> KnowledgeGraph | None:

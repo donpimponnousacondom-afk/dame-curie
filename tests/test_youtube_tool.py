@@ -105,3 +105,29 @@ def test_execute_search_query_uses_ytsearch():
     assert "piano gardens" in seen["url"]
     assert "hit" in out
     assert "Type: search" in out
+
+
+def test_caption_token_limit_covers_unicode_and_its_notice() -> None:
+    """A small caption budget includes its omission marker and preserves the title."""
+    from unittest.mock import AsyncMock
+
+    from context_tokens import token_count
+    from tool_schemas import TOOL_PARAMETERS
+
+    tool = YouTubeTool(bot=None)
+    tool._video_info = AsyncMock(return_value={"title": "Synthetic"})
+    tool._download_transcript = AsyncMock(return_value="第一幕 🦆 scène " * 300)
+    tool._extract_frames = AsyncMock(return_value=[])
+    tool._thumbnail_image = AsyncMock(return_value="")
+    link = "https://youtu.be/dQw4w9WgXcQ"
+    schema = TOOL_PARAMETERS["youtube"]["properties"]
+    assert "max_transcript_tokens" in schema and "max_transcript_chars" not in schema
+    for setting in ({"max_transcript_chars": 256}, {"max_transcript_tokens": 0}):
+        error = asyncio.run(tool.execute(message=None, url=link, **setting))
+        assert error.startswith("Error:") and "max_transcript_tokens" in error
+    tool._download_transcript.assert_not_awaited()
+    result = asyncio.run(tool.execute(message=None, url=link, max_transcript_tokens=256))
+    prefix, _, body = result.partition("Transcript:\n")
+    assert "Title: Synthetic" in prefix
+    assert body.startswith("第一幕 🦆") and body.endswith("(transcript truncated)")
+    assert token_count(body) <= 256 and "\ufffd" not in body

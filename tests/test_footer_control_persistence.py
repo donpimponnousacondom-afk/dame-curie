@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -55,7 +56,7 @@ def test_footer_update_cannot_bypass_api_sidecar_lock(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("short_turn_skip_enabled", "tru"), ("short_turn_skip_enabled", 1), ("short_turn_max_chars", "eighty")],
+    [("short_turn_skip_enabled", "tru"), ("short_turn_skip_enabled", 1), ("short_turn_max_tokens", "eighty")],
 )
 def test_a_bad_short_turn_setting_is_kept_as_written_and_the_rest_loads(tmp_path, key, value):
     """parse_bool would turn "tru" into the default; the loader keeps the raw value.
@@ -70,3 +71,20 @@ def test_a_bad_short_turn_setting_is_kept_as_written_and_the_rest_loads(tmp_path
 
     assert bot._control[key] == value
     assert bot._control["footer_format"] == "new"
+
+
+def test_chat_control_migrates_character_limits_only_once(tmp_path: Path) -> None:
+    """An old save keeps its units. An explicit token override wins after reload."""
+    path = tmp_path / "bot_control.json"
+    old = {"memory_context_budget": 96_000, "prompt_context_budget": 240_000, "short_turn_max_chars": 80}
+    _atomic_json_write_sync(path, old)
+    bot = control_bot(tmp_path)
+    bot._load_control(force=True)
+    assert not old.keys() & bot._control.keys()
+    assert bot._control["memory_context_tokens"] == 24_000
+    assert bot._control["prompt_context_tokens"] == 45_000
+    assert bot._control["short_turn_max_tokens"] == 20
+    saved = dict(bot._control)
+    _atomic_json_write_sync(path, saved | {"prompt_context_budget": 96_000})
+    bot._load_control(force=True)
+    assert bot._control == saved

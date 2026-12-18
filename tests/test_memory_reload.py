@@ -622,6 +622,38 @@ def test_shared_context_accepts_budget_and_hides_expired_admin_facts(tmp_path):
     _run(run())
 
 
+def test_shared_context_scans_past_an_oversized_first_note(tmp_path: Path) -> None:
+    """Only whole notes inside the requested token allowance can enter the shared section."""
+    from context_tokens import token_count
+
+    async def run() -> None:
+        """A longer high-priority fact leaves its slot available for the next eligible fact."""
+        mgr = RAGMemoryManager(str(tmp_path))
+        brief = "The gate is open."
+        for content, importance in (("The longer route " * 20, 10), (brief, 5)):
+            await mgr.add_shared_context({
+                "scope": "global", "content": content, "importance": importance,
+            })
+        limit = token_count(brief)
+        assert await mgr.get_relevant_shared_context(budget=0) == []
+        assert await mgr.get_relevant_shared_context(budget=limit - 1) == []
+        kept = await mgr.get_relevant_shared_context(budget=limit, max_items=1)
+        assert [entry["content"] for entry in kept] == [brief]
+        mgr._db.close()
+
+    _run(run())
+
+
+def test_invalid_note_token_budgets_are_visible(tmp_path: Path) -> None:
+    """A broken allowance must neither hide a profile nor admit unlimited shared notes."""
+    mgr = RAGMemoryManager(str(tmp_path))
+    with pytest.raises(ValueError, match="bad-budget"):
+        _run(mgr.get_entity_facts("111", budget="bad-budget"))
+    with pytest.raises(ValueError, match="bad-budget"):
+        _run(mgr.get_relevant_shared_context(budget="bad-budget"))
+    mgr._db.close()
+
+
 def test_periodic_sweep_keeps_the_memory_of_a_quiet_channel(tmp_path):
     """A channel with no message for days keeps its rows after the 10-minute sweep."""
 

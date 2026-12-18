@@ -254,11 +254,11 @@ def test_the_prompt_budget_does_not_trim_the_notices():
     _sequence, block = notices.pending("1")
     messages = [
         {"role": "system", "content": "static"},
-        {"role": "system", "content": "dynamic " + "d" * 120_000},
+        {"role": "system", "content": "dynamic " + "123" * 40_000},
         {"role": "system", "content": block},
         {"role": "user", "content": "hello"},
     ]
-    budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
+    budget_bot = SimpleNamespace(_control={"prompt_context_tokens": 18_000})
     out = DameCurieBot._apply_prompt_budget(budget_bot, messages)
     assert len(out[1]["content"]) < 120_000
     assert out[2]["content"] == block
@@ -589,7 +589,7 @@ def test_the_prompt_budget_does_not_trim_the_turn_failures():
         }
         return [
             {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": call_id, "content": "r" * 60_000},
+            {"role": "tool", "tool_call_id": call_id, "content": "123" * 20_000},
         ]
 
     messages = [
@@ -600,7 +600,7 @@ def test_the_prompt_budget_does_not_trim_the_turn_failures():
         *round_("one"),
         *round_("two"),
     ]
-    budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
+    budget_bot = SimpleNamespace(_control={"prompt_context_tokens": 18_000})
     out = DameCurieBot._apply_prompt_budget(budget_bot, messages)
     assert {"role": "system", "content": block} in out
     assert not any(item.get("tool_call_id") == "one" for item in out)

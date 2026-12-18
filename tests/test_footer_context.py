@@ -30,7 +30,7 @@ def make_bot(rows=None):
         _control={
             "base_personality": "test", "cross_context_enabled": False,
             "emoji_context_enabled": False, "long_term_memory_enabled": False,
-            "memory_context_budget": 30000, "memory_history_messages": 20,
+            "memory_context_tokens": 30000, "memory_history_messages": 20,
             "music_context_enabled": False, "tools_enabled": False,
             "entity_memory_enabled": False, "footer_enabled": True,
             "footer_format": "CURRENT TEMPLATE MUST NOT BE RECONSTRUCTED",
@@ -185,7 +185,7 @@ def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
 
     bot = make_bot()
     footer_text = "needle in footer | TTFT 7ms | TPS 13.0 | preserved-tail"
-    raw = "long body " * 60 + "\n" + observability.render_footer(footer_text, None, "Dame Curie")
+    raw = "long body " * 130 + "\n" + observability.render_footer(footer_text, None, "Dame Curie")
     sent = message(raw, message_id=900, author_id=1)
     current = message("search previous messages")
 
@@ -208,7 +208,7 @@ def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
     result = asyncio.run(SearchMessagesTool(bot).execute(current, query=query, limit="1"))
     assert "900" in result
     assert footer_text in result
-    assert "long body " * 60 not in result
+    assert "long body " * 130 not in result
     assert observability.FOOTER_MARKER not in result
     assert sent.content == raw
     assert bot.memory.rows == []
@@ -238,7 +238,9 @@ def test_search_can_recover_a_detail_in_the_middle_of_an_old_post(other_channel:
     result = asyncio.run(SearchMessagesTool(bot).execute(current, query="COBALT QUAY", limit="1"))
     assert "900" in result
     assert "Cobalt Quay platform 17" in result
-    assert "Where was" not in result and len(result) < 620
+    from context_tokens import token_count
+
+    assert "Where was" not in result and token_count(result) < 240
 
 
 @pytest.mark.parametrize("blocked", [False, True])
@@ -350,4 +352,6 @@ def test_search_centres_the_match_after_expanding_lowercase_characters() -> None
     """Lowercase dotted I occupies two code points in a case-insensitive search."""
     sent = message("İ" * 200 + " Cobalt Quay platform 17 " + "x" * 400)
     excerpt = observability.discord_message_excerpt(sent, query="cobalt quay")
-    assert "Cobalt Quay platform 17" in excerpt and len(excerpt) <= 156
+    from context_tokens import token_count
+
+    assert "Cobalt Quay platform 17" in excerpt and token_count(excerpt) <= 150

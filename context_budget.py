@@ -1,26 +1,4 @@
-"""Per-tier context budget allocation.
-
-The prompt is assembled from several independent memory tiers - the channel
-transcript, semantically-recalled long-term facts, what we know about the
-person talking, cross-context facts, and cached web results. Before this
-module each tier was capped by an *item count* (``long_term_memory_max_items``,
-``cross_context_max_items``, …) and only the transcript had a character
-budget. A count alone cannot bound the size of the prompt.
-
-What this does instead: take the characters actually available for memory,
-split them across tiers by weight, and hand each tier a hard character
-budget it must fit inside. Tiers that come in under budget give their
-leftovers back to the tiers that want more, so a quiet channel with a short
-transcript spends its slack on facts instead of wasting it.
-
-Chars, not tokens
------------------
-Everything here counts characters. The bot's existing budget plumbing
-(``prompt_context_budget``, ``_prompt_budget_chars``) is char-based, and a
-char budget is provider-independent - no tokenizer to load, no per-model
-drift. ``CHARS_PER_TOKEN`` is the conversion the rest of the codebase
-assumes; it is exposed for callers that need to report in tokens.
-"""
+"""Allocate local text tokens across memory tiers and keep whole evidence together."""
 
 from __future__ import annotations
 
@@ -31,9 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-# The ratio the bot's own budget math already assumes. English prose sits
-# near 4; code and IDs sit lower. Only used for reporting.
-CHARS_PER_TOKEN = 4
+from context_tokens import TOKENIZER_NAME, token_count, token_prefix
 
 # Rank a larger pool when the live embedding is still in flight.
 WARM_CANDIDATES = 24
@@ -41,8 +17,8 @@ WARM_OVERLAP_WEIGHT = 0.25
 DEFAULT_PASSIVE_FACTS = 5
 SHARED_NOTE_CACHE_ROWS = 8192
 SHARED_NOTE_CACHE_CHARS = 1024
-QUERY_MAX_CONTEXT = 320
-QUERY_LIVE_CUTOFF = 240
+QUERY_MAX_CONTEXT = 128
+QUERY_LIVE_CUTOFF = 96
 WORD_BREAKS = str.maketrans(dict.fromkeys(string.punctuation + "“”‘’…¿¡", " "))
 # Keep the existing retrieval stop words that meet the four-character minimum.
 COMMON_TERMS = frozenset({
@@ -52,14 +28,14 @@ COMMON_TERMS = frozenset({
 MENTION_POSTS = 2
 RECALLED_POSTS = 10
 MIN_AUTHOR_CHARS = 3
-RECALLED_CHARS = 300
+RECALLED_TOKENS = 128
 
 # Tier order is the order they are filled and, on a tie, the order in which
-# leftover characters are offered. Transcript first: losing the running
+# leftover tokens are offered. Transcript first: losing the running
 # conversation is the most visible failure, so it gets first refusal on
 # slack. `web` is last because a stale cached page is the most disposable
 # thing in the prompt.
-TIER_ORDER = ("recent", "ltm", "entity", "facts", "web")
+TIER_ORDER = ("recent", "recap", "ltm", "entity", "facts", "web")
 
 # Default share of the memory budget per tier, as weights (not percentages -
 # they are normalized, so they do not have to sum to anything in particular).
@@ -68,22 +44,24 @@ TIER_ORDER = ("recent", "ltm", "entity", "facts", "web")
 # thin.
 DEFAULT_WEIGHTS: dict[str, int] = {
     "recent": 70,
+    "recap": 10,
     "ltm": 12,
     "entity": 8,
     "facts": 7,
     "web": 3,
 }
 
-# Floor per tier, in chars. A tier that gets less than this is better off
+# Floor per tier, in tokens. A tier that gets less than this is better off
 # with nothing - half a fact is noise, and a two-line transcript is worse
 # than no transcript because it reads as if that is all that was said.
 # Floors are only honored while the total budget can pay for them; see
 # `allocate`.
 DEFAULT_MINIMUMS: dict[str, int] = {
-    "recent": 2000,
-    "ltm": 400,
-    "entity": 300,
-    "facts": 300,
+    "recent": 512,
+    "recap": 256,
+    "ltm": 128,
+    "entity": 96,
+    "facts": 96,
     "web": 0,
 }
 
@@ -92,18 +70,18 @@ def recall_query(
     live: str, parent: str, chat: list[tuple[str, str]], author_id: str, bot_id: str,
 ) -> str:
     """Give brief follow-ups a topic from the reply or the most recent exchange."""
-    room = min(QUERY_MAX_CONTEXT, 2 * (QUERY_LIVE_CUTOFF - len(live)))
+    room = min(QUERY_MAX_CONTEXT, 2 * (QUERY_LIVE_CUTOFF - token_count(live)))
     if room <= 0 or not live.strip():
         return live
     if parent:
-        return live + "\n" + parent[:room]
+        return live + "\n" + token_prefix(parent, room)
     # Do not borrow the topic of an unrelated speaker in a busy channel.
     reply = ""
     for speaker, text in reversed(chat):
         if not speaker:
             break
         if speaker == author_id:
-            previous = text[:room] if not reply else text[:room // 2] + "\n" + reply[:room // 2]
+            previous = token_prefix(text, room) if not reply else token_prefix(text, room // 2) + "\n" + token_prefix(reply, room // 2)
             return live + "\n" + previous
         if speaker != bot_id:
             break
@@ -250,17 +228,23 @@ def mentioned_posts(
 
 def fit_exchange(lines: list[tuple[str, str]], budget: int, slots: int) -> list[str]:
     """Keep the latest contiguous replies. Short posts can share the space of a single preview."""
-    room = slots * RECALLED_CHARS
+    room = slots * RECALLED_TOKENS
     kept = []
     for prefix, body in lines:
-        available = min(room, budget - len(prefix))
-        if available < len(body):
-            if not kept and available > 3:
-                kept.append(prefix + body[:available - 3] + "...")
+        available = min(room, budget - token_count(prefix))
+        size = token_count(body)
+        if available < size:
+            if not kept and available > token_count("..."):
+                line = prefix + token_prefix(body, available, "...")
+                if token_count(line) <= budget:
+                    kept.append(line)
             break
-        kept.append(prefix + body)
-        room -= len(body)
-        budget -= len(prefix) + len(body) + 1
+        line = prefix + body
+        if token_count(line) > budget:
+            break
+        kept.append(line)
+        room -= size
+        budget -= token_count(line + "\n")
     return kept
 
 
@@ -307,6 +291,7 @@ class RecapLine:
     text: str
     line: str
     depth: int
+    open: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,35 +303,53 @@ class RecapPlan:
     original_posts: int
     spent_block: bool = False
 
+    def _select(self, chat: int, room: int) -> list[RecapLine]:
+        """Keep unresolved work first. Leave a quarter for the newest updates when both fit."""
+        candidates = []
+        seen = set()
+        for point in self.newest_first:
+            if point.text not in seen and point.depth > chat:
+                candidates.append(point)
+            seen.add(point.text)
+        chosen = []
+        # The last pass returns unused space to either kind of point.
+        for priority, reserve in ((True, room // 4), (False, 0), (None, 0)):
+            for point in candidates:
+                if priority is not None and point.open != priority or point in chosen:
+                    continue
+                cost = token_count(point.line + "\n")
+                if cost <= room - (reserve if chosen else 0):
+                    chosen.append(point)
+                    room -= cost
+        return chosen
+
     def apply(self, history: Transcript, budget: int) -> Transcript:
         """Protect fresh chat. Spend one additional older block only if chat already overflowed."""
-        heading = "Earlier in this channel (partial recap, oldest first). Later messages take priority.\n"
+        heading = "\n<channel_recap>\nEarlier in this channel (partial recap, oldest first). Newer posts take priority.\n"
+        footer = "\n</channel_recap>"
         chat = sum(not tool for tool, _ in history.rows)
-        reserve = 0
+        base = history
         if not self.spent_block and chat < self.original_posts and chat - history.block >= Transcript.FRESH_MESSAGES:
-            reserve = sum(len(line) + 1 for _, line in history.rows[:history.block])
-        space = min(self.limit, budget - len(history) + reserve) - len(heading) - len(Transcript.RECENT_LABEL)
-        entries = []
-        seen: set[str] = set()
-        for point in self.newest_first:
-            if point.text in seen:
-                continue
-            seen.add(point.text)
-            if point.depth <= chat:
-                continue
-            if len(point.line) > space:
-                break
-            entries.append(point)
-            space -= len(point.line) + 1
-        if entries:
-            section = heading + "\n".join(point.line for point in reversed(entries))
-            base = history.fit(budget - len(section) - len(Transcript.RECENT_LABEL))
-            if len(base.rows) < len(history.rows):
-                # Trading a block can remove sources for additional points. Fit them in the same space.
-                spent = RecapPlan(self.newest_first, self.limit, self.original_posts, spent_block=True)
-                return spent.apply(base, budget)
-            history = Transcript.render(list(base.rows), history.block, section)
-            history.included = tuple(point.text for point in entries)
+            base = Transcript.render(list(history.rows[history.block:]), history.block)
+        space = min(self.limit, budget - token_count(base)) - token_count(heading + footer)
+        entries = self._select(chat, space) if space > 0 else []
+        while entries:
+            # Show selected lines chronologically. Recount the actual joins, including the transcript wrapper.
+            section = heading + "\n".join(
+                point.line for point in sorted(entries, key=self.newest_first.index, reverse=True)
+            )
+            section += footer
+            if token_count(section) <= self.limit:
+                result = Transcript.render(list(history.rows), history.block, section)
+                if token_count(result) <= budget:
+                    result.included = tuple(point.text for point in entries)
+                    history = result
+                    break
+                if base is not history:
+                    # Removing a block can make other points relevant. Check their sources again.
+                    spent = RecapPlan(self.newest_first, self.limit, self.original_posts, spent_block=True)
+                    return spent.apply(base, budget)
+            entries.pop()
         history.plan = self
         return history
 
@@ -355,10 +358,9 @@ class Transcript(str):
     """Keep row boundaries for later tool calls. The provider receives one string."""
 
     FRESH_MESSAGES = 10
-    FRESH_CHARS = 2500
-    OLDER_CHARS = 600
-    TOOL_NOTE_CHARS = 256
-    RECENT_LABEL = "\nRecent messages:\n"
+    FRESH_TOKENS = 1024
+    OLDER_TOKENS = 256
+    TOOL_NOTE_TOKENS = 128
 
     rows: tuple[tuple[bool, str], ...]
     block: int
@@ -403,9 +405,7 @@ class Transcript(str):
     def render(cls, rows: list[tuple[bool, str]], block: int, recap: str = "") -> Transcript:
         """Each row contains its tool flag and its complete labelled text."""
         body = "\n".join(text for _, text in rows)
-        if recap:
-            body = recap + cls.RECENT_LABEL + body
-        history = cls(f"<previous_conversation>\n{body}\n</previous_conversation>")
+        history = cls(f"<previous_conversation>\n{body}\n</previous_conversation>{recap}")
         history.rows = tuple(rows)
         history.block = block
         history.recap = recap
@@ -415,7 +415,7 @@ class Transcript(str):
 
     def fit(self, budget: int) -> Transcript:
         """Evict old tool records first. Keep the newest chat row until other memory can shrink."""
-        used = len(self)
+        used = token_count(self)
         if used <= budget:
             return self
         if self.plan:
@@ -423,20 +423,25 @@ class Transcript(str):
             return self.plan.apply(base, budget)
         if self.recap:
             return Transcript.render(list(self.rows), self.block).fit(budget)
-        kept = []
-        for is_tool, text in self.rows:
-            if is_tool and used > budget:
-                used -= len(text) + 1
-            else:
-                kept.append((is_tool, text))
-        if used > budget:
-            # Keep the same start across small changes in the live input.
+        kept = list(self.rows)
+        # Reuse counts for complete rows. Only the final candidate needs a full recount.
+        while kept and used > budget:
+            before = len(kept)
+            rows = []
+            for is_tool, text in kept:
+                if is_tool and used > budget:
+                    used -= token_count(text + "\n")
+                else:
+                    rows.append((is_tool, text))
             start = 0
-            while used > budget and start + 1 < len(kept):
-                end = min(start + self.block, len(kept) - 1)
-                used -= sum(len(text) + 1 for _, text in kept[start:end])
+            while used > budget and start + 1 < len(rows):
+                end = min(start + self.block, len(rows) - 1)
+                used -= sum(token_count(text + "\n") for _, text in rows[start:end])
                 start = end
-            kept = kept[start:]
+            kept = rows[start:]
+            if len(kept) == before:
+                break
+            used = token_count(Transcript.render(kept, self.block))
         return Transcript.render(kept, self.block)
 
 
@@ -465,13 +470,13 @@ class TurnDetails(str):
     def render(
         cls, parts: list[str] | tuple[str, ...], costs: tuple[int, int, int, int] | None = None,
     ) -> TurnDetails:
-        """Keep prompt costs in the volatile message. Fixed widths include their own cost."""
+        """Use six digits for each value so the DeepSeek three-digit splits keep the meter cost stable."""
         lines = list(parts)
         if costs is not None:
             total, limit, schemas, round_limit = costs
             lines.insert(1, (
-                f"Harness budget in characters, excluding media: {total:7}/{limit:7} base. "
-                f"Includes {schemas:7} for tool schemas. Up to {round_limit:7} extra for tool rounds."
+                f"Harness budget in tokens ({TOKENIZER_NAME} text estimate, excluding media): {total:06}/{limit:06} base. "
+                f"Includes {schemas:06} for tool schemas. Up to {round_limit:06} extra for tool rounds."
             ))
         text = cls("\n\n".join(lines))
         text.parts = tuple(parts)
@@ -481,13 +486,14 @@ class TurnDetails(str):
     def fit(self, target: int) -> TurnDetails:
         """Drop complete lookups before shortening ordinary context, so labels stay with their evidence."""
         kept = list(self.parts)
-        size = len(self)
+        result = self
         for i in range(len(kept) - 1, -1, -1):
-            if size <= target:
+            if token_count(result) <= target:
                 break
             if isinstance(kept[i], Lookup):
-                size -= len(kept.pop(i)) + 2
-        return TurnDetails.render(kept, (0, 0, 0, 0) if self.metered else None)
+                kept.pop(i)
+                result = TurnDetails.render(kept, (0, 0, 0, 0) if self.metered else None)
+        return result
 
 
 class ContextReport(str):
@@ -520,14 +526,13 @@ class ContextSnapshot:
         recap_info = f"{recap}/{self.eligible} eligible points" if self.eligible is not None else "not loaded"
         lookups = [item for item in details.parts if isinstance(item, Lookup)] if details else []
         counts = ", ".join(f"{item.count} {item.label.removesuffix('s') if item.count == 1 else item.label}" for item in lookups)
-        # Later fits only remove rows and sections. The replacement text cannot grow.
-        lookup_info = f"{sum(map(len, lookups))} chars ({counts})" if counts else "none"
+        lookup_info = f"{sum(map(token_count, lookups))} tokens ({counts})" if counts else "none"
         fit = "trimmed" if reduced else "selected"
         deliveries = f"Duplicate deliveries omitted: {self.echoes}. " if self.echoes else ""
         report = ContextReport(
             f"Local context. Posts {chat}/{self.available} ({previews} shortened), tool notes {tools}/{self.tools - self.echoes}. "
             f"{deliveries}"
-            f"{len(history or '')} transcript chars. Recap {recap_info}. "
+            f"{token_count(history or '')} transcript tokens including recap. Recap {recap_info}, {token_count(history.recap) if history else 0} tokens. "
             f"Lookups {fit}: {lookup_info}. {self.compaction}"
         )
         report.snapshot = self
@@ -548,10 +553,6 @@ class TierAllocation:
     @property
     def remaining(self) -> int:
         return max(0, self.budget - self.used)
-
-    @property
-    def tokens(self) -> int:
-        return self.budget // CHARS_PER_TOKEN
 
 
 @dataclass
@@ -578,13 +579,13 @@ class BudgetPlan:
         return sum(t.used for t in self.tiers.values())
 
     def spare_after(self, *names: str) -> int:
-        """Characters the named tiers were allotted and did not spend.
+        """Tokens the named tiers were allotted and did not spend.
 
         Callers hand this to the next tier so a quiet turn's slack is reused
         rather than wasted. It is computed from the tiers processed so far
         rather than accumulated tier by tier, because an accumulator
         double-counts: a tier that overspends its own share by dipping into
-        the spare still reports zero shortfall, so the same characters get
+        the spare still reports zero shortfall, so the same tokens get
         offered again to the tier after it.
         """
         return max(
@@ -604,7 +605,7 @@ class BudgetPlan:
             for name, tier in self.tiers.items()
             if tier.budget
         ]
-        return f"ctx {self.used}/{self.total} chars [" + " ".join(parts) + "]"
+        return f"ctx {self.used}/{self.total} tokens [" + " ".join(parts) + "]"
 
     def as_dict(self) -> dict:
         return {
@@ -636,7 +637,7 @@ def allocate(
     disabled: set[str] | None = None,
     caps: dict[str, int] | None = None,
 ) -> BudgetPlan:
-    """Split ``total`` characters across the tiers.
+    """Split ``total`` tokens across the tiers.
 
     ``weights``   relative share per tier; missing tiers fall back to the
                   defaults, a weight of 0 switches the tier off.
@@ -648,7 +649,7 @@ def allocate(
     ``caps``      per-tier ceiling; a tier never gets more than it can use,
                   and the excess is redistributed.
 
-    Redistribution runs to a fixed point, so a cap freeing characters can
+    Redistribution runs to a fixed point, so a cap freeing tokens can
     lift another tier over its floor in the next pass.
     """
     total = max(0, _coerce_int(total, 0))
@@ -743,13 +744,10 @@ def fit_lines(lines: list[str], budget: int, separator: str = "\n") -> tuple[lis
     """Keep complete lines in relevance order. Skip any line too large for the space left."""
     if budget <= 0:
         return [], len(lines)
+    if token_count(separator.join(lines)) <= budget:
+        return list(lines), 0
     kept: list[str] = []
-    used = 0
-    sep_len = len(separator)
     for line in lines:
-        cost = len(line) + (sep_len if kept else 0)
-        if used + cost > budget:
-            continue
-        kept.append(line)
-        used += cost
+        if token_count(separator.join([*kept, line])) <= budget:
+            kept.append(line)
     return kept, len(lines) - len(kept)

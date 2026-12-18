@@ -15,6 +15,7 @@ from typing import Any
 
 import discord
 
+from context_tokens import token_count, token_prefix
 from utils import (
     _atomic_json_write_sync,
     _load_json_safe,
@@ -24,7 +25,7 @@ from utils import (
 logger = logging.getLogger(__name__)
 
 INBOX_RING_SIZE = 200
-INBOX_PLANNER_BUDGET = 900
+INBOX_PLANNER_TOKENS = 192
 ACTIONABLE_STATES = frozenset({"unread", "read"})
 
 # Actions that mean a human is waiting on an answer. An item carrying one of
@@ -162,12 +163,12 @@ class InboxStore:
         return out
 
     @staticmethod
-    def render_item(item: dict, *, summary_chars: int = 160) -> str:
+    def render_item(item: dict, *, summary_tokens: int = 64) -> str:
         """One inbox line."""
         iid = str(item.get("id") or "")
         kind = str(item.get("kind") or "notice")
         acts = ",".join(str(a) for a in (item.get("actions") or [])[:4])
-        summary = str(item.get("summary") or "")[:summary_chars]
+        summary = token_prefix(str(item.get("summary") or ""), summary_tokens, "…")
         actor = str(item.get("actor_name") or "?")
         aid = str(item.get("actor_id") or "")
         who = f"{actor}({aid})" if aid else actor
@@ -180,13 +181,16 @@ class InboxStore:
         if not pending:
             return ""
         lines = ["=== INBOX (unread / actionable - you may ignore) ==="]
-        lines.extend(self.render_item(item) for item in pending[:14])
-        if len(pending) > 14:
-            lines.append(f"… and {len(pending) - 14} more (inbox_list to see them)")
-        text = "\n".join(lines)
-        if len(text) > INBOX_PLANNER_BUDGET:
-            text = text[: INBOX_PLANNER_BUDGET - 20] + "\n… (inbox truncated)"
-        return text
+        for index, item in enumerate(pending[:14], 1):
+            line = self.render_item(item)
+            notice = [f"… and {len(pending) - index} more (inbox_list to see them)"] if index < len(pending) else []
+            if token_count("\n".join([*lines, line, *notice])) > INBOX_PLANNER_TOKENS:
+                break
+            lines.append(line)
+        omitted = len(pending) - (len(lines) - 1)
+        if omitted:
+            lines.append(f"… and {omitted} more (inbox_list to see them)")
+        return "\n".join(lines)
 
     async def upsert(self, item: dict) -> dict:
         iid = str(item.get("id") or f"inb_{uuid.uuid4().hex[:8]}")

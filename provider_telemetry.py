@@ -13,6 +13,8 @@ from uuid import uuid4
 import tiktoken
 from tiktoken.load import load_tiktoken_bpe
 
+import context_tokens
+
 
 @dataclass(frozen=True, slots=True)
 class CallMetrics:
@@ -365,7 +367,12 @@ def build_call_metrics(
     zero when no generated payload was observed. Hidden reasoning stays unknown.
     """
     input_tokens, output_tokens, reasoning_tokens = reported_usage(response)
-    input_source = "provider" if input_tokens is not None else "cl100k_base"
+    deepseek = model.rsplit("/", 1)[-1].lower() in {
+        "deepseek-v4p1-flash-1214-ultrafast", "deepseek-v4.1-flash-1214",
+    }
+    estimate = context_tokens.token_count if deepseek else count_tokens
+    local_source = "deepseek-v4.1-1214" if deepseek else "cl100k_base"
+    input_source = "provider" if input_tokens is not None else local_source
     output_source = "provider"
     visible = observation.visible_text()
     reasoning = observation.reasoning_text()
@@ -374,14 +381,14 @@ def build_call_metrics(
     if reasoning_tokens == 0 and reasoning:
         reasoning_tokens = None
     if input_tokens is None:
-        input_tokens = count_tokens(request_text(payload))
+        input_tokens = estimate(request_text(payload))
     if output_tokens is None:
         if reasoning_tokens is not None:
-            output_tokens = count_tokens(visible) + reasoning_tokens
+            output_tokens = estimate(visible) + reasoning_tokens
             output_source = "mixed"
         else:
-            output_tokens = count_tokens(visible + reasoning)
-            output_source = "cl100k_base"
+            output_tokens = estimate(visible + reasoning)
+            output_source = local_source
     elapsed_ms = max(0.0, (observation.finished_s - request_start) * 1000)
     ttft_estimated = not stream or observation.first_token_s is None
     ttft_ms = (

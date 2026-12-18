@@ -20,6 +20,7 @@ import time
 from urllib.parse import urlsplit
 
 from error_reporting import describe_failure
+from note_recall import topic_excerpt
 from provider_telemetry import CallMetrics
 from utils import FileLock, _atomic_json_write_sync
 
@@ -151,20 +152,7 @@ def discord_message_excerpt(message: object, limit: int = 150, *, query: str = "
     """Show the matching passage when search recovers a detail outside the preview."""
     text = str(getattr(message, "content", "") or "")
     body = strip_footer(text, self_authored=True).replace(FOOTER_MARKER, "")
-    lowered = body.lower() if query else ""
-    offset = lowered.find(query) if query else 0
-    if offset > 0 and len(lowered) != len(body):
-        # A lowercase character can occupy more than one code point.
-        used = 0
-        for index, character in enumerate(body):
-            used += len(character.lower())
-            if used > offset:
-                offset = index
-                break
-    start = max(0, min(len(body) - limit, offset - max(0, limit - len(query)) // 2))
-    excerpt = ("..." if start else "") + body[start : start + limit]
-    if len(body) > start + limit:
-        excerpt += "..."
+    excerpt = topic_excerpt(body, query, limit)
     footer = footer_text(text)
     return excerpt + (f"\n[Message footer: {footer}]" if footer else "")
 

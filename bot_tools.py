@@ -40,6 +40,7 @@ from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failur
 from image_media import ImageMediaError, image_mime, normalize_image
 from discord_history import SearchMessagesTool as SearchMessagesTool
 from response_observability import clean_message_content, harness_block, prepare_delivery, record_delivery, strip_footer
+from context_tokens import token_prefix
 from control_defaults import parse_bool
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
@@ -4115,7 +4116,7 @@ class GuideTool(Tool):
         return ToolFailure(result, failure.incident_id) if failure is not None else result
 
 
-_WEB_SNIPPET_CHARS = 400
+_WEB_SNIPPET_TOKENS = 160
 
 
 def _sanitize_web_query(query: str | None) -> str:
@@ -4145,7 +4146,7 @@ def _format_web_hits(hits: list[dict[str, str]]) -> str:
     for i, r in enumerate(hits, 1):
         title = r.get("title") or "No title"
         href = r.get("href") or ""
-        body = (r.get("body") or "")[:_WEB_SNIPPET_CHARS]
+        body = token_prefix(r.get("body") or "", _WEB_SNIPPET_TOKENS, "…")
         lines.append(f"{i}. {title}\n   {href}\n   {body}".rstrip())
     return "\n\n".join(lines)
 
@@ -4273,7 +4274,7 @@ class ParallelSearchTool(Tool):
 
     URL = "https://api.parallel.ai/v1/search"
     TIMEOUT_S = 30
-    # One tool round keeps 24,000 characters. The titles and links need the rest.
+    # Parallel accepts a character limit. The harness budgets the returned text in tokens.
     MAX_CHARS = 20_000
 
     def get_description(self):
@@ -6232,7 +6233,7 @@ class SeeVideoTool(Tool):
 class YouTubeTool(Tool):
     """Fetch YouTube transcripts, channel/playlist listings, and frames."""
 
-    MAX_TRANSCRIPT_CHARS = 20000
+    MAX_TRANSCRIPT_TOKENS = 6144
     MAX_FRAMES = 6
     MAX_LIST_ITEMS = 50
     DEFAULT_LIST_ITEMS = 15
@@ -6264,7 +6265,7 @@ class YouTubeTool(Tool):
             "Params: url (video, channel, playlist, @handle, or /videos page), "
             "query (optional search if no url), limit (channel/playlist/search, "
             "default 15), timestamps (optional comma-separated seconds or mm:ss), "
-            "max_transcript_chars (default 12000), lang (default en)."
+            "max_transcript_tokens (default 4096), lang (default en)."
         )
 
     def _cookies_file(self) -> str | None:
@@ -6781,8 +6782,7 @@ class YouTubeTool(Tool):
         channel_url = str(data.get("channel_url") or data.get("uploader_url") or "")
         webpage = str(data.get("webpage_url") or data.get("original_url") or "")
         description = str(data.get("description") or "").strip()
-        if len(description) > 400:
-            description = description[:400] + "…"
+        description = token_prefix(description, 160, "…")
         entries = [
             e
             for e in (data.get("entries") or [])
@@ -6881,7 +6881,7 @@ class YouTubeTool(Tool):
         message: Message,
         url: str | None = None,
         timestamps: str | None = None,
-        max_transcript_chars: str = "12000",
+        max_transcript_tokens: int = 4096,
         lang: str = "en",
         query: str | None = None,
         limit: Any = None,
@@ -6911,12 +6911,10 @@ class YouTubeTool(Tool):
                 return await self._list_catalog(url, kind, list_limit)
         else:
             return "Error: expected a YouTube URL or @handle"
-        try:
-            max_chars = max(
-                1000, min(int(max_transcript_chars), self.MAX_TRANSCRIPT_CHARS)
-            )
-        except (TypeError, ValueError):
-            max_chars = 12000
+        if "max_transcript_chars" in kwargs:
+            return "Error: use max_transcript_tokens for the YouTube caption limit"
+        if type(max_transcript_tokens) is not int or not 64 <= max_transcript_tokens <= self.MAX_TRANSCRIPT_TOKENS:
+            return f"Error: max_transcript_tokens must be an integer from 64 to {self.MAX_TRANSCRIPT_TOKENS}"
         lang = re.sub(r"[^A-Za-z0-9_.-]", "", str(lang or "en"))[:20] or "en"
         requested_ts = self._parse_timestamps(timestamps)
         with tempfile.TemporaryDirectory(prefix="dame-curie-yt-") as tmpdir:
@@ -6944,8 +6942,9 @@ class YouTubeTool(Tool):
             f"Duration: {duration_text}",
         ]
         if transcript:
-            if len(transcript) > max_chars:
-                transcript = transcript[:max_chars] + "\n... (transcript truncated)"
+            transcript = await asyncio.to_thread(
+                token_prefix, transcript, max_transcript_tokens, "\n... (transcript truncated)"
+            )
             parts.append("Transcript:\n" + transcript)
         else:
             parts.append(
@@ -7507,7 +7506,7 @@ class InboxListTool(Tool):
         ordered = store.planner_items(items)
         lines = [f"Inbox ({len(items)} actionable):"]
         lines.extend(
-            store.render_item(item, summary_chars=300) for item in ordered[:20]
+            store.render_item(item, summary_tokens=128) for item in ordered[:20]
         )
         if len(items) > len(ordered):
             lines.append(f"… {len(items) - len(ordered)} more not shown")

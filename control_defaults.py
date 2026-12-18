@@ -57,8 +57,8 @@ DEFAULT_CONTROL = {
     # the longer transcript. Off, every turn gets the full prompt. Root,
     # 2 November 2026: off for a few days to measure latency and behaviour.
     "short_turn_skip_enabled": False,
-    # With the gate on: a message shorter than this many characters is short.
-    "short_turn_max_chars": 80,
+    # With the gate on: a message shorter than this many tokens is short.
+    "short_turn_max_tokens": 24,
     # How dense a message has to look before it is worth a context-watcher
     # call (0..1, see watch_policy.extraction_score). Lower stores more and
     # spends more; higher is stingier. This replaced a fixed list of English
@@ -71,7 +71,7 @@ DEFAULT_CONTROL = {
     # Off means the tier is neither written nor read; existing rows are kept.
     "entity_memory_enabled": True,
     # Facts about the current speaker injected into one prompt. The tier's
-    # real ceiling is the character budget below - this only bounds how many
+    # real ceiling is the token budget below - this only bounds how many
     # rows are considered.
     "entity_memory_max_items": 8,
     # Mirror `user:`/`dm:`-scoped extracted facts into entity memory. Those
@@ -89,12 +89,13 @@ DEFAULT_CONTROL = {
     # context-extractor call - no extra LLM. Off leaves vector RAG as-is.
     "knowledge_graph_enabled": True,
     # ─── per-tier context budget (see context_budget.py) ────────────────
-    # Relative weights for how the memory character budget is divided. They
+    # Relative weights for how the memory token budget is divided. They
     # are normalized, so what matters is their ratio, not the total. A
     # weight of 0 switches that tier off. A tier that comes in under budget
     # returns the remainder to the others, so these are shares of demand,
     # not fixed reservations.
     "context_tier_recent_weight": 70,
+    "context_tier_recap_weight": 10,
     "context_tier_ltm_weight": 12,
     "context_tier_entity_weight": 8,
     "context_tier_facts_weight": 7,
@@ -150,9 +151,9 @@ DEFAULT_CONTROL = {
     "turn_deadline_seconds": 600,
     "ai_concurrency": 2,
     "memory_history_messages": 40,
-    "memory_context_budget": 48000,
+    "memory_context_tokens": 49_152,
     "tool_history_messages": 8,
-    "prompt_context_budget": 96000,
+    "prompt_context_tokens": 98_304,
     "max_tool_iterations": 50,
     "tool_iteration_timeout_seconds": 3600,
     "max_response_chars": 4000,
@@ -292,7 +293,7 @@ DEAD_CONTROL_KEYS = frozenset(
         # codebase. Progress is per-server via _progress_servers now (see the
         # note in bot._load_control); the removed sub-agent knobs used to live
         # here; cross_context_budget was superseded by
-        # cross_context_max_items + memory_context_budget.
+        # cross_context_max_items + memory_context_tokens.
         "progress_messages",
         "subagent_delegate",
         "subagent_docker",

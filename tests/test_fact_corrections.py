@@ -271,7 +271,7 @@ def test_correction_rolls_back_as_one_operation(
         history._ltm_summarizer_fn.return_value = json.dumps(
             {"facts": [CHANGE, CHANGE], "recap": []}
         )
-        expected = "same automatic fact twice"
+        expected = "facts note 2 uses F1 more than once"
     elif case == "receipt":
         db.execute(
             "CREATE TRIGGER broken BEFORE INSERT ON summary_inputs BEGIN SELECT RAISE(ABORT,'disk error'); END"

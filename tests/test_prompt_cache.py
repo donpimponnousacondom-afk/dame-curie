@@ -18,7 +18,8 @@ from bot import DameCurieBot, ToolCircuitBreaker, _format_context_timestamp
 from bot_tools import MoreToolsTool
 from providers import OpenAICompatibleProvider
 from test_providers import FakeResponse, FakeSequenceSession
-from tool_schemas import CORE_TOOL_NAMES, trim_tool_tail
+from context_tokens import prompt_tokens, schema_tokens, token_count, trim_middle
+from tool_schemas import CORE_TOOL_NAMES, TOOL_TAIL_MAX_TOKENS, message_tokens, trim_tool_tail
 
 
 class FakeMemory(PromptRows):
@@ -41,7 +42,7 @@ def _bot(memory):
             "cross_context_enabled": False,
             "emoji_context_enabled": False,
             "long_term_memory_enabled": False,
-            "memory_context_budget": 30000,
+            "memory_context_tokens": 30000,
             "memory_history_messages": 20,
             "music_context_enabled": False,
             "tools_enabled": False,
@@ -244,8 +245,8 @@ def test_finished_tool_notes_do_not_replay_commands_or_multiline_payloads() -> N
     assert "Error: catalog unavailable" in history
     assert history.count("Checking now") == 1
     assert "[Tool] send_message" not in history
-    assert all(len(line) <= 290 for line in history.splitlines() if "[Tool]" in line)
-    assert "\nfield=value" not in history and len(history) < 600
+    assert all(token_count(line) <= 134 for line in history.splitlines() if "[Tool]" in line)
+    assert "\nfield=value" not in history and token_count(history) < 220
     assert rows[1]["tool_result"] == f"Tool shell: {output}"
 
 
@@ -284,11 +285,11 @@ def test_missing_gateway_copy_keeps_the_sent_text_without_claiming_full_delivery
 def test_old_chat_compacts_while_preserving_recent_details() -> None:
     """A long history retains the recent exchange and marked excerpts of older messages."""
     rows = [
-        {"author": "alice", "content": f"entry {i:02} " + "x" * 620 + f" middle {i:02} " + "y" * 620 + " end"}
+        {"author": "alice", "content": f"entry {i:02} " + "123" * 190 + f" middle {i:02} " + "123" * 190 + " end"}
         for i in range(40)
     ]
     bot = _bot(FakeMemory(rows))
-    bot._control.update(memory_history_messages=40, memory_context_budget=48000)
+    bot._control.update(memory_history_messages=40, memory_context_tokens=48000)
     messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "latest"))
     history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
     assert history.count("alice: entry") == 40
@@ -324,11 +325,11 @@ def test_tool_calls_do_not_consume_chat_slots_or_bypass_their_limit() -> None:
 
 def test_last_chat_has_a_labelled_preview_under_a_small_history_cap() -> None:
     """Keep the speaker and both ends of a long final chat entry."""
-    bot = _bot(FakeMemory([{"author": "alice", "content": "start " + "x" * 1500 + " end"}]))
-    bot._control["memory_context_budget"] = 1000
+    bot = _bot(FakeMemory([{"author": "alice", "content": "start " + "123" * 1010 + " end"}]))
+    bot._control["memory_context_tokens"] = 1000
     messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
     history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
-    assert len(history) <= 1000
+    assert token_count(history) <= 1000
     assert "alice: start" in history and "prompt budget trimmed" in history
     assert history.endswith(" end\n</previous_conversation>")
 
@@ -352,20 +353,21 @@ def test_tool_only_window_has_no_detailed_previews() -> None:
 def test_expansion_keeps_exact_prompt_failures_before_optional_lookups() -> None:
     """A small remaining allowance must not hide a failure or prevent expansion."""
     bot = _bot(FakeMemory())
-    bot._control["short_turn_max_chars"] = -9
+    bot._control["short_turn_max_tokens"] = -9
     messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
     messages.append({"role": "system", "content": "x" * 512})
-    cause = "bot_control short_turn_max_chars must be a positive integer; it is -9"
-    required = sum(len(m["content"]) for m in messages if (
+    cause = "bot_control short_turn_max_tokens must be a positive integer; it is -9"
+    required = sum(message_tokens(m) for m in messages if (
         m is messages[0] or m["role"] == "user" or cause in m["content"]
     ))
     schema = [{"description": ""}]
-    schema[0]["description"] = "x" * (71800 - required - len(json.dumps(schema, separators=(",", ":"))))
+    bot._control["prompt_context_tokens"] = required + 500
+    schema[0]["description"] = "123" * 300
     fitted = DameCurieBot._apply_prompt_budget(bot, messages, schema)
     assert any(cause in m["content"] for m in fitted)
     assert any(m == messages[-2] for m in fitted)
     assert all(m["content"] for m in fitted)
-    assert sum(len(m["content"]) for m in fitted) + len(json.dumps(schema, separators=(",", ":"))) <= 72000
+    assert sum(map(message_tokens, fitted)) + schema_tokens(schema) <= required + 500
 
 
 def test_expanded_schemas_never_leave_the_tail_of_a_multiline_entry() -> None:
@@ -382,12 +384,13 @@ def test_expanded_schemas_never_leave_the_tail_of_a_multiline_entry() -> None:
     note = " ".join(call.splitlines())
     assert note in history and call not in history
     schema = [{"type": "function", "function": {"name": "tool", "description": ""}}]
-    size = len(json.dumps(schema, separators=(",", ":"))) + sum(len(m["content"]) for m in messages)
-    schema[0]["function"]["description"] = "x" * (72000 - size + 1)
+    size = schema_tokens(schema) + sum(map(message_tokens, messages))
+    bot._control["prompt_context_tokens"] = size
+    schema[0]["function"]["description"] = "123"
     first = DameCurieBot._apply_prompt_budget(bot, messages, schema)
     transcript = next(m["content"] for m in first if m["content"].startswith("<previous_conversation>"))
     assert transcript == history.replace("[Tool] " + note + "\n", "")
-    schema[0]["function"]["description"] += "x" * (len(note) + len("[Tool] \n"))
+    schema[0]["function"]["description"] += "123" * (token_count(history) - token_count(transcript))
     second = DameCurieBot._apply_prompt_budget(bot, first, schema)
     assert any(m["content"] == (
         "<previous_conversation>\n[Dame Curie] keep this\nwhole\n</previous_conversation>"
@@ -399,19 +402,22 @@ def test_expanded_schemas_never_leave_the_tail_of_a_multiline_entry() -> None:
 def test_marked_lookup_preview_respects_a_narrow_remaining_budget() -> None:
     """A preview marker must not push protected input over the prompt limit."""
     bot = _bot(FakeMemory())
+    bot._control["prompt_context_tokens"] = 1024
     messages = [
-        {"role": "system", "content": "a" * 71795},
+        {"role": "system", "content": "123" * 910},
         {"role": "user", "content": "live"},
         {"role": "system", "content": "b" * 7000},
     ]
     fitted = DameCurieBot._apply_prompt_budget(bot, messages)
     assert fitted[:2] == messages[:2]
-    assert sum(len(m["content"]) for m in fitted) <= 72000
+    assert sum(map(message_tokens, fitted)) <= 1024
+    assert "prompt budget trimmed" in fitted[-1]["content"]
 
 
 def test_system_lookups_do_not_spend_the_current_tool_allowance() -> None:
     """A lookup appended after the live message still counts against the base cap."""
     bot = _bot(FakeMemory())
+    bot._control["prompt_context_tokens"] = 1024
     messages = [
         {"role": "system", "content": "base"},
         {"role": "user", "content": "live"},
@@ -420,7 +426,7 @@ def test_system_lookups_do_not_spend_the_current_tool_allowance() -> None:
         {"role": "user", "content": "=== TOOL RESULTS ===\n" + "r" * 8000},
     ]
     result = DameCurieBot._apply_prompt_budget(bot, messages)
-    assert sum(len(m["content"]) for m in result[:3]) <= 72000
+    assert sum(map(message_tokens, result[:3])) <= 1024
     assert result[:2] == messages[:2]
     assert result[3:] == messages[3:]
 
@@ -428,18 +434,18 @@ def test_system_lookups_do_not_spend_the_current_tool_allowance() -> None:
 def test_large_chat_trims_at_stable_block_boundaries() -> None:
     """One extra message must not slide a full transcript forward by one row."""
     memory = FakeMemory([
-        {"author": "bob", "content": f"{i:02}\n" + "x" * 400} for i in range(40)
+        {"author": "bob", "content": f"{i:02}\n" + "123" * 200} for i in range(40)
     ])
     bot = _bot(memory)
-    bot._control.update(memory_history_messages=40, memory_context_budget=10000)
+    bot._control.update(memory_history_messages=40, memory_context_tokens=4600)
     starts = []
     for i in range(2):
         messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
         history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
-        assert len(history) <= 10000
+        assert token_count(history) <= 4600
         starts.append(history.splitlines()[1])
         assert f"bob: {39 + i}\n" in history
-        memory.messages.append({"author": "bob", "content": "40\n" + "x" * 400})
+        memory.messages.append({"author": "bob", "content": "40\n" + "123" * 200})
     assert starts == ["bob: 20", "bob: 20"]
 
 
@@ -457,7 +463,7 @@ def test_stored_exchange_and_recent_chat_share_the_outgoing_budget() -> None:
     ])
     memory.rag_search = AsyncMock(return_value=[])
     bot = _bot(memory)
-    bot._control.update(memory_history_messages=40, memory_context_budget=48000, long_term_memory_enabled=True,
+    bot._control.update(memory_history_messages=40, memory_context_tokens=48000, long_term_memory_enabled=True,
                         entity_memory_enabled=False, tools_enabled=True, native_tool_calls=True)
     bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
     bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
@@ -478,7 +484,7 @@ def test_stored_exchange_and_recent_chat_share_the_outgoing_budget() -> None:
     assert "Earlier messages in this channel" in text
     assert _format_context_timestamp(when, relative=False) in text
     assert text.count("Yes, with a twig.") == 1 and text.index("Did you fix") < text.index("Yes, with")
-    assert len(text) + len(json.dumps(schemas, separators=(",", ":"), ensure_ascii=False)) <= 72000
+    assert sum(map(message_tokens, payload["messages"])) + schema_tokens(schemas) <= prompt_tokens(bot._control)
 
 
 def test_history_tool_exposes_author_and_cursor_at_the_http_boundary() -> None:
@@ -511,10 +517,10 @@ def test_history_tool_exposes_author_and_cursor_at_the_http_boundary() -> None:
 def test_first_request_accounts_for_schemas_at_the_http_boundary() -> None:
     """The first fit includes native schemas. Local row metadata never reaches HTTP."""
     bot = _bot(FakeMemory([
-        {"author": "bob", "content": f"row {i:02}\n" + "y" * 1800} for i in range(40)
+        {"author": "bob", "content": f"row {i:02}\n" + "123" * 900} for i in range(40)
     ]))
     bot._control.update(
-        memory_history_messages=40, memory_context_budget=96000,
+        memory_history_messages=40, memory_context_tokens=49152, prompt_context_tokens=16384,
         tools_enabled=True, native_tool_calls=True,
     )
     bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
@@ -529,10 +535,9 @@ def test_first_request_accounts_for_schemas_at_the_http_boundary() -> None:
     message = _message()
     schemas = DameCurieBot._build_openai_tools(bot, message=message)
     messages = asyncio.run(DameCurieBot._build_messages(bot, message, "live"))
-    size = sum(len(m["content"]) for m in messages) + len(json.dumps(
-        schemas, ensure_ascii=False, separators=(",", ":")
-    ))
-    assert size <= 72000
+    size = sum(map(message_tokens, messages)) + schema_tokens(schemas)
+    assert size <= 16384
+    assert "bob: row 00" not in str(messages)
     assert DameCurieBot._apply_prompt_budget(bot, messages, schemas) == messages
     asyncio.run(provider.generate_response(messages, tools=schemas))
     payload = json.loads(json.dumps(session.payloads[0]))
@@ -628,7 +633,8 @@ def test_trim_conversation_tail_keeps_tool_calls_paired():
     )
 
 
-def test_trim_conversation_tail_enforces_char_budget():
+def test_trim_conversation_tail_enforces_token_budget() -> None:
+    """Preserve the newest round while fitting the measured tool allowance."""
     tail = []
     for i in range(10):
         tail += [
@@ -646,8 +652,8 @@ def test_trim_conversation_tail_enforces_char_budget():
         ]
 
     trimmed = trim_tool_tail(tail)
-    used = sum(DameCurieBot._message_content_chars(m) for m in trimmed)
-    assert used <= 96_000
+    used = sum(map(message_tokens, trimmed))
+    assert used <= TOOL_TAIL_MAX_TOKENS
     # The newest round always survives, even on its own.
     assert trimmed[-1]["tool_call_id"] == "call_9"
 
@@ -691,5 +697,6 @@ def test_a_model_change_only_changes_the_volatile_block():
     assert first[v]["content"].startswith("Your model for this reply: synthetic-model\n")
     assert second[v]["content"].startswith("Your model for this reply: deepseek/next-model\n")
     # A prompt budget trim keeps the head of the volatile block.
-    trimmed = DameCurieBot._trim_middle(second[v]["content"] + "x" * 5000, 512)
+    trimmed = trim_middle(second[v]["content"] + "123" * 5000, 512)
+    assert token_count(trimmed) <= 512
     assert trimmed.startswith("Your model for this reply: deepseek/next-model\n")

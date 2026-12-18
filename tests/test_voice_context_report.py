@@ -10,6 +10,7 @@ import pytest
 
 import bot as bot_module
 from bot import DameCurieBot
+from context_tokens import token_prefix
 from test_self_identity import _bot
 
 
@@ -32,8 +33,8 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
     bot._jailbreak_enabled = lambda guild_id: True
     bot.memory.get_channel_memory.return_value = [
         {"author": "gone", "content": "outside the window"},
-        {"author": "Curie", "author_id": "2", "content": "a" * 220},
-        {"author": "old name", "author_id": "1", "content": "b" * 221},
+        {"author": "Curie", "author_id": "2", "content": "123" * 96},
+        {"author": "old name", "author_id": "1", "content": "234" * 97},
         {"author": "Curie", "author_is_bot": True, "content": "older reply"},
         {"author": "Curie", "author_is_bot": False, "content": "[voice] hi"},
         {
@@ -42,7 +43,7 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
             "author_id": "1",
             "content": "raw command",
             "tool_name": "shell",
-            "tool_result": "Tool shell: " + "c" * 221,
+            "tool_result": "Tool shell: " + "345" * 97,
         },
     ]
     user = SimpleNamespace(id=2, display_name="Curie")
@@ -55,7 +56,7 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
     assert "Automatic speech recognition" in report
     assert "Linked text channel 300: last 5 of 6 local entries" in report
     assert "Posts shown: 4. [Tool] notes shown: 1." in report
-    assert "Entries shortened to 220 characters: 2." in report
+    assert "Entries shortened to 96 tokens: 2." in report
     assert "Shared notes shown: 1." in report and "selected fact" in report
     assert "No rolling room recap" in report
     assert "Do not speak the IDs or bracket labels" in report
@@ -68,11 +69,11 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
         "user",
         "user",
     ]
-    assert messages[1]["content"] == "Curie(2): " + "a" * 220
-    assert messages[2]["content"] == "b" * 220
+    assert messages[1]["content"] == "Curie(2): " + "123" * 96
+    assert messages[2]["content"] == "234" * 96
     assert messages[3]["content"] == "older reply"
     assert messages[4]["content"] == "Curie: [voice] hi"
-    assert messages[5]["content"] == "[Tool] [shortened]: shell: " + "c" * 213
+    assert messages[5]["content"] == "[Tool] [shortened]: " + token_prefix("shell: " + "345" * 97, 96)
     assert messages[-1]["content"] == "Curie(2) said (voice, 1.5s): and now?"
 
 

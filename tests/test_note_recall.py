@@ -602,7 +602,9 @@ def test_topic_preview_keeps_the_matching_line_when_it_fits(at_end: bool) -> Non
     post = f"{filler}\n{line}" if at_end else f"{line}\n{filler}"
     excerpt = topic_excerpt(post, "galatea" if at_end else "midnight", 300)
     assert line in excerpt
-    assert len(excerpt) <= 300 and "[...]" in excerpt
+    from context_tokens import token_count
+
+    assert token_count(excerpt) <= 300 and "[...]" in excerpt
 
 
 @pytest.mark.parametrize(

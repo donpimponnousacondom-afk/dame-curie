@@ -13,6 +13,9 @@ import math
 import re
 from typing import Any
 
+from context_tokens import token_count, token_prefix
+from conversation_memory import MAX_FACT_TOKENS
+
 logger = logging.getLogger(__name__)
 
 
@@ -217,7 +220,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         {
             "action": _str("Save a new global fact. Replace or retire a visible global or shared note by ID.", enum=["save", "replace", "retire"]),
             "note_id": _str("For replace or retire only. Copy the full note_id from search_notes."),
-            "content": _str("For save or replace only. One complete current fact, up to 320 characters."),
+            "content": _str(f"For save or replace only. One complete current fact, up to {MAX_FACT_TOKENS} tokens."),
         },
         ["action"],
         additional=False,
@@ -588,7 +591,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
                 "Optional max videos for channel/playlist/search (default 15)"
             ),
             "timestamps": _str("Optional comma-separated timestamps for frames"),
-            "max_transcript_chars": _int("Optional transcript length cap"),
+            "max_transcript_tokens": _int("Caption limit in tokens, 64 to 6144. Default 4096."),
             "lang": _str("Optional caption language (default en)"),
         },
     ),
@@ -908,7 +911,7 @@ def build_openai_tools(
     *,
     allowed_names: set[str] | None = None,
     disabled_names: set[str] | None = None,
-    max_description_chars: int = 1024,
+    max_description_tokens: int = 512,
 ) -> list[dict[str, Any]]:
     """Build OpenAI ``tools`` payload from live tool instances.
 
@@ -922,10 +925,8 @@ def build_openai_tools(
     back to it. The contract is added AFTER the description is truncated, so
     a long description can never eat the part that changes the model's plan.
     """
-    try:
-        max_description_chars = max(1, int(max_description_chars))
-    except (TypeError, ValueError, OverflowError):
-        max_description_chars = 1024
+    if max_description_tokens < 1:
+        raise ValueError("The tool description limit must be positive")
     disabled = disabled_names or set()
     out: list[dict[str, Any]] = []
     for name, tool in tools.items():
@@ -937,8 +938,7 @@ def build_openai_tools(
             desc = str(tool.get_description() or "").strip()
         except Exception:
             desc = name
-        if len(desc) > max_description_chars:
-            desc = desc[: max_description_chars - 1] + "…"
+        desc = token_prefix(desc, max_description_tokens, "…")
         desc = (desc or name) + result_contract(name)
         declared = TOOL_PARAMETERS.get(name)
         if declared is None:
@@ -1283,54 +1283,49 @@ def normalize_native_tool_calls(
 
 
 # ── tool-loop transcript bounds ──────────────────────────────────────────
-# Every agent loop in this repo replays the
-# whole assistant/tool transcript on every round, so an unbounded tail is how a
-# turn walks off the end of the context window mid-loop. Per-result truncation
-# is not enough on its own: 24 rounds of a 32k-capped result is still ~768k
-# chars riding on top of an already-full prompt.
-# The tail has its own allowance in the prompt budget (bot._apply_prompt_budget),
-# so a tool turn keeps about 20 single-call rounds without growing chat prompts.
+# Tool history has an independent allowance. It can hold up to 21 single-call rounds.
 TOOL_TAIL_MAX_MESSAGES = 42
-TOOL_TAIL_MAX_CHARS = 96_000
-TOOL_TAIL_NEWEST_GROUP_CHARS = 24_000
-TOOL_TAIL_NEWEST_MIN_CHARS = 16_000
-TOOL_RESULT_COMPACT_CHARS = 8_000
-_HISTORY_MARKER_RE = re.compile(
-    r"\n… \[(\d+) chars truncated from (?:earlier tool result|tool result|tool history)\]$"
-)
+TOOL_TAIL_MAX_TOKENS = 32_768
+TOOL_TAIL_NEWEST_GROUP_TOKENS = 8_192
+TOOL_TAIL_NEWEST_MIN_TOKENS = 4_096
+TOOL_RESULT_COMPACT_TOKENS = 2_048
+_ARGUMENTS_TOKENS = 1_024
+_FIELD_TOKENS = 512
+_EXPLANATION_TOKENS = 96
+_TEXT_RESULTS_HEADER = "=== TOOL RESULTS ===\n"
 
 
-def message_chars(message: dict) -> int:
-    """Prompt size of one chat message, tool_calls included.
-
-    An assistant turn replayed in a tool loop carries its arguments (a
-    file body, a shell script, a long send_message) and those are real
-    prompt tokens - counting only ``content`` leaves a budget blind to the
-    heaviest messages in the conversation.
-    """
-    extra = len(str(message.get("tool_call_id") or ""))
-    for call in message.get("tool_calls") or []:
-        if not isinstance(call, dict):
-            continue
-        extra += len(str(call.get("id") or ""))
-        fn = call.get("function")
-        if isinstance(fn, dict):
-            extra += len(str(fn.get("name") or "")) + len(
-                str(fn.get("arguments") or "")
+def message_tokens(message: dict) -> int:
+    """Count text, replayed reasoning, result IDs and serialized calls. Media has separate limits."""
+    total = token_count(str(message.get("tool_call_id") or ""))
+    calls = message.get("tool_calls")
+    if calls:
+        total += token_count(json.dumps(calls, ensure_ascii=False, separators=(",", ":")))
+    for key in ("content", "reasoning_content"):
+        content = message.get(key)
+        if isinstance(content, list):
+            total += sum(
+                token_count(str(part.get("text") or "") if isinstance(part, dict) else part)
+                for part in content if isinstance(part, (dict, str))
             )
-    content = message.get("content", "")
-    if isinstance(content, str):
-        return len(content) + extra
-    if isinstance(content, list):
-        return (
-            sum(
-                len(str(part.get("text", "")))
-                for part in content
-                if isinstance(part, dict)
-            )
-            + extra
-        )
-    return len(str(content or "")) + extra
+        elif content:
+            total += token_count(str(content))
+    return total
+
+
+class _HistoryPreview(str):
+    """Keep the original size across fits without interpreting text as a harness marker."""
+
+    original_tokens: int
+    kept: int
+
+
+class _RoundNotice(str):
+    """Carry prior evictions in memory without changing the JSON sent to the provider."""
+
+    result: str
+    rounds: int
+    names: tuple[str, ...]
 
 
 def tool_tail_groups(tail: list[dict]) -> list[list[dict]]:
@@ -1351,7 +1346,7 @@ def tool_tail_groups(tail: list[dict]) -> list[list[dict]]:
             and groups
             and groups[-1][0].get("role") == "assistant"
             and len(groups[-1]) == 1
-            and str(msg.get("content") or "").startswith("=== TOOL RESULTS ===\n")
+            and str(msg.get("content") or "").startswith(_TEXT_RESULTS_HEADER)
         ):
             groups[-1].append(msg)
         else:
@@ -1367,91 +1362,77 @@ def tool_tail_groups(tail: list[dict]) -> list[list[dict]]:
     return groups
 
 
-def _truncate_history_text(content: str, limit: int, label: str) -> str:
-    """Shorten a replay string without inventing new omission counts on retries."""
-    if len(content) <= limit:
+def _truncate_history_text(content: str, limit: int, label: str, header: str) -> str:
+    """Preserve the synthetic header and count the complete preview after each token boundary change."""
+    size = token_count(content)
+    if size <= limit:
         return content
-    match = _HISTORY_MARKER_RE.search(content)
-    body = content[: match.start()] if match else content
-    omitted = int(match.group(1)) if match else 0
-    retained = min(len(body), limit)
-    while retained:
-        missing = omitted + len(body) - retained
-        marker = f"\n… [{missing} chars truncated from {label}]"
-        if retained + len(marker) <= limit:
-            return body[:retained] + marker
-        retained -= max(1, retained + len(marker) - limit)
-    marker = f"\n… [{omitted + len(body)} chars truncated from {label}]"
-    return marker if len(marker) <= limit else "…"[:limit]
+    original = content.original_tokens if isinstance(content, _HistoryPreview) else size
+    body = content[:content.kept] if isinstance(content, _HistoryPreview) else content
+    room = limit - token_count(f"\n… [{original} tokens truncated from {label}]")
+    while room >= 0:
+        preview = token_prefix(body, room)
+        if not preview.startswith(header):
+            break
+        missing = original - token_count(preview)
+        text = f"{preview}\n… [{missing} tokens truncated from {label}]"
+        excess = token_count(text) - limit
+        if excess <= 0:
+            shortened = _HistoryPreview(text)
+            shortened.original_tokens = original
+            shortened.kept = len(preview)
+            return shortened
+        room -= excess
+    return header + "…"
 
 
-def _fit_tool_group(group: list[dict], limit: int) -> None:
-    """Share one strict char allowance across every result in a batch."""
-    for msg in group:
-        calls = msg.get("tool_calls") or []
-        if calls:
-            msg["tool_calls"] = elide_tool_calls_for_history(
-                calls, max_args_chars=max(160, 4_000 // len(calls))
-            )
-    fixed = sum(message_chars(msg) for msg in group)
+def _fit_tool_group(group: list[dict], limit: int, *, compact: bool = False) -> tuple[int, int]:
+    """Divide the remaining tokens fairly. Return total and immutable costs for whole-round eviction."""
+    fixed = 0
     contents = []
     for msg in group:
+        calls = msg.get("tool_calls")
+        if calls:
+            msg["tool_calls"] = elide_tool_calls_for_history(
+                calls, max_args_tokens=_ARGUMENTS_TOKENS // len(calls)
+            )
         content = msg.get("content")
-        if isinstance(content, str):
-            # The next fit needs the header to recognise the synthetic result.
-            header = _results_header(content) if msg.get("role") == "user" else ""
-            contents.append((msg, header, content[len(header):]))
-    fixed -= sum(len(body) for _, _, body in contents)
+        if not isinstance(content, str):
+            fixed += message_tokens(msg)
+            continue
+        # tool_tail_groups only pairs a user message with a call when the results header is present.
+        header = _TEXT_RESULTS_HEADER if len(group) > 1 and msg.get("role") == "user" else ""
+        label = "tool history"
+        if msg.get("role") == "tool":
+            label = "earlier tool result" if compact else "tool result"
+        if compact:
+            content = _truncate_history_text(content, TOOL_RESULT_COMPACT_TOKENS, label, header)
+            msg["content"] = content
+        # Every nonempty result needs space for at least an omission mark.
+        cost = token_count(content)
+        minimum = min(cost, token_count(header + "…")) if content != header else cost
+        size = cost - minimum
+        fixed += message_tokens(msg) - size
+        contents.append((msg, label, header, minimum, size))
     if fixed > limit:
-        raise ValueError("Tool-call IDs, names, arguments or result headers exceed the remaining history budget")
+        raise ValueError(
+            "Tool-call IDs, names, arguments, reasoning, result headers or omission marks exceed the remaining history budget"
+        )
     available = limit - fixed
-    if sum(len(body) for _, _, body in contents) <= available:
-        return
-    low, high = 0, max(len(body) for _, _, body in contents)
+    sizes = [size for _, _, _, _, size in contents]
+    if sum(sizes) <= available:
+        return fixed + sum(sizes), fixed
+    low, high = 0, max(sizes)
     while low < high:
         mid = (low + high + 1) // 2
-        if sum(min(len(body), mid) for _, _, body in contents) <= available:
+        if sum(min(size, mid) for size in sizes) <= available:
             low = mid
         else:
             high = mid - 1
-    for msg, header, body in contents:
-        label = "tool result" if msg.get("role") == "tool" else "tool history"
-        msg["content"] = header + _truncate_history_text(body, low, label)
-
-
-_DROPPED_ROUNDS_RE = re.compile(
-    r"\[Earlier in this turn (\d+) tool round\(s\) were dropped from context: ([^\]]*)\. "
-    r"Their results are no longer visible\.\]\n"
-)
-
-
-def _round_marker_message(group: list[dict]) -> dict | None:
-    """Return the first harness-written message of a group: a tool result."""
-    return next((msg for msg in group if msg.get("role") in {"tool", "user"}), None)
-
-
-_TEXT_RESULTS_HEADER = "=== TOOL RESULTS ===\n"
-
-
-def _results_header(content: str) -> str:
-    """The text-protocol header that must stay first so the group is recognised."""
-    return _TEXT_RESULTS_HEADER if content.startswith(_TEXT_RESULTS_HEADER) else ""
-
-
-def _take_dropped_marker(group: list[dict]) -> tuple[int, list[str], bool]:
-    """Remove the dropped-rounds marker; return its round count, names and "and others"."""
-    msg = _round_marker_message(group)
-    content = msg.get("content") if msg else None
-    if not isinstance(content, str):
-        return 0, [], False
-    header = _results_header(content)
-    match = _DROPPED_ROUNDS_RE.match(content, len(header))
-    if not match:
-        return 0, [], False
-    msg["content"] = header + content[match.end():]
-    names = [name for name in match.group(2).split(", ") if name]
-    others = "and others" in names
-    return int(match.group(1)), [name for name in names if name != "and others"], others
+    for msg, label, header, minimum, size in contents:
+        if size > low:
+            msg["content"] = _truncate_history_text(msg["content"], minimum + low, label, header)
+    return sum(map(message_tokens, group)), fixed
 
 
 def _round_tool_names(group: list[dict]) -> list[str]:
@@ -1464,105 +1445,87 @@ def _round_tool_names(group: list[dict]) -> list[str]:
     return names or ["text tool round"]
 
 
-def _dropped_marker(rounds: int, names: list[str], others: bool) -> str:
-    """Measure the exact notice again after each eviction because both the count and names can grow."""
+def _dropped_marker(first: list[dict], rounds: int, names: list[str]) -> tuple[dict | None, str, int]:
+    """Measure the full notice at both text boundaries before changing the first result."""
     if not rounds:
-        return ""
+        return None, "", 0
+    target = next((msg for msg in first if msg.get("role") in {"tool", "user"}), None)
+    if target is None or not isinstance(target.get("content"), str):
+        raise ValueError(
+            f"Tool history dropped {rounds} round(s), but the oldest kept group "
+            "has no text tool result to carry the dropped-rounds marker"
+        )
+    content = target["content"]
+    header = _TEXT_RESULTS_HEADER if len(first) > 1 and target.get("role") == "user" else ""
     unique = list(dict.fromkeys(names))
-    # Names past the first 8 are not kept, so no count of them is claimed.
-    listed = unique[:8] + (["and others"] if others or len(unique) > 8 else [])
-    return (
-        f"[Earlier in this turn {rounds} tool round(s) were dropped from context: "
-        f"{', '.join(listed)}. Their results are no longer visible.]\n"
+    listed = unique[:8] + (["and others"] if len(unique) > 8 else [])
+    notice = _RoundNotice(
+        f"{header}[Earlier in this turn {rounds} tool round(s) were dropped from context: "
+        f"{', '.join(listed)}. Their results are no longer visible.]\n{content[len(header):]}"
     )
+    notice.result = content
+    notice.rounds = rounds
+    notice.names = tuple(listed)
+    return target, notice, token_count(notice) - token_count(content)
 
 
 def trim_tool_tail(
     tail: list[dict],
     *,
     max_messages: int = TOOL_TAIL_MAX_MESSAGES,
-    max_chars: int = TOOL_TAIL_MAX_CHARS,
+    max_tokens: int = TOOL_TAIL_MAX_TOKENS,
 ) -> list[dict]:
-    """Compact before evicting. Retain only complete groups under both caps.
-
-    The newest whole batch receives at most 24k of the total 96k chars.
-    Batches with more messages than the count cap or immutable overhead beyond
-    the char cap must be rejected by the caller before executing their tools.
-    """
-    groups = tool_tail_groups(tail)
-    dropped_groups = 0
-    dropped_chars = 0
-    marker_rounds, marker_names, marker_others = _take_dropped_marker(groups[0]) if groups else (0, [], False)
-    while len(groups) > 1 and sum(map(len, groups)) > max_messages:
-        dropped = groups.pop(0)
-        dropped_chars += sum(message_chars(msg) for msg in dropped)
-        dropped_groups += 1
-        marker_names += _round_tool_names(dropped)
+    """Fit complete rounds and their notices. Never modify a prior request or an executable call."""
+    groups = tool_tail_groups([dict(message) for message in tail])
     if not groups:
         return []
     if len(groups[-1]) > max_messages:
         raise ValueError("Newest tool-call batch exceeds history message cap")
-    _compact_old_tool_results(groups)
-    group_limit = min(TOOL_TAIL_NEWEST_GROUP_CHARS, max_chars)
-    for group in groups:
-        _fit_tool_group(group, group_limit)
-    newest = sum(message_chars(msg) for msg in groups[-1])
-    older = sum(message_chars(msg) for group in groups[:-1] for msg in group)
-    while True:
-        marker = _dropped_marker(marker_rounds + dropped_groups, marker_names, marker_others)
-        room = max_chars - older - len(marker)
-        if room >= newest:
+    rounds, names = 0, []
+    for msg in groups[0]:
+        notice = msg.get("content")
+        if isinstance(notice, _RoundNotice):
+            rounds, names = notice.rounds, list(notice.names)
+            msg["content"] = notice.result
             break
-        if len(groups) == 1 or room >= TOOL_TAIL_NEWEST_MIN_CHARS:
-            _fit_tool_group(groups[-1], room)
-            break
+    dropped_groups, dropped_tokens = 0, 0
+    while sum(map(len, groups)) > max_messages:
         dropped = groups.pop(0)
+        dropped_tokens += sum(map(message_tokens, dropped))
         dropped_groups += 1
-        size = sum(message_chars(msg) for msg in dropped)
-        dropped_chars += size
-        older -= size
-        marker_names += _round_tool_names(dropped)
+        names.extend(_round_tool_names(dropped))
+    group_limit = min(TOOL_TAIL_NEWEST_GROUP_TOKENS, max_tokens)
+    older = [_fit_tool_group(group, group_limit, compact=True)[0] for group in groups[:-1]]
+    newest, fixed = _fit_tool_group(groups[-1], group_limit)
+    while True:
+        target, notice, cost = _dropped_marker(groups[0], rounds + dropped_groups, names)
+        room = (max_tokens - sum(older) if older else group_limit) - cost
+        if room >= newest:
+            if target is not None:
+                target["content"] = notice
+            break
+        if not older or room >= max(TOOL_TAIL_NEWEST_MIN_TOKENS, fixed):
+            newest, _ = _fit_tool_group(groups[-1], room)
+            continue
+        names.extend(_round_tool_names(groups.pop(0)))
+        dropped_groups += 1
+        dropped_tokens += older.pop(0)
     if dropped_groups:
         logger.info(
-            "Tool history dropped %d older round(s), %d chars, to fit %d messages and %d chars",
-            dropped_groups, dropped_chars, max_messages, max_chars,
+            "Tool history dropped %d older round(s), %d tokens, to fit %d messages and %d tokens",
+            dropped_groups, dropped_tokens, max_messages, max_tokens,
         )
-    marker_rounds += dropped_groups
-    target = _round_marker_message(groups[0]) if marker_rounds else None
-    if marker_rounds and (target is None or not isinstance(target.get("content"), str)):
-        raise ValueError(
-            f"Tool history dropped {marker_rounds} round(s), but the oldest kept group "
-            "has no text tool result to carry the dropped-rounds marker"
-        )
-    if target is not None:
-        header = _results_header(target["content"])
-        target["content"] = header + marker + target["content"][len(header):]
     return [msg for group in groups for msg in group]
-
-
-def _compact_old_tool_results(groups: list[list[dict]]) -> None:
-    """Compact all older replay text before considering whole-group eviction."""
-    for group in groups[:-1]:
-        for msg in group:
-            content = msg.get("content")
-            if isinstance(content, str):
-                label = (
-                    "earlier tool result" if msg.get("role") == "tool" else "tool history"
-                )
-                msg["content"] = _truncate_history_text(
-                    content, TOOL_RESULT_COMPACT_CHARS, label
-                )
 
 
 def elide_tool_calls_for_history(
     tool_calls: list[dict],
     *,
-    max_chars: int = 2000,
-    max_args_chars: int = 4000,
+    max_tokens: int = _FIELD_TOKENS,
+    max_args_tokens: int = _ARGUMENTS_TOKENS,
 ) -> list[dict]:
-    """Copy calls with bounded public arguments; never edit executable calls."""
+    """Bound serialized arguments and individual string fields only in the replay copy."""
     import copy
-    import json
 
     out = copy.deepcopy(tool_calls or [])
     for call in out:
@@ -1571,34 +1534,36 @@ def elide_tool_calls_for_history(
             continue
         raw_args = fn.get("arguments")
         if isinstance(raw_args, str):
+            original = token_count(raw_args)
             try:
                 args = json.loads(raw_args.strip() or "{}")
             except json.JSONDecodeError:
-                fn["arguments"] = json.dumps({"_elided": f"[malformed arguments omitted, {len(raw_args)} chars]"})
+                fn["arguments"] = json.dumps({"_elided": f"[malformed arguments omitted, {original} tokens]"})
                 continue
         elif isinstance(raw_args, dict):
+            original = token_count(json.dumps(raw_args, ensure_ascii=False, separators=(",", ":")))
             args = raw_args
         else:
             continue
         if not isinstance(args, dict):
-            fn["arguments"] = json.dumps({"_elided": f"[non-object arguments omitted, {len(str(raw_args))} chars]"})
+            fn["arguments"] = json.dumps({"_elided": f"[non-object arguments omitted, {original} tokens]"})
             continue
-        original_chars = len(raw_args) if isinstance(raw_args, str) else len(json.dumps(raw_args, ensure_ascii=False))
         changed = False
         for key, value in args.items():
-            limit = 300 if key == "explanation" else max_chars
-            if isinstance(value, str) and len(value) > limit:
+            if not isinstance(value, str):
+                continue
+            limit = _EXPLANATION_TOKENS if key == "explanation" else max_tokens
+            size = token_count(value)
+            if size > limit:
                 if key == "explanation":
-                    marker = f"… [{len(value)} chars total; explanation shortened]"
-                    args[key] = value[: limit - len(marker)] + marker
+                    marker = f"… [{size} tokens total, explanation shortened]"
+                    args[key] = token_prefix(value, limit, marker)
                 else:
-                    args[key] = f"[large {key} omitted, {len(value)} chars]"
+                    args[key] = f"[large {key} omitted, {size} tokens]"
                 changed = True
-        encoded = json.dumps(args, ensure_ascii=False)
-        if len(encoded) > max_args_chars:
-            fn["arguments"] = json.dumps(
-                {"_elided": f"[large arguments omitted, {original_chars} chars]"}
-            )
-        elif changed or isinstance(raw_args, dict) or not raw_args.strip() or len(raw_args) > max_args_chars:
+        if changed or isinstance(raw_args, dict) or not raw_args.strip() or original > max_args_tokens:
+            encoded = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+            if token_count(encoded) > max_args_tokens:
+                encoded = json.dumps({"_elided": f"[large arguments omitted, {original} tokens]"})
             fn["arguments"] = encoded
     return out

@@ -419,12 +419,15 @@ def test_real_foreground_handler_preserves_producing_call(
                 name: SimpleNamespace(get_description=lambda name=name: descriptions[name])
                 for name in descriptions
             }
-            bare_chars = len(json.dumps(build_openai_tools(bot.tools), ensure_ascii=False, separators=(",", ":")))
-            target = 74000 if mode == "expanded_catalog_overflow" else 45000
-            padding = max(0, (target - bare_chars + len(bot.tools) - 1) // len(bot.tools))
+            from context_tokens import prompt_tokens, schema_tokens
+            from tool_schemas import TOOL_TAIL_NEWEST_GROUP_TOKENS, message_tokens
+
+            bare_tokens = schema_tokens(build_openai_tools(bot.tools))
+            target = 34000 if mode == "expanded_catalog_overflow" else 24000
+            padding = max(0, (target - bare_tokens + len(bot.tools) - 1) // len(bot.tools))
             for name in descriptions:
-                descriptions[name] += " " + "synthetic".ljust(padding, "x")
-            bot._control["prompt_context_budget"] = 96000
+                descriptions[name] += " " + "123" * padding
+            bot._control["prompt_context_tokens"] = 32000
             bot._build_openai_tools = MethodType(DameCurieBot._build_openai_tools, bot)
             bot._select_tool_protocol = MethodType(DameCurieBot._select_tool_protocol, bot)
             bot._native_tools_enabled = MethodType(DameCurieBot._native_tools_enabled, bot)
@@ -1021,13 +1024,13 @@ def test_real_foreground_handler_preserves_producing_call(
             budget_calls = budget_spy.call_args_list
             expanded_tools = max((call.args[2] for call in budget_calls), key=len)
             core_tools = budget_calls[0].args[2]
-            expanded_schema_chars = len(json.dumps(expanded_tools, ensure_ascii=False, separators=(",", ":")))
+            expanded_schema_tokens = schema_tokens(expanded_tools)
             assert {
                 tool["function"]["name"] for tool in core_tools
             } == CORE_TOOL_NAMES.intersection(bot.tools)
-            assert DameCurieBot._prompt_budget_chars(bot) == 72000
+            assert prompt_tokens(bot._control) == 32000
             if mode == "expanded_catalog_overflow":
-                assert 73000 <= expanded_schema_chars < 78000
+                assert 33000 <= expanded_schema_tokens < 36000
                 assert bot._generate_response.await_count == 1
                 assert bot._dispatch_tool_calls.await_count == 1
                 assert "exceed the prompt budget" in message.channel.sent[-1].content
@@ -1040,10 +1043,8 @@ def test_real_foreground_handler_preserves_producing_call(
             followup_tools = followup_call.kwargs["tools"]
             assert followup_tools == expanded_tools
             assert {tool["function"]["name"] for tool in followup_tools} == set(bot.tools)
-            followup_chars = len(json.dumps(followup_tools, ensure_ascii=False, separators=(",", ":"))) + sum(
-                DameCurieBot._message_content_chars(item) for item in followup_messages
-            )
-            assert followup_chars <= DameCurieBot._prompt_budget_chars(bot) + 24000
+            followup_tokens = schema_tokens(followup_tools) + sum(map(message_tokens, followup_messages))
+            assert followup_tokens <= prompt_tokens(bot._control) + TOOL_TAIL_NEWEST_GROUP_TOKENS
             assert followup_messages[0]["content"] == personality
             assert followup_messages[1]["content"] == server
             assert followup_messages[2]["content"].startswith("## Tools\n")
@@ -1060,7 +1061,7 @@ def test_real_foreground_handler_preserves_producing_call(
                 item["tool_call_id"] for item in paired_results
             }
             assert max(len(item["content"]) for item in paired_results) >= 20000
-            assert sum(DameCurieBot._message_content_chars(item) for item in [assistant_calls, *paired_results]) <= 24000
+            assert sum(map(message_tokens, [assistant_calls, *paired_results])) <= TOOL_TAIL_NEWEST_GROUP_TOKENS
             assert bot._generate_response.call_args.kwargs["tools"] == followup_tools
             # The text next to the first tool call is posted at once as a
             # progress update; the final reply follows with its footer.
