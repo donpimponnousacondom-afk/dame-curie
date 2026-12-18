@@ -539,9 +539,10 @@ def test_speaker_words_beat_newer_paraphrases_after_a_topic_change(
     target = "32" if elsewhere else "123"
     rows = [("410", "84", "Fern", "I'll bring the mug with the chip.", 1)]
     rows.extend((str(i), "1", "Queen", "Fern promised a chipped mug. A chip.", 0) for i in range(411, 423))
-    rows.append(("423", "84", "Fern", "Can we go sailing?", 1))
+    rows.append(("423", "84", "Fern", "Is the chip still there?", 1))
+    rows.append(("424", "84", "Fern", "Can we go sailing?", 1))
     if busy:
-        rows.extend((str(i), "45", "Joy", "A different topic.", 0) for i in range(424, 490))
+        rows.extend((str(i), "45", "Joy", "A different topic.", 0) for i in range(425, 490))
     archive._db.executemany(
         "INSERT INTO vectors (id,kind,content,embedding,embedding_backend,timestamp,created_at,"
         "guild_id,channel_id,author,author_id,source,metadata) "
@@ -821,3 +822,37 @@ def test_speaker_match_requires_current_independent_evidence(
     name = "I will feed a seagull" if reason == "ordinary" else "Ask Will about the seagull"
     assert not find(name)
     assert bool(find(f"Ask {uid} about the seagull")) is (reason in {"ambiguous", "rename", "ordinary"})
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("Where was the cracked teapot before we moved to <#32>?", ["200"]),
+        ("Can Fern tell me about the mug?", ["201"]),
+        ("Can Fern tell me about the ship?", []),
+    ],
+)
+def test_topic_recall_needs_evidence_beyond_the_request(
+    archive: rag.RAGMemoryManager, question: str, expected: list[str]
+) -> None:
+    """A room mention alone keeps local topic recall. A speaker can identify a three-letter topic."""
+    from note_recall import NoteQuery
+
+    rows = [
+        ("200", "The cracked teapot is upstairs."),
+        ("201", "I found the mug in the attic."),
+        ("202", "I can tell you tomorrow."),
+    ]
+    archive._db.executemany(
+        "INSERT INTO vectors (id,kind,content,embedding,embedding_backend,timestamp,created_at,"
+        "guild_id,channel_id,author,author_id,source) "
+        "VALUES (?,'message',?,?,?,'2026-10-12T12:00:00Z',?,'20','123','Fern','84','user')",
+        [(mid, text, np.eye(8, dtype=np.float32)[1].tobytes(), archive.embedding_backend, int(mid))
+         for mid, text in rows],
+    )
+    query = NoteQuery(question, set(), set(), "32" if "<#32>" in question else "")
+    hits = asyncio.run(archive.rag_search(
+        "python", kinds=["message", "bot_output"], guild_id="20", channel_id="123", exact_guild=True,
+        min_similarity=0.8, note_query=query,
+    ))
+    assert [row["id"] for row in hits] == expected

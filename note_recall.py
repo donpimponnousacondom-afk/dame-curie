@@ -13,6 +13,11 @@ from datetime import datetime, timezone
 from context_budget import COMMON_TERMS, MIN_AUTHOR_CHARS, named_speakers
 
 MAX_SUBJECT_NOTES = 2
+# These common words make poor evidence for a one-word topic. They only affect retrieval ranking.
+SPEAKER_STOP_WORDS = COMMON_TERMS | frozenset(
+    "the and for but from you your they was has she her him his our with did does can could "
+    "how why who are had any then please tell said say says ask asked some would".split()
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,15 +199,18 @@ def rank_room_posts(
 ) -> dict[str, str]:
     """Prefer a speaker's own post about a topic over later messages repeating it."""
     words = set(note_words(query.text))
-    terms = {word for word in words if len(word) >= 4} - COMMON_TERMS
     aliases = query.aliases(people)
     speakers = query.subjects(aliases, words)
-    room = query.room or channel
-    terms.discard(room)
-    terms.difference_update(
-        word for group in aliases.values() for name in group for word in name.split()
-    )
-    if not terms or (not speakers and (room != channel or len(terms) < 2)):
+    room = query.room if query.room and speakers else channel
+    words.discard(query.room)
+    if speakers:
+        words.difference_update(
+            word for group in aliases.values() for name in group for word in name.split()
+        )
+    topics = {word for word in words if len(word) >= 4} - COMMON_TERMS
+    named_topics = {word for word in words if len(word) >= 3} - SPEAKER_STOP_WORDS if speakers else set()
+    terms = topics | named_topics
+    if not named_topics and len(topics) < 2:
         return {}
     frequency: Counter[str] = Counter()
     attributed: Counter[str] = Counter()
@@ -218,6 +226,7 @@ def rank_room_posts(
         hits = terms.intersection(note_words(content))
         frequency.update(hits)
         speaker = row["author_id"] in speakers
+        hits.intersection_update(named_topics if speaker else topics)
         if not hits or not (speaker or (room == channel and len(hits) >= 2)):
             continue
         if speaker and allowed and not allowed(row["guild_id"], room, row["author_id"], row["id"]):
@@ -231,7 +240,7 @@ def rank_room_posts(
         distinct = sorted(
             (frequency[word], word)
             for word in hits
-            if frequency[word] <= max(1, total // 4) or (speaker and attributed[word] == 1)
+            if (attributed if speaker else frequency)[word] <= max(1, total // 4)
         )
         if len(distinct) >= (1 if speaker else 2):
             score = sum(math.log((total + 1) / count) for count, _ in distinct)
