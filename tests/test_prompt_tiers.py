@@ -235,6 +235,33 @@ def test_reply_in_chat_uses_the_current_parent_after_an_edit() -> None:
     assert "Blue." not in prompt
 
 
+def test_two_authors_with_the_same_name_use_the_mentioned_discord_id() -> None:
+    """A recent post by the mentioned account can answer a follow-up without repeating the name."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "71", "author": "Hazel", "author_id": "321", "author_is_bot": True,
+         "content": "I run the ferry quiz.", "timestamp": "2026-11-02T10:00:00+00:00"},
+        {"message_id": "72", "author": "Hazel", "author_id": "322",
+         "content": "I drive the tram.", "timestamp": "2026-11-02T10:01:00+00:00"},
+        {"message_id": "73", "author": "bob", "author_id": "222", "content": "good morning"},
+    ])
+    memory.rag_search = AsyncMock(return_value=[])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    bot.config = SimpleNamespace()
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    msg.mentions = [SimpleNamespace(id=321, bot=True, display_name="Hazel", name="hazel")]
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "You remember her?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert "Hazel(321) [bot]" in prompt and "I run the ferry quiz." in prompt
+    assert "I drive the tram" not in prompt
+    assert {call["user_id"] for call in memory.profile_calls} == {"456"}
+
+    bot._control["memory_history_messages"] = 20
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "You remember her?"))
+    assert sum(str(m["content"]).count("I run the ferry quiz.") for m in result) == 1
+
+
 def test_a_successful_empty_search_never_injects_unrelated_facts() -> None:
     """A topic with no matches should not cause a full read of long-term memory."""
     memory = _Memory(ltm=[{"content": "unrelated workshop schedule"}])

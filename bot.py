@@ -355,6 +355,7 @@ from context_budget import (  # noqa: E402
     Transcript,
     allocate,
     fit_lines,
+    mentioned_posts,
     rank_warm_matches,
     recall_query,
     weights_from_control,
@@ -14303,40 +14304,6 @@ class DameCurieBot(commands.Bot):
             discoverable=discoverable, has_plugins=has_plugins,
         )
 
-    @staticmethod
-    def _topic_tokens(text: str) -> set[str]:
-        stop = {
-            "the",
-            "and",
-            "for",
-            "you",
-            "that",
-            "this",
-            "with",
-            "what",
-            "when",
-            "where",
-            "why",
-            "how",
-            "are",
-            "was",
-            "were",
-            "from",
-            "have",
-            "has",
-            "had",
-            "not",
-            "but",
-            "just",
-            "like",
-            "about",
-        }
-        return {
-            t
-            for t in re.findall(r"[a-z0-9_]{4,}", str(text or "").lower())
-            if t not in stop
-        }
-
     _CASUAL_ONLY_RE = re.compile(
         r"^(?:lol+|lmao+|lmfao+|rofl+|wym|wyd|wsg|gm+|gn+|ok(?:ay)?|k+|yeah|"
         r"yep|nah|sup|hi+|hey+|yo+|thanks?|ty|np)[\s?!.]*$",
@@ -14499,20 +14466,6 @@ class DameCurieBot(commands.Bot):
         if t and not any(w in t.lower() for w in markers):
             t += f" {year}"
         return t
-
-    @classmethod
-    def _shared_fact_relevant(cls, latest: str, fact: dict) -> bool:
-        scope = str(fact.get("scope") or "")
-        if scope.startswith(("user:", "channel:", "dm:")):
-            return True
-        latest_tokens = cls._topic_tokens(latest)
-        # Short vague turns like "lol" should not drag in guild/global lore.
-        if len(latest_tokens) < 2:
-            return False
-        fact_text = (
-            str(fact.get("content") or "") + " " + " ".join(fact.get("tags") or [])
-        )
-        return bool(latest_tokens & cls._topic_tokens(fact_text))
 
     @staticmethod
     def _message_content_chars(message: dict) -> int:
@@ -15073,6 +15026,12 @@ class DameCurieBot(commands.Bot):
         parent_text = ""
         if parent is not None and not ignore_operator_message(self, parent):
             parent_text = clean_message_content(self, parent)
+        people = [
+            user for user in message.mentions or []
+            if str(user.id) not in {self_user_id, str(message.author.id)}
+        ]
+        mentioned_ids = {str(user.id) for user in people}
+        references = mentioned_ids | {str(user.display_name).casefold() for user in people}
         query = recall_query(
             user_message, parent_text,
             [(str(r.get("author_id") or ""), _stored_chat_text(r)) for r in chat[-4:]],
@@ -15453,6 +15412,9 @@ class DameCurieBot(commands.Bot):
                     ]
                     if warm_recall:
                         rag_recent = rank_warm_matches(rag_recent, user_message)
+                    posts = mentioned_posts(memory, chat, mentioned_ids, live_id)
+                    post_ids = {str(row["message_id"]) for row in posts}
+                    rag_recent = posts + [row for row in rag_recent if str(row.get("id")) not in post_ids]
                     rag_recent = rag_recent[:5]
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
@@ -15631,6 +15593,8 @@ class DameCurieBot(commands.Bot):
                     user_id=str(message.author.id),
                     guild_id=str(message.guild.id) if message.guild else "",
                     channel_id=channel_id,
+                    query=user_message,
+                    references=references,
                     is_dm=isinstance(message.channel, discord.DMChannel),
                     is_admin=self._is_admin(message.author.id),
                     max_items=max(
@@ -15649,8 +15613,6 @@ class DameCurieBot(commands.Bot):
                     lines = []
                     for fact in facts:
                         if str(fact.get("content", "")).strip() in shown_facts:
-                            continue
-                        if not self._shared_fact_relevant(user_message, fact):
                             continue
                         lines.append(
                             f"- [{fact.get('scope')}, i{fact.get('importance')}] {fact.get('content')}"

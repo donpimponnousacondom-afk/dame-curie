@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import string
+from collections import Counter
 from dataclasses import dataclass, field
 
 # The ratio the bot's own budget math already assumes. English prose sits
@@ -38,6 +39,8 @@ WARM_OVERLAP_WEIGHT = 0.25
 DEFAULT_PASSIVE_FACTS = 5
 QUERY_MAX_CONTEXT = 320
 QUERY_LIVE_CUTOFF = 240
+WORD_BREAKS = str.maketrans(dict.fromkeys(string.punctuation + "“”‘’…¿¡", " "))
+MENTION_POSTS = 2
 
 # Tier order is the order they are filled and, on a tie, the order in which
 # leftover characters are offered. Transcript first: losing the running
@@ -108,6 +111,57 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
         return row.get("score", row["similarity"]) + WARM_OVERLAP_WEIGHT * overlap
 
     return sorted(matches, key=score, reverse=True)
+
+
+def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> list[dict]:
+    """Rank eligible notes by Discord references and distinctive words before taking the item limit."""
+    terms = {word for word in query.casefold().translate(WORD_BREAKS).split() if len(word) >= 4}
+    frequencies: Counter[str] = Counter()
+    candidates = []
+    seen = set()
+    for fact in facts:
+        content = str(fact["content"]).strip()
+        if not content or content in seen:
+            continue
+        seen.add(content)
+        document = content + " " + " ".join(fact.get("tags") or [])
+        words = set(document.casefold().translate(WORD_BREAKS).split())
+        matches = terms & words
+        frequencies.update(matches)
+        direct = references & words
+        personal = fact["scope"].startswith(("user:", "dm:", "channel:"))
+        if direct or matches or personal:
+            candidates.append((fact, direct, matches, personal))
+
+    # A rare name carries more evidence than a word in many notes.
+    # The input order resolves ties by importance and then by date.
+    ranked = []
+    background = []
+    for fact, direct, matches, personal in candidates:
+        score = sum(1 / frequencies[word] for word in sorted(matches))
+        if direct or score:
+            ranked.append(((len(direct), score), fact))
+        elif personal and not background:
+            background.append(fact)
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [fact for _, fact in ranked] + background
+
+
+def mentioned_posts(
+    memory: list[dict], chat: list[dict], mentioned_ids: set[str], live_id: str,
+) -> list[dict]:
+    """Find a missing speaker's last post in this room even when it does not contain their name."""
+    missing = mentioned_ids - {str(row.get("author_id")) for row in chat}
+    posts = []
+    for row in reversed(memory):
+        if not missing or len(posts) >= MENTION_POSTS:
+            break
+        uid = str(row.get("author_id") or "")
+        if uid not in missing or row.get("is_tool") or str(row.get("message_id")) == live_id:
+            continue
+        posts.append(row)
+        missing.remove(uid)
+    return posts
 
 
 class Transcript(str):

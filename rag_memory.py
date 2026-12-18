@@ -34,6 +34,8 @@ from urllib.parse import urlsplit, urlunsplit
 import aiohttp
 import numpy as np
 
+from context_budget import rank_shared_facts
+
 logger = logging.getLogger(__name__)
 
 # The query vector for one turn: (query text, vector). The bot sets it for a
@@ -2746,14 +2748,14 @@ class RAGMemoryManager:
         is_admin: bool = False,
         max_items: int = 10,
         budget: int | None = None,
+        query: str | None = None,
+        references: set[str] | None = None,
         **kwargs,
     ) -> list[dict]:
         """Return shared context entries relevant to the current context.
 
-        Filters by scope (user/channel/guild/global) and returns the most
-        important entries. With RAG, this could also do semantic search
-        but we keep scope-based filtering for shared context since it's
-        already structured.
+        For chat, check visibility and expiry before ranking the eligible facts.
+        Other callers retain the original importance order.
         """
         scopes = ["global"]
         if guild_id:
@@ -2768,7 +2770,7 @@ class RAGMemoryManager:
         placeholders = ",".join("?" * len(scopes))
         rows = self._db.execute(
             f"SELECT id, content, scope, importance, timestamp, metadata FROM vectors WHERE kind='shared_context' AND scope IN ({placeholders}) ORDER BY importance DESC, created_at DESC LIMIT ?",
-            (*scopes, max_items * 2),
+            (*scopes, -1 if query is not None else max_items * 2),
         ).fetchall()
 
         result = []
@@ -2818,6 +2820,8 @@ class RAGMemoryManager:
                 except (TypeError, ValueError):
                     pass
             filtered.append(entry)
+        if query is not None:
+            filtered = rank_shared_facts(filtered, query, references or set())
         result = filtered[:max_items]
         if budget is not None:
             try:

@@ -220,6 +220,74 @@ def test_repeated_tool_calls_keep_their_own_timestamps(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_chat_ranks_eligible_facts_before_the_item_limit(tmp_path: Path) -> None:
+    """A person's name must work even when the first 20 facts are unrelated."""
+    async def run() -> None:
+        """Use the same visibility and expiry rules as an ordinary shared-context request."""
+        manager = RAGMemoryManager(str(tmp_path))
+        for index in range(160):
+            await manager.add_shared_context({
+                "content": f"A high priority event number {index}", "scope": "guild:22", "importance": 9,
+            })
+        for content, scope, extra in [
+            ("Hazel organised the ferry game", "guild:22", {}),
+            ("Hazel private profile", "user:321", {}),
+            ("Hazel private in another DM", "dm:321", {}),
+            ("Hazel in another server", "guild:23", {}),
+            ("Hazel in another room", "channel:77", {}),
+            ("Hazel expired", "guild:22", {"expires_at": "2000-01-01T00:00:00+00:00"}),
+            ("Hazel for admins", "guild:22", {"visibility": "admin_only"}),
+            ("Hazel hidden", "guild:22", {"visibility": "private", "source_user_id": "321"}),
+        ]:
+            await manager.add_shared_context({"content": content, "scope": scope, "importance": 5, **extra})
+        selected = await manager.get_relevant_shared_context(
+            user_id="1", guild_id="22", channel_id="66", query="Hazel?", max_items=1,
+        )
+        assert [row["content"] for row in selected] == ["Hazel organised the ferry game"]
+        possible = await manager.get_relevant_shared_context(
+            user_id="1", guild_id="22", channel_id="66", query="Hazel?", max_items=20,
+        )
+        assert [row["content"] for row in possible] == ["Hazel organised the ferry game"]
+        default = await manager.get_relevant_shared_context(user_id="1", guild_id="22", max_items=1)
+        assert default[0]["importance"] == 9
+        manager._db.close()
+
+    asyncio.run(run())
+
+
+def test_rank_shared_names_in_the_outgoing_chat_prompt(tmp_path: Path) -> None:
+    """An explicit mention should bring in room evidence without another person's private facts."""
+    from test_prompt_tiers import _bot, _message
+
+    async def run() -> None:
+        """Check name and ID matching on a real channel snapshot with embeddings switched off."""
+        manager = RAGMemoryManager(str(tmp_path))
+        await manager.add_shared_context({
+            "content": "The ferry quiz is run by member 321.", "scope": "guild:22", "importance": 5,
+        })
+        await manager.add_shared_context({
+            "content": "Hazel won the sprint last week.", "scope": "guild:22", "importance": 5,
+        })
+        await manager.add_shared_context({
+            "content": "hazel private example", "scope": "user:321", "visibility": "private", "importance": 9,
+        })
+        await manager.add_shared_context({
+            "content": "The previous deadline was Thursday.", "scope": "guild:22", "importance": 9,
+        })
+        bot = _bot(manager, {"cross_context_enabled": True, "entity_memory_enabled": False})
+        bot._is_admin = lambda uid: False
+        msg = _message()
+        msg.guild = SimpleNamespace(id=22)
+        msg.mentions = [SimpleNamespace(id=321, bot=True, display_name="Hazel", name="hazel")]
+        result = await DameCurieBot._build_messages(bot, msg, "You remember her?")
+        prompt = "\n".join(str(m["content"]) for m in result)
+        assert "run by member 321" in prompt and "Hazel won" in prompt
+        assert "private example" not in prompt and "deadline" not in prompt
+        manager._db.close()
+
+    asyncio.run(run())
+
+
 def test_shared_context_accepts_budget_and_hides_expired_admin_facts(tmp_path):
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))

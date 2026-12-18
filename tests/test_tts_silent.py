@@ -645,26 +645,15 @@ def test_prompt_budget_trims_large_background_blocks():
         DameCurieBot._apply_prompt_budget(bot, too_large)
 
 
-def test_shared_fact_relevance_filters_broad_vague_context():
-    assert (
-        DameCurieBot._shared_fact_relevant(
-            "lol", {"scope": "guild:1", "content": "project alpha uses postgres"}
-        )
-        is False
-    )
-    assert (
-        DameCurieBot._shared_fact_relevant(
-            "what database does project alpha use",
-            {"scope": "guild:1", "content": "project alpha uses postgres"},
-        )
-        is True
-    )
-    assert (
-        DameCurieBot._shared_fact_relevant(
-            "lol", {"scope": "user:1", "content": "likes terse replies"}
-        )
-        is True
-    )
+def test_shared_fact_relevance_filters_broad_vague_context() -> None:
+    """A broad greeting keeps personal preferences without injecting unrelated project notes."""
+    from context_budget import rank_shared_facts
+
+    project = {"scope": "guild:1", "content": "project alpha uses postgres"}
+    preference = {"scope": "user:1", "content": "likes terse replies"}
+    assert rank_shared_facts([project], "lol", set()) == []
+    assert rank_shared_facts([project], "what database does project alpha use", set()) == [project]
+    assert rank_shared_facts([preference], "lol", set()) == [preference]
 
 
 def test_bare_ping_prompt_uses_room_context_not_look_at_this():

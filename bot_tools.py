@@ -2662,55 +2662,63 @@ class LookupUserTool(Tool):
 
 
 class SearchMessagesTool(Tool):
-    """Search for messages in the server"""
+    """Read a bounded page of Discord history with the scope visible in the result."""
 
-    def get_description(self):
+    def get_description(self) -> str:
         return (
-            "Find a literal phrase in recent Discord messages, including text outside shortened history previews. "
-            "Use a distinctive phrase. An empty query reads recent messages here. Default limit is 5."
+            "Search recent Discord messages. To find what someone said, set author_id to their Discord ID. "
+            "A query matches literal words in the body, even outside the preview. It does not match the author. "
+            "Check up to 100 posts here. Use before_id for older posts here. A phrase alone can also check "
+            "50 posts each in up to eight other channels. A miss says nothing about unsearched history. "
+            "Omit all filters to read the latest messages here. Default limit is 5."
         )
 
     async def execute(
-        self, message: Message, query: str | None = None, limit: str = "5", **kwargs
+        self, message: Message, query: str | None = None, limit: str = "5",
+        author_id: str | None = None, before_id: str | None = None, **kwargs,
     ) -> str:
         chan = getattr(message, "channel", None)
-        if not message.guild and not chan:
-            return "Error: Channel context unavailable"
+        if not hasattr(chan, "history"):
+            return "Error: Discord history is unavailable in this channel"
+        for key, value in (("author_id", author_id), ("before_id", before_id)):
+            if value is not None and not (str(value).isascii() and str(value).isdigit() and 0 < _safe_int(value) < 2**64):
+                return f"Error: {key} must be a positive Discord ID"
         try:
             search_limit = max(1, min(int(limit), 25))
             results = []
             clean_query = str(query or "").strip().lower()
 
             # If query is empty or blank, fetch recent channel history
-            if not clean_query:
-                if chan and hasattr(chan, "history"):
-                    async for msg in chan.history(limit=search_limit):
-                        snippet = discord_message_excerpt(msg)
-                        results.append(
-                            f"[{msg.id}] {msg.author.display_name}: {snippet}"
-                        )
-                    if not results:
-                        return "No recent messages found in this channel"
-                    return f"Recent messages ({len(results)}):\n" + "\n".join(results)
-                return "Error: query is required"
+            if not clean_query and author_id is None and before_id is None:
+                async for msg in chan.history(limit=search_limit):
+                    snippet = discord_message_excerpt(msg)
+                    results.append(f"[{msg.id}] {msg.author.display_name}: {snippet}")
+                if not results:
+                    return "No recent messages found in this channel"
+                return f"Recent messages ({len(results)}):\n" + "\n".join(results)
 
             # A failed history read must reach the caller as a search error.
-            if chan and hasattr(chan, "history"):
-                current_id = str(getattr(message, "id", "") or "")
-                async for msg in chan.history(limit=100):
-                    if str(msg.id) == current_id:
-                        continue
-                    content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
-                    if clean_query in content.lower():
-                        snippet = discord_message_excerpt(msg, query=clean_query)
-                        results.append(
-                            f"[#{getattr(chan, 'name', 'chat')} - {msg.id}] {msg.author.display_name}: {snippet}"
-                        )
-                        if len(results) >= search_limit:
-                            break
+            current_id = str(getattr(message, "id", "") or "")
+            options = {"before": discord.Object(id=int(before_id))} if before_id is not None else {}
+            scanned = 0
+            oldest_id = ""
+            async for msg in chan.history(limit=100, **options):
+                scanned += 1
+                oldest_id = str(msg.id)
+                if oldest_id == current_id or (author_id is not None and str(msg.author.id) != str(author_id)):
+                    continue
+                content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
+                if clean_query in content.lower():
+                    snippet = discord_message_excerpt(msg, query=clean_query)
+                    results.append(f"[#{getattr(chan, 'name', 'chat')} - {msg.id}] {msg.author.display_name}: {snippet}")
+                    if len(results) >= search_limit:
+                        break
+            coverage = f"Read {scanned} here"
+            if scanned == 100 or len(results) == search_limit:
+                coverage += f" (older: before_id={oldest_id})"
 
             # Search other accessible channels if the current one has too few matches.
-            if len(results) < search_limit and getattr(message, "guild", None):
+            if author_id is None and before_id is None and len(results) < search_limit and message.guild:
                 guild = message.guild
                 channels_to_check = [
                     c
@@ -2720,10 +2728,12 @@ class SearchMessagesTool(Tool):
                     and (permissions := c.permissions_for(guild.me)).read_messages
                     and permissions.read_message_history
                 ][:8]
+                elsewhere = 0
                 for c in channels_to_check:
                     if len(results) >= search_limit:
                         break
                     async for msg in c.history(limit=50):
+                        elsewhere += 1
                         content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
                         if clean_query in content.lower():
                             snippet = discord_message_excerpt(msg)
@@ -2732,10 +2742,12 @@ class SearchMessagesTool(Tool):
                             )
                             if len(results) >= search_limit:
                                 break
+                if elsewhere:
+                    coverage += f", {elsewhere} elsewhere"
 
             if not results:
-                return f"No messages found matching '{query}'"
-            return "Search results:\n" + "\n".join(results)
+                return f"{coverage}. No matches in these messages. Older history was not checked."
+            return coverage + ":\n" + "\n".join(results)
         except Exception as e:
             capture_incident(f"tool.{type(self).__name__}", str(e), exception=e, details=str(getattr(e, "text", "") or ""))
             return f"Error searching messages: {type(e).__name__}: {e}"

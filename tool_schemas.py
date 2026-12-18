@@ -214,10 +214,11 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     ),
     "search_messages": _obj(
         {
-            "query": _str("Search query"),
+            "query": _str("Optional literal phrase in the message body. Omit for all words."),
+            "author_id": _str("Discord account ID of the person or bot who wrote the messages. This channel only."),
+            "before_id": _str("Search this channel before this Discord message ID. Use the cursor from an earlier page."),
             "limit": _int("Max results (default 5)"),
         },
-        ["query"],
     ),
     "set_nickname": _obj(
         {"nickname": _str("New nickname, or 'reset' to clear")},
