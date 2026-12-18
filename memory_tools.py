@@ -11,8 +11,10 @@ from conversation_memory import (
     SUMMARY_INTERVAL_MINUTES,
     SUMMARY_START_MINUTES,
 )
+from jobs import JOB_TURN
 from note_recall import note_line
 from tools import Tool
+from turn_budget import current_foreground_turn
 from utils import _safe_int
 
 NOTE_PREVIEW_CHARS = 480
@@ -24,7 +26,7 @@ class ContextStatusTool(Tool):
     def get_description(self) -> str:
         """Tell the model which evidence the status can confirm."""
         return (
-            "Check compaction in this room. Returns the last recorded batch, receipts, pending failure, "
+            "Check request size and compaction in this room. Returns the last recorded batch, receipts, pending failure, "
             "retry time and local recap source message IDs. Does not change memory."
         )
 
@@ -52,6 +54,16 @@ class ContextStatusTool(Tool):
             f"{len(points)} eligible recap points here. Times below refer to source posts. "
             "The current prompt can show fewer points. Each line shows up to three source IDs.",
         ]
+        turn = current_foreground_turn()
+        if turn is not None and turn.context_usage is not None and not JOB_TURN.get():
+            total, schemas, rounds = turn.context_usage
+            lines.insert(
+                0,
+                (
+                    f"Last fitted request: {total} characters excluding media. "
+                    f"Includes {schemas} for tool schemas and {rounds} for earlier tool rounds."
+                ),
+            )
         for point in points:
             stamp = (
                 datetime.fromisoformat(point.time)

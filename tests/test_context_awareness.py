@@ -621,3 +621,45 @@ def test_tool_round_eviction_cannot_claim_a_lookup_was_lost() -> None:
     assert "Prompt budget removed 1 older tool round" in text
     assert "Rook has the key." in text and "Lookups selected" in text
     assert result[-2:] == tail[-2:] and "first call" not in text
+
+
+def test_tool_reports_the_active_request_without_sharing_counts_with_a_job(
+    tmp_path: Path,
+) -> None:
+    """The model can inspect live costs without rewriting the cacheable prompt."""
+    from jobs import JOB_TURN
+    from memory_tools import ContextStatusTool
+    from turn_budget import ForegroundTurn, reset_foreground_turn, set_foreground_turn
+
+    memory = RAGMemoryManager(str(tmp_path))
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=20)
+    reader = ContextStatusTool(bot)
+    token = set_foreground_turn(ForegroundTurn.from_controls({}))
+    try:
+        base = [
+            {"role": "system", "content": "core"},
+            {"role": "user", "content": "hello"},
+        ]
+        tail = [
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "result"},
+        ]
+        tools = [{"type": "function"}]
+        n = len(json.dumps(tools, separators=(",", ":")))
+        assert DameCurieBot._apply_prompt_budget(bot, base + tail, tools) == base + tail
+        report = asyncio.run(reader.execute(msg))
+        assert f"Last fitted request: {17 + n} characters excluding media" in report
+        assert f"{n} for tool schemas and 8 for earlier tool rounds" in report
+        background = JOB_TURN.set(True)
+        try:
+            DameCurieBot._apply_prompt_budget(bot, base)
+            assert "Last fitted request" not in asyncio.run(reader.execute(msg))
+        finally:
+            JOB_TURN.reset(background)
+        assert asyncio.run(reader.execute(msg)) == report
+    finally:
+        reset_foreground_turn(token)
+    assert "Last fitted request" not in asyncio.run(reader.execute(msg))
+    memory._db.close()

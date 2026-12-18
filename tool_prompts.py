@@ -243,7 +243,7 @@ def tool_system_prompt(
             "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
     if "context_status" in names:
-        header += "\nUse context_status to check compaction, failures and recap sources in this room."
+        header += "\nUse context_status to check request size, compaction, failures and recap sources in this room."
     if "search_notes" in names:
         header += (
             "\nIf a detail about someone or an older conversation is missing, try search_notes with the name or a short phrase. "

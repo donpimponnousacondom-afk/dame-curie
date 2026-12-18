@@ -14733,6 +14733,9 @@ class DameCurieBot(commands.Bot):
         budget = base_budget + min(tail_chars, TOOL_TAIL_MAX_CHARS)
         def measure() -> list[dict]:
             """Keep the live input and all earlier rounds in the cache prefix while more tools run."""
+            turn = current_foreground_turn()
+            if turn is not None and not JOB_TURN.get():
+                turn.context_usage = (total, schema_chars, tail_chars)
             for item in out:
                 details = item.get("content")
                 if isinstance(details, TurnDetails) and details.metered:
