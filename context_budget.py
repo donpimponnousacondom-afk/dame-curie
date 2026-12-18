@@ -32,6 +32,12 @@ from dataclasses import dataclass, field
 # near 4; code and IDs sit lower. Only used for reporting.
 CHARS_PER_TOKEN = 4
 
+# Rank a larger pool when the live embedding is still in flight.
+WARM_CANDIDATES = 24
+DEFAULT_PASSIVE_FACTS = 5
+QUERY_MAX_CONTEXT = 320
+QUERY_LIVE_CUTOFF = 240
+
 # Tier order is the order they are filled and, on a tie, the order in which
 # leftover characters are offered. Transcript first: losing the running
 # conversation is the most visible failure, so it gets first refusal on
@@ -70,7 +76,7 @@ def recall_query(
     live: str, parent: str, chat: list[tuple[str, str]], author_id: str, bot_id: str,
 ) -> str:
     """Give brief follow-ups a topic from the reply or the most recent exchange."""
-    room = min(320, 480 - len(live) * 2)
+    room = min(QUERY_MAX_CONTEXT, 2 * (QUERY_LIVE_CUTOFF - len(live)))
     if room <= 0 or not live.strip():
         return live
     if parent:
@@ -106,8 +112,30 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
 class Transcript(str):
     """Keep row boundaries for later tool calls. The provider receives one string."""
 
+    FRESH_MESSAGES = 10
+    FRESH_CHARS = 2500
+    OLDER_CHARS = 600
+    TOOL_NOTE_CHARS = 256
+
     rows: tuple[tuple[bool, str], ...]
     block: int
+
+    @staticmethod
+    def tool_note(row: dict, replies: set[str]) -> str | None:
+        """Keep the outcome of a finished call. Omit only a confirmed local echo."""
+        name = row.get("tool_name")
+        outcome = row.get("tool_result")
+        if not name or outcome is None:
+            # Chess records and older calls have only a text field.
+            return str(row.get("content") or "")
+        result = str(outcome).removeprefix(f"Tool {name}: ")
+        if name == "send_message" and result.startswith("__MESSAGE_SENT__\n"):
+            # The acknowledgement can also cover a partial send.
+            result = result.removeprefix("__MESSAGE_SENT__\n")
+            params = row.get("tool_params") or {}
+            if result in replies and not params.get("channel_id") and not params.get("user_id"):
+                return None
+        return f"{name}: {result}"
 
     @classmethod
     def render(cls, rows: list[tuple[bool, str]], block: int) -> Transcript:

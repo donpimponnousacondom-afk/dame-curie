@@ -222,6 +222,18 @@ def test_passive_facts_are_short_unique_and_leave_space_for_older_chat() -> None
     assert _prompt(bot).count("project ") == 2
 
 
+def test_current_tools_do_not_reserve_their_budget_twice() -> None:
+    """Keep enough room for the speaker's profile before the first tool call."""
+    memory = _Memory(entity={"user_id": "456"}, facts=[{"content": "prefers Ada"}])
+    bot = _bot(memory, {"tools_enabled": True, "native_tool_calls": True, "prompt_context_budget": 48000})
+    bot.tools = {"send_message": SimpleNamespace(get_description=str)}
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+    prompt = _prompt(bot)
+    assert "## Tool contract" in prompt
+    assert "prefers Ada" in prompt and len(prompt) <= 32000
+
+
 def test_warm_recall_ranks_the_live_topic_ahead_of_the_previous_one() -> None:
     """The warm vector still supplies candidates. The current text helps order them."""
     import time

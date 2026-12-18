@@ -224,9 +224,22 @@ def test_finished_tool_notes_do_not_replay_commands_or_multiline_payloads() -> N
     assert "shell" in history and "[exit code: 9]" in history
     assert "Error: catalog unavailable" in history
     assert history.count("Checking now") == 1
+    assert "[Tool] send_message" not in history
     assert all(len(line) <= 290 for line in history.splitlines() if "[Tool]" in line)
     assert "\nfield=value" not in history and len(history) < 600
     assert rows[1]["tool_result"] == f"Tool shell: {output}"
+
+
+def test_missing_gateway_copy_keeps_the_sent_text_without_claiming_full_delivery() -> None:
+    """A partial send can have the same acknowledgement as a complete one."""
+    bot = _bot(FakeMemory([{
+        "is_tool": True, "tool_name": "send_message",
+        "tool_result": "Tool send_message: __MESSAGE_SENT__\nFirst chunk",
+        "content": "Called send_message with {} -> text",
+    }]))
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "what arrived?"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert "First chunk" in history and "delivered" not in history
 
 
 def test_old_chat_compacts_while_preserving_recent_details() -> None:
@@ -342,6 +355,19 @@ def test_expanded_schemas_never_leave_the_tail_of_a_multiline_entry() -> None:
     ) for m in second)
     assert first[-1] == second[-1] == messages[-1]
     assert note in history
+
+
+def test_marked_lookup_preview_respects_a_narrow_remaining_budget() -> None:
+    """A preview marker must not push protected input over the prompt limit."""
+    bot = _bot(FakeMemory())
+    messages = [
+        {"role": "system", "content": "a" * 71795},
+        {"role": "user", "content": "live"},
+        {"role": "system", "content": "b" * 7000},
+    ]
+    fitted = DameCurieBot._apply_prompt_budget(bot, messages)
+    assert fitted[:2] == messages[:2]
+    assert sum(len(m["content"]) for m in fitted) <= 72000
 
 
 def test_system_lookups_do_not_spend_the_current_tool_allowance() -> None:

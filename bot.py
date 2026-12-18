@@ -348,6 +348,8 @@ from operator_commands import (  # noqa: E402
 )
 from prompt_storage import PromptStorageError, get_prompt_store  # noqa: E402
 from context_budget import (  # noqa: E402
+    DEFAULT_PASSIVE_FACTS,
+    WARM_CANDIDATES,
     BudgetPlan,
     Transcript,
     allocate,
@@ -14517,7 +14519,7 @@ class DameCurieBot(commands.Bot):
             return text
         if limit <= 200:
             return text[:limit]
-        keep = max(80, (limit - 80) // 2)
+        keep = (limit - 80) // 2
         omitted = len(text) - (keep * 2)
         return (
             text[:keep]
@@ -15047,8 +15049,6 @@ class DameCurieBot(commands.Bot):
         if settings_error is not None:
             logger.warning("Short-turn gate off for this turn: %s", settings_error)
             memory_gaps.append(f"the short-turn gate is off for this turn ({settings_error})")
-        search_errors_token = SEARCH_ERRORS.set(memory_gaps)
-
         # Use the same snapshot for names, recall and the transcript.
         memory = await self.memory.get_channel_memory(channel_id)
         _mark("channel_memory")
@@ -15226,6 +15226,7 @@ class DameCurieBot(commands.Bot):
         # facts were being trimmed.
         ctx_spare = 0
 
+        search_errors_token = SEARCH_ERRORS.set(memory_gaps)
         warm_recall = None
         if self._control.get("entity_memory_enabled", True) or (
             self._control.get("long_term_memory_enabled", True)
@@ -15289,9 +15290,11 @@ class DameCurieBot(commands.Bot):
                 )
                 rag_context = []
                 rag_recent = []
-                ltm_cap = max(0, min(_safe_int(self._control.get("long_term_memory_max_items"), 5), 100))
+                fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
+                ltm_cap = max(0, min(fact_limit, 100))
                 if semantic:
                     # Rank a wider pool on warm turns. The final cap still applies.
+                    candidates = WARM_CANDIDATES if warm_recall else 8
                     rag_results = await self.memory.rag_search(
                         query,
                         kinds=["ltm"],
@@ -15299,7 +15302,7 @@ class DameCurieBot(commands.Bot):
                         channel_id=str(getattr(message.channel, "id", "") or ""),
                         min_similarity=Config.RAG_FACT_MIN_SIMILARITY,
                         apply_recency=False,
-                        top_k=max(24 if warm_recall else 8, ltm_cap + len(shown_facts)),
+                        top_k=max(candidates, ltm_cap + len(shown_facts)),
                     )
                     _mark("rag_ltm")
                     rag_context = [
@@ -15331,7 +15334,7 @@ class DameCurieBot(commands.Bot):
                         min_similarity=Config.RAG_MESSAGE_MIN_SIMILARITY,
                         apply_recency=True,
                         recency_tau_days=3.0,  # tight tau - recent chat
-                        top_k=24 if warm_recall else 8,
+                        top_k=candidates,
                     )
                     _mark("rag_recent")
                     rag_recent = [
@@ -15653,27 +15656,22 @@ class DameCurieBot(commands.Bot):
             messages.append({"role": "system", "content": tool_prompt})
         if chat_indices or tool_indices:
             # Move the preview boundary by whole blocks for a stable prefix.
-            older = max(0, len(chat_indices) - 10) // history_block * history_block
+            older = max(0, len(chat_indices) - Transcript.FRESH_MESSAGES) // history_block * history_block
             fresh = set(chat_indices[older:])
+            replies = {
+                _stored_chat_text(r) for r in chat
+                if self_user_id and str(r.get("author_id")) == self_user_id
+            }
             history_rows: list[tuple[bool, str]] = []
             for index in sorted(chat_indices + tool_indices):
                 msg = memory[index]
                 stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
                 header = f"[{stamp}] " if stamp else ""
                 if msg.get("is_tool"):
-                    # The current turn has separate call/result pairs. Finished
-                    # calls need the outcome, without the original arguments.
-                    name = msg.get("tool_name")
-                    outcome = msg.get("tool_result")
-                    if name and outcome is not None:
-                        result = str(outcome).removeprefix(f"Tool {name}: ")
-                        if name == "send_message" and result.startswith("__MESSAGE_SENT__\n"):
-                            result = "delivered"
-                        note = f"{name}: {result}"
-                    else:
-                        # Chess records and older calls have only a text field.
-                        note = msg.get("content", "")
-                    preview = " ".join(DameCurieBot._trim_middle(note, 256).splitlines())
+                    note = Transcript.tool_note(msg, replies)
+                    if note is None:
+                        continue
+                    preview = " ".join(DameCurieBot._trim_middle(note, Transcript.TOOL_NOTE_CHARS).splitlines())
                     history_rows.append((True, f"{header}[Tool] {preview}"))
                     continue
                 author = str(msg.get("author", "?"))
@@ -15720,7 +15718,8 @@ class DameCurieBot(commands.Bot):
                 relation = (
                     " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
                 )
-                content_str = DameCurieBot._trim_middle(_stored_chat_text(msg), 2500 if index in fresh else 600)
+                limit = Transcript.FRESH_CHARS if index in fresh else Transcript.OLDER_CHARS
+                content_str = DameCurieBot._trim_middle(_stored_chat_text(msg), limit)
                 # User lines get a 'Name(id) {notes}:' prefix so the model
                 # knows who is speaking. Your own lines get your text, then
                 # the reply note in braces: in a busy channel it shows which
