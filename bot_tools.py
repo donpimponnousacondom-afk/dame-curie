@@ -2256,6 +2256,11 @@ class JoinServerTool(Tool):
                 "\n".join(lines)
                 + f"\nCAPTCHA REQUIRED to join {gname}: {_format_captcha(e)}"
                 + _solver_status(self.bot)
+                + (
+                    f"\nAuto-solver failed: {type(e.__cause__).__name__}: {e.__cause__}"
+                    if e.__cause__ is not None
+                    else ""
+                )
                 + "\nJoin blocked. Manual action in Discord is required before retrying.",
                 incident_id,
             )

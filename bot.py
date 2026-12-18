@@ -7627,6 +7627,8 @@ class DameCurieBot(commands.Bot):
                 )
             except Exception as e:
                 logger.error("auto captcha solve failed: %s", e)
+                # The tool reports the challenge and names this cause.
+                raise exception from e
         # Surface the original challenge to the caller (tool reports it).
         raise exception
 
