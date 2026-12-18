@@ -218,6 +218,7 @@ def test_volatile_block_sits_after_the_transcript():
         if "<previous_conversation>" in str(m["content"])
     )
     assert volatile > transcript
+    assert "recent chat and recap" in messages[volatile]["content"]
     assert messages[-1]["role"] == "user"
 
 

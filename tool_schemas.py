@@ -224,9 +224,9 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     ),
     "search_transcript": _obj(
         {
-            "query": _str("Literal words in retained message text, case insensitive."),
+            "channel_id": _str("Channel or thread ID for older posts in that room. Omit for readable server rooms or this DM."),
             "author": _str("Exact Discord ID or part of the stored display name."),
-            "channel_id": _str("Optional channel or thread ID in this server. Omit for all readable rooms or this DM."),
+            "query": _str("Literal words in retained message text, case insensitive."),
             "after": _str("First local date to include, YYYY-MM-DD."),
             "before": _str("First local date to exclude, YYYY-MM-DD."),
             "around_id": _str("Open this message with parent, replies and neighbors. Combine only with channel_id and limit."),
@@ -253,11 +253,12 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "search_messages": _obj(
         {
             "channel_id": _str("Channel or thread ID in this server. Use alone for its latest posts. Omit for here."),
-            "query": _str("Literal phrase, including footer. On its own, search recent posts here and across this server."),
+            "query": _str("Literal words in a recent page, including footers. Alone this checks recent pages across the server."),
             "author_id": _str("Discord author ID in the selected channel, or here when channel_id is absent."),
             "before_id": _str("Earlier page in the selected channel. Keep channel_id and other filters when paging."),
             "limit": _int("Number of results, 1 to 25 (default 5)"),
         },
+        additional=False,
     ),
     "set_nickname": _obj(
         {"nickname": _str("New nickname, or 'reset' to clear")},

@@ -244,24 +244,24 @@ def tool_system_prompt(
         )
     if {"search_transcript", "search_messages", "search_notes", "manage_note"}.intersection(names):
         header += (
-            "\nQuote only the speaker's own words from their original post. "
-            "Your earlier replies (you/) and summaries cannot establish someone else's wording. "
-            "If you only have the gist, paraphrase it."
+            "\nCheck the visible posts first. Quote only the speaker's own words from their original post. "
+            "For a quote alone, return only the requested words. Your earlier replies (you/) and summaries "
+            "cannot prove another speaker's wording. Use the gist for ordinary questions."
         )
     if "search_transcript" in names:
         header += (
-            "\nFor earlier exchanges and quotes missing here, start with search_transcript. "
-            "Set author to the speaker's ID when known, otherwise their name. "
-            "Check the ID before quoting an ambiguous name. Narrow by phrase or date if needed. "
-            "Use around_id for the full saved post and nearby replies."
+            "\nFor missing past posts, even earlier today in another room, start with search_transcript. "
+            "Set author to the speaker's ID when known, otherwise their name. Check the ID before quoting an ambiguous name. "
+            "Narrow by channel_id, phrase or date. Pass a post ID as around_id for full wording and replies."
         )
     if "search_messages" in names:
         header += (
-            "\nUse search_messages for live Discord history or gaps in stored chat. For another room's latest posts, "
-            "pass its channel_id without guessing a phrase. A room mention gives its ID. "
-            "Use author_id to filter the speaker. A query only matches text. "
+            "\nUse search_messages for live Discord updates and gaps in retained chat. "
+            "For another room's latest posts, pass its channel_id without guessing a phrase. A room mention gives its ID. "
             "Trust current tool schemas and results over past claims about capabilities."
         )
+        if "search_transcript" not in names:
+            header += " Use author_id to filter the speaker. A query only matches text."
         if "list_channels" in names:
             header += " If you only know a name, get its ID with list_channels."
     if "context_status" in names:

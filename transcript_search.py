@@ -18,11 +18,12 @@ from discord_history import (
     _history_error,
     _history_target,
     _speaker_label,
+    transcript_disabled_reason,
 )
 from error_reporting import capture_incident, describe_failure
 from note_recall import note_time
 from tools import Tool
-from utils import _safe_int, _stored_chat_text
+from utils import _stored_chat_text
 
 MAX_RESULTS = 15
 SEARCH_SQL = """
@@ -253,10 +254,10 @@ class SearchTranscriptTool(Tool):
     def get_description(self) -> str:
         """Separate retained evidence from recent live posts and global summaries."""
         return (
-            "Find earlier Discord messages and quotes. Use author for the speaker, query for literal text. "
-            "Omit channel_id for readable server rooms and active threads, or this DM. "
-            "Use around_id with optional channel_id and limit for the full saved post, its replies and nearby messages. "
-            "Retention is incomplete. A miss cannot establish absence."
+            "Find earlier Discord posts and quotes, including earlier today, in one scan of retained chat. "
+            "Filter by channel_id, author, phrase or local dates. Omit channel_id for readable text rooms "
+            "and active threads, or this DM. Use around_id to open a full saved post with nearby replies. "
+            "A miss cannot establish absence."
         )
 
     async def execute(
@@ -310,11 +311,8 @@ class SearchTranscriptTool(Tool):
 
     def _check_enabled(self) -> None:
         """Respect operator changes while a background lookup runs."""
-        control = self.bot._control
-        if "search_transcript" in (control.get("disabled_tools") or ()):
-            raise ValueError("search_transcript is disabled")
-        if _safe_int(control.get("memory_history_messages"), 40) <= 0:
-            raise ValueError("The history limit is zero. Transcript lookup is off.")
+        if reason := transcript_disabled_reason(self.bot._control):
+            raise ValueError(reason)
 
     async def _read(
         self, message: discord.Message, target: int | None, search: Search
