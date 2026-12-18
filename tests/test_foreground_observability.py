@@ -1262,7 +1262,7 @@ def test_summary_includes_every_confirmed_chunk(
                 "message_id": str(sent.id), "guild_id": "9", "author_id": "42",
                 "author_is_bot": True, "content": sent.content,
             })
-        callback = AsyncMock(return_value='{"facts":[]}')
+        callback = AsyncMock(return_value='{"recap":[],"facts":[]}')
         bot.memory._ltm_summarizer_fn = callback
         await bot.memory.summarize_recent_to_ltm()
         text = callback.await_args.args[0]

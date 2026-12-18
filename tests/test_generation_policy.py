@@ -124,7 +124,7 @@ def test_ltm_summary_overrides_shared_main_policy(monkeypatch, shared_bot, night
     bot.config.REM_EVENT_BUFFER_MAX = 10
     bot.config.REM_RUN_HISTORY = 5
     bot._night_fallback_active.return_value = night_fallback
-    answer = '{"facts":[{"summary":"root prefers Python","sources":[1],"quote":"prefer Python"}]}'
+    answer = '{"recap":[],"facts":[{"summary":"root prefers Python","sources":[1],"quote":"prefer Python"}]}'
     bot.ai_provider.generate_response.return_value = answer
     memory = SimpleNamespace()
     monkeypatch.setattr(bot_mod, "RAGMemoryManager", Mock(return_value=memory))
@@ -157,7 +157,7 @@ def test_summary_payload_at_the_http_boundary(
     provider.available = True
     response = FakeResponse()
     response.json = AsyncMock(return_value={
-        "choices": [{"message": {"role": "assistant", "content": '{"facts":[]}'}}]
+        "choices": [{"message": {"role": "assistant", "content": '{"recap":[],"facts":[]}'}}]
     })
     session = FakeSequenceSession([response])
     provider._session = session
@@ -179,6 +179,7 @@ def test_summary_payload_at_the_http_boundary(
     payload, = session.payloads
     system, transcript = payload["messages"]
     assert system["role"] == "system" and "quote" in system["content"]
+    assert '"recap"' in system["content"] and "replaces" in system["content"]
     assert transcript["role"] == "user" and "The lake is beautiful today." in transcript["content"]
     assert payload == {"model": "model", "messages": [system, transcript], **settings}
     bot._release_ai_slot.assert_awaited_once()
@@ -365,7 +366,7 @@ def test_summary_sources_respect_blacklist_and_test_receipts(
             "author_is_bot": mid in ("109", "110"),
             "reply_to_message_id": "101" if mid in ("109", "110") else "",
         }))
-    callback = AsyncMock(return_value='{"facts":[]}')
+    callback = AsyncMock(return_value='{"recap":[],"facts":[]}')
     memory._ltm_summarizer_fn = callback
     asyncio.run(memory.summarize_recent_to_ltm())
     texts = " ".join(call.args[0] for call in callback.await_args_list)

@@ -112,6 +112,7 @@ How to revert one change:
 | #79 | `git log --grep '(#79)'` | 18 December 2026. A typed name or ID can retrieve the speaker's earlier replies in this channel. Chat follows reply links within the five existing message slots. | Missing context for old exchanges or a post attributed to the wrong speaker. |
 | #80 | `git log --grep '(#80)'` | 18 December 2026. The model chooses web search. Adding a fact keeps existing long-term memory above 999 rows. | Unrequested searches or loss of old facts after a write. |
 | #81 | `git log --grep '(#81)'` | 18 December 2026. Compact server conversations in separate batches by channel. Keep global notes with citations and record processed input. | Repeated summaries after a restart, a missing correction or an incorrect source. |
+| #82 | `git log --grep '(#82)'` | 18 December 2026. Keep a rolling recap of older channel messages. Carry unresolved work across restarts without a second model call. | Missing corrections, duplicate recap points or a recap from another room. |
 
 ### Known open items
 

@@ -326,7 +326,7 @@ from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
 from provider_settings import PROVIDER_FIELDS
-from conversation_memory import BATCH_POSTS, SummaryError, summary_prompt
+from conversation_memory import BATCH_POSTS, MAX_RECAP_CHARS, SummaryError, summary_prompt
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
     FAILURE_NOTICE_HEADER,
@@ -15132,6 +15132,26 @@ class DameCurieBot(commands.Bot):
                 fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
                 ltm_cap = max(0, min(fact_limit, 100))
                 in_prompt = reply_ids | {str(r["message_id"]) for r in chat if r.get("message_id")}
+                if count and message.guild and hasattr(self.memory, "get_channel_recap"):
+                    points = self.memory.get_channel_recap(server_id, channel_id)
+                    heading = "Earlier in this channel (partial recap, oldest first). Later messages take priority.\n"
+                    available = min(MAX_RECAP_CHARS, ctx_plan.budget_for("ltm") // 3) - len(heading)
+                    earlier = []
+                    for point in reversed(points):
+                        if all(mid in in_prompt for mid, _ in point.sources) or point.text in shown_facts:
+                            continue
+                        stamp = _format_context_timestamp(point.time, relative=False)
+                        line = f"- [{stamp}] {point.text}"
+                        if len(line) > available:
+                            break
+                        earlier.append(line)
+                        available -= len(line) + 1
+                        shown_facts.add(point.text)
+                    if earlier:
+                        section = heading + "\n".join(reversed(earlier))
+                        dynamic_parts.append(section)
+                        ctx_plan.note_usage("ltm", len(section), items=len(earlier))
+                    _mark("channel_recap")
                 if semantic:
                     # Rank a wider pool on warm turns. The final cap still applies.
                     candidates = WARM_CANDIDATES if warm_recall else 8
@@ -15238,7 +15258,7 @@ class DameCurieBot(commands.Bot):
                     # sees both: the curated truths and the live context.
                     if rag_context and ltm_cap:
                         # Leave space for the original conversation, including corrections.
-                        allowance = ctx_plan.budget_for("ltm") + ctx_spare
+                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
                         if rag_recent:
                             allowance //= 2
                         rag_lines = list(dict.fromkeys(f"- {str(r['content']).strip()}" for r in rag_context))
@@ -15257,8 +15277,8 @@ class DameCurieBot(commands.Bot):
                             dynamic_parts.append(f"{title}:\n{body}")
                             ctx_plan.note_usage(
                                 "ltm",
-                                len(body),
-                                items=len(rag_lines),
+                                ctx_plan.tiers["ltm"].used + len(body),
+                                items=ctx_plan.tiers["ltm"].items + len(rag_lines),
                                 dropped=rag_dropped,
                             )
                     if rag_recent:
