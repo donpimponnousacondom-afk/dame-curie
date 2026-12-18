@@ -2252,16 +2252,17 @@ class JoinServerTool(Tool):
                 "tool.join_server", f"CAPTCHA required to join {gname}",
                 exception=e, details=_format_captcha(e),
             )
+            # The dispatcher counts a result that starts with "Error" as a failure.
             return ToolFailure(
-                "\n".join(lines)
-                + f"\nCAPTCHA REQUIRED to join {gname}: {_format_captcha(e)}"
+                f"Error joining {gname}: CAPTCHA REQUIRED: {_format_captcha(e)}"
                 + _solver_status(self.bot)
                 + (
-                    f"\nAuto-solver failed: {type(e.__cause__).__name__}: {e.__cause__}"
+                    f"\nAuto-solver failed: {describe_failure(e.__cause__)}"
                     if e.__cause__ is not None
                     else ""
                 )
-                + "\nJoin blocked. Manual action in Discord is required before retrying.",
+                + "\nJoin blocked. Manual action in Discord is required before retrying.\n"
+                + "\n".join(lines),
                 incident_id,
             )
         except discord.NotFound as e:

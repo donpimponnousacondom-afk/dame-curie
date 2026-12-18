@@ -8,6 +8,7 @@ import pytest
 from bot import DameCurieBot
 from bot_tools import JoinServerTool
 from captcha_solver import CaptchaSolveError
+from error_reporting import register_secrets
 
 
 class Challenge(Exception):
@@ -61,17 +62,7 @@ def test_a_failed_solver_is_the_cause_of_the_raised_challenge():
     assert raised.value.__cause__ is failure
 
 
-def test_join_server_names_the_solver_failure():
-    challenge = discord.CaptchaRequired(
-        SimpleNamespace(status=400, reason="Bad Request"),
-        {
-            "captcha_key": ["captcha-required"],
-            "captcha_sitekey": "site",
-            "captcha_service": "hcaptcha",
-        },
-    )
-    challenge.__cause__ = CaptchaSolveError("solver timed out after 120 s")
-
+def _join_bot(challenge):
     class FakeInvite:
         guild = SimpleNamespace(
             name="Target",
@@ -84,7 +75,7 @@ def test_join_server_names_the_solver_failure():
         async def accept(self):
             raise challenge
 
-    bot = SimpleNamespace(
+    return SimpleNamespace(
         config=SimpleNamespace(
             CAPTCHA_SOLVER_SERVICE="capsolver", CAPTCHA_SOLVER_API_KEY="set"
         ),
@@ -92,13 +83,48 @@ def test_join_server_names_the_solver_failure():
         fetch_invite=AsyncMock(return_value=FakeInvite()),
         get_guild=lambda _gid: None,
     )
+
+
+def test_join_server_names_the_solver_failure():
+    challenge = discord.CaptchaRequired(
+        SimpleNamespace(status=400, reason="Bad Request"),
+        {
+            "captcha_key": ["captcha-required"],
+            "captcha_sitekey": "site",
+            "captcha_service": "hcaptcha",
+        },
+    )
+    challenge.__cause__ = CaptchaSolveError("solver timed out after 120 s")
+
+    bot = _join_bot(challenge)
     message = SimpleNamespace(author=SimpleNamespace(id=1))
 
     result = asyncio.run(
         JoinServerTool(bot).execute(message, invite="https://discord.gg/target")
     )
 
-    assert "CAPTCHA REQUIRED to join Target" in result
+    assert result.startswith("Error joining Target: CAPTCHA REQUIRED")
     assert (
         "Auto-solver failed: CaptchaSolveError: solver timed out after 120 s" in result
     )
+
+
+def test_join_server_redacts_the_solver_key_in_the_failure():
+    register_secrets(["synthetic-solver-key-0123456789"])
+    challenge = discord.CaptchaRequired(
+        SimpleNamespace(status=400, reason="Bad Request"),
+        {"captcha_key": ["captcha-required"], "captcha_sitekey": "site"},
+    )
+    challenge.__cause__ = CaptchaSolveError(
+        "2captcha: request failed: 302, message='Too many redirects', "
+        "url='https://2captcha.com/in.php?key=synthetic-solver-key-0123456789'"
+    )
+    result = asyncio.run(
+        JoinServerTool(_join_bot(challenge)).execute(
+            SimpleNamespace(author=SimpleNamespace(id=1)),
+            invite="https://discord.gg/target",
+        )
+    )
+
+    assert "Auto-solver failed: CaptchaSolveError: 2captcha: request failed" in result
+    assert "synthetic-solver-key-0123456789" not in result
