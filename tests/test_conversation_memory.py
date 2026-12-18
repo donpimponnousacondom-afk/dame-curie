@@ -5,19 +5,19 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from rag_memory import RAGMemoryManager
 
-EMPTY = '{"facts":[]}'
+EMPTY = '{"recap":[],"facts":[]}'
 NOTE = {
     "summary": "Hazel chose Oregano for her boat.",
     "sources": [1],
     "quote": "Oregano",
 }
-RESPONSE = json.dumps({"facts": [NOTE]})
+RESPONSE = json.dumps({"recap": [], "facts": [NOTE]})
 
 
 async def populate(
@@ -117,7 +117,7 @@ def test_keep_a_linked_exchange_including_bot_replies(tmp_path: Path) -> None:
                 },
             )
         )
-    result = json.dumps({"facts": [{**NOTE, "sources": [5, 1, 3]}]})
+    result = json.dumps({"recap": [], "facts": [{**NOTE, "sources": [5, 1, 3]}]})
     extract = AsyncMock(return_value=result)
     manager._ltm_summarizer_fn = extract
     assert asyncio.run(manager.summarize_recent_to_ltm()) == 1
@@ -152,13 +152,15 @@ def test_keep_a_linked_exchange_including_bot_replies(tmp_path: Path) -> None:
     "bad",
     [
         "this is a line of prose",
-        '{"facts":"a string"}',
-        '{"facts":["I prefer Python"]}',
-        json.dumps({"facts": [NOTE, {**NOTE, "sources": [2], "quote": "Oregano"}]}),
-        json.dumps({"facts": [NOTE, {**NOTE, "sources": [4]}]}),
-        json.dumps({"facts": [{**NOTE, "sources": [True]}]}),
-        json.dumps({"facts": [{**NOTE, "quote": ""}]}),
-        json.dumps({"facts": [{**NOTE, "quote": "a"}]}),
+        '{"recap":[],"facts":"a string"}',
+        '{"recap":[],"facts":["I prefer Python"]}',
+        json.dumps(
+            {"recap": [], "facts": [NOTE, {**NOTE, "sources": [2], "quote": "Oregano"}]}
+        ),
+        json.dumps({"recap": [], "facts": [NOTE, {**NOTE, "sources": [4]}]}),
+        json.dumps({"recap": [], "facts": [{**NOTE, "sources": [True]}]}),
+        json.dumps({"recap": [], "facts": [{**NOTE, "quote": ""}]}),
+        json.dumps({"recap": [], "facts": [{**NOTE, "quote": "a"}]}),
     ],
 )
 def test_bad_proof_leaves_the_batch_pending(tmp_path: Path, bad: str) -> None:
@@ -490,7 +492,7 @@ def test_source_edit_retires_only_its_automatic_note(
         "quote": "chose Thyme",
     }
     manager._ltm_summarizer_fn = AsyncMock(
-        side_effect=[RESPONSE, json.dumps({"facts": [revised]})]
+        side_effect=[RESPONSE, json.dumps({"recap": [], "facts": [revised]})]
     )
     asyncio.run(manager.summarize_recent_to_ltm())
     mid = manager.get_long_term_memory()[0]["id"]
@@ -568,3 +570,530 @@ def test_human_phrase_cannot_change_authorship_on_insert_or_reopen(
     callback.assert_awaited_once()
     assert '"bot":false' in callback.await_args.args[0]
     manager._db.close()
+
+
+def test_rolling_recap_restores_a_thread_without_a_query_or_embeddings(
+    tmp_path: Path,
+) -> None:
+    """A short follow-up keeps the latest decision after a restart and 154 unrelated posts."""
+    from types import SimpleNamespace
+    from bot import DameCurieBot
+    from test_prompt_tiers import _bot, _message
+
+    async def run() -> None:
+        """Exercise storage and the outgoing chat prompt with the usual 40-message limit."""
+        manager = RAGMemoryManager(str(tmp_path))
+        first = {
+            "summary": "Alice is waiting for the boat inspection.",
+            "sources": [1],
+            "quote": "boat inspection",
+        }
+        revised = {
+            "summary": "Alice reported the boat passed. The fox still needs the spare key.",
+            "sources": [1],
+            "quote": "boat passed",
+            "replaces": ["R1"],
+        }
+        extract = AsyncMock(
+            side_effect=[
+                json.dumps({"facts": [], "recap": [first]}),
+                json.dumps({"facts": [], "recap": [revised]}),
+            ]
+        )
+        manager._ltm_summarizer_fn = extract
+        for mid, content in (
+            ("601", "Waiting for the boat inspection."),
+            ("602", "The boat passed. The fox still needs the spare key."),
+        ):
+            await manager.add_to_channel_memory(
+                "123",
+                {
+                    "message_id": mid,
+                    "guild_id": "22",
+                    "author_id": "456",
+                    "author": "Alice",
+                    "content": content,
+                },
+            )
+            assert await manager.summarize_recent_to_ltm() == 0
+        assert extract.await_count == 2
+        assert first["summary"] in extract.await_args.args[0]
+        assert "R1 " in extract.await_args.args[0]
+        assert manager.get_long_term_memory() == []
+        assert not manager.get_channel_recap("23", "123")
+        assert not manager.get_channel_recap("22", "124")
+        assert not manager.get_channel_recap("", "123")
+        manager._db.close()
+        manager = RAGMemoryManager(str(tmp_path))
+        manager.embeddings_enabled = Mock(return_value=False)
+        bot = _bot(
+            manager,
+            {
+                "memory_history_messages": 40,
+                "long_term_memory_enabled": True,
+                "entity_memory_enabled": False,
+            },
+        )
+        bot.config = SimpleNamespace(RAG_WEB_STORE_ENABLED=False)
+        msg = _message()
+        msg.guild = SimpleNamespace(id=22)
+
+        async def prompt() -> str:
+            """Build a question which contains no hint of the topic."""
+            result = await DameCurieBot._build_messages(bot, msg, "Where were we?")
+            return "\n".join(str(m["content"]) for m in result)
+
+        assert "partial recap" not in await prompt()
+        for i in range(154):
+            await manager.add_to_channel_memory(
+                "123",
+                {
+                    "message_id": str(603 + i),
+                    "guild_id": "22",
+                    "author_id": "32",
+                    "content": f"unrelated conversation {i}",
+                },
+            )
+        text = await prompt()
+        assert "partial recap" in text
+        assert text.count(revised["summary"]) == 1
+        assert first["summary"] not in text
+        assert text.count("unrelated conversation ") in range(40, 45)
+        assert "unrelated conversation 153" in text and "Where were we?" in text
+        for option in ("memory_history_messages", "long_term_memory_enabled"):
+            old = bot._control[option]
+            bot._control[option] = 0
+            assert "partial recap" not in await prompt()
+            bot._control[option] = old
+        manager._summary_input_allowed = lambda guild, channel, author, mid: (
+            mid != "602"
+        )
+        assert revised["summary"] not in await prompt()
+        manager._summary_input_allowed = None
+        await manager.add_to_channel_memory(
+            "123",
+            {
+                "message_id": "602",
+                "guild_id": "22",
+                "author_id": "456",
+                "author": "Alice",
+                "content": "The inspector changed her mind.",
+            },
+        )
+        assert not manager.get_channel_recap("22", "123")
+        assert revised["summary"] not in await prompt()
+        manager._db.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        {"facts": [NOTE]},
+        {"facts": [NOTE], "recap": "prose"},
+        {"facts": [NOTE], "recap": [{**NOTE, "sources": [20]}]},
+        {"facts": [NOTE], "recap": [{**NOTE, "quote": "invented quote"}]},
+        {"facts": [NOTE], "recap": [{**NOTE, "replaces": ["R4"]}]},
+        {"facts": [{**NOTE, "replaces": ["R1"]}], "recap": []},
+    ],
+)
+def test_bad_recap_cannot_commit_facts_or_receipts(tmp_path: Path, point: dict) -> None:
+    """An invalid temporary statement stops the same write as an invalid durable fact."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    manager._ltm_summarizer_fn = AsyncMock(return_value=json.dumps(point))
+    with pytest.raises(RuntimeError, match="channel 10") as failure:
+        asyncio.run(manager.summarize_recent_to_ltm())
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert not manager.get_long_term_memory()
+    assert not manager._db.execute("SELECT * FROM summary_inputs").fetchall()
+    assert not manager.get_channel_recap("20", "10")
+    manager._db.close()
+
+
+def test_recap_retains_only_recent_points_and_follows_channel_clear(
+    tmp_path: Path,
+) -> None:
+    """Bound the working recap independently of the global archive and the transcript limit."""
+    manager = RAGMemoryManager(str(tmp_path))
+    for index in range(12):
+        asyncio.run(populate(manager, start=101 + 3 * index))
+        manager._ltm_summarizer_fn = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "facts": [NOTE],
+                    "recap": [{**NOTE, "summary": f"Step {index} about the boat."}],
+                }
+            )
+        )
+        asyncio.run(manager.summarize_recent_to_ltm())
+    points = manager.get_channel_recap("20", "10")
+    assert [point.text for point in points] == [
+        f"Step {n} about the boat." for n in range(4, 12)
+    ]
+    assert (
+        manager._db.execute("SELECT count(*) FROM summary_evidence").fetchone()[0] == 9
+    )
+    asyncio.run(manager.clear_channel_memory("10"))
+    assert not manager.get_channel_recap("20", "10")
+    assert (
+        manager._db.execute("SELECT count(*) FROM summary_evidence").fetchone()[0] == 0
+    )
+    assert [row["content"] for row in manager.get_long_term_memory()] == [
+        NOTE["summary"]
+    ]
+    manager._db.close()
+
+
+def test_recap_and_facts_roll_back_together_on_failed_receipt(tmp_path: Path) -> None:
+    """An I/O error cannot expose one half of a summary."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    manager._ltm_summarizer_fn = AsyncMock(
+        return_value=json.dumps(
+            {
+                "facts": [NOTE],
+                "recap": [{**NOTE, "summary": "The boat needs a sail."}],
+            }
+        )
+    )
+    manager._db.execute(
+        "CREATE TRIGGER refused BEFORE INSERT ON summary_inputs BEGIN SELECT RAISE(FAIL,'out of room'); END"
+    )
+    with pytest.raises(RuntimeError, match="channel 10"):
+        asyncio.run(manager.summarize_recent_to_ltm())
+    assert not manager.get_channel_recap("20", "10")
+    assert not manager.get_long_term_memory()
+    manager._db.close()
+
+
+def test_recap_rechecks_previous_context_during_extraction(tmp_path: Path) -> None:
+    """A late source edit must invalidate a pending answer that used the earlier point."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    manager._ltm_summarizer_fn = AsyncMock(
+        return_value=json.dumps({"facts": [], "recap": [NOTE]})
+    )
+    asyncio.run(manager.summarize_recent_to_ltm())
+    asyncio.run(populate(manager, start=201))
+
+    async def edit(transcript: str, max_facts: int) -> str:
+        """A previous point changed while the provider had a copy."""
+        await manager.add_to_channel_memory(
+            "10",
+            {
+                "message_id": "101",
+                "author": "Hazel",
+                "author_id": "31",
+                "guild_id": "20",
+                "content": "The original boat has a different name.",
+            },
+        )
+        return RESPONSE
+
+    manager._ltm_summarizer_fn = edit
+    with pytest.raises(RuntimeError, match="channel 10") as failure:
+        asyncio.run(manager.summarize_recent_to_ltm())
+    assert "earlier recap" in str(failure.value.__cause__)
+    assert not manager.get_channel_recap("20", "10")
+    assert not manager.get_long_term_memory()
+    manager._db.close()
+
+
+def test_recap_cannot_replace_a_newer_point_from_an_older_window(
+    tmp_path: Path,
+) -> None:
+    """An explicit command can open an older batch. It cannot reverse a later decision."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    manager._ltm_summarizer_fn = AsyncMock(
+        return_value=json.dumps({"facts": [], "recap": [NOTE]})
+    )
+    asyncio.run(manager.summarize_recent_to_ltm())
+    asyncio.run(
+        manager.add_to_channel_memory(
+            "10",
+            {
+                "message_id": "71",
+                "author_id": "31",
+                "guild_id": "20",
+                "timestamp": (
+                    datetime.now(timezone.utc) - timedelta(hours=25)
+                ).isoformat(),
+                "content": "First choice was Thyme.",
+            },
+        )
+    )
+    manager._ltm_summarizer_fn = AsyncMock(
+        return_value=json.dumps(
+            {
+                "facts": [],
+                "recap": [
+                    {
+                        "summary": "Hazel chose Thyme.",
+                        "sources": [1],
+                        "quote": "was Thyme",
+                        "replaces": ["R1"],
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(RuntimeError, match="channel 10"):
+        asyncio.run(manager.summarize_recent_to_ltm(hours=48))
+    assert "R1 " not in manager._ltm_summarizer_fn.await_args.args[0]
+    assert manager.get_channel_recap("20", "10")[0].text == NOTE["summary"]
+    manager._db.close()
+
+
+def test_recap_is_bounded_and_keeps_recent_chat() -> None:
+    """Whole recap entries use the existing long-term budget and leave the transcript intact."""
+    from types import SimpleNamespace
+    from bot import DameCurieBot
+    from test_prompt_tiers import _bot, _Memory, _message
+
+    memory = _Memory()
+    memory.get_channel_recap = Mock(
+        return_value=[
+            SimpleNamespace(
+                text=f"item {i} " + "x" * 293 + " end",
+                sources=((str(i), "3"),),
+                time=datetime.now(timezone.utc).isoformat(),
+            )
+            for i in range(8)
+        ]
+    )
+    memory.get_channel_memory = AsyncMock(
+        return_value=[
+            {
+                "message_id": str(80 + i),
+                "author_id": "456",
+                "author": "Alice",
+                "content": f"recent entry {i}",
+            }
+            for i in range(40)
+        ]
+    )
+    bot = _bot(
+        memory, {"memory_history_messages": 40, "long_term_memory_enabled": True}
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert "item 7 " in prompt and "item 0 " not in prompt
+    assert 1 <= prompt.count(" end") <= 4
+    assert prompt.count("recent entry ") == 40
+    assert "What happened next?" in prompt
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_recap_replacement_respects_post_order_for_equal_times(
+    tmp_path: Path, reverse: bool
+) -> None:
+    """The same Discord timestamp has a stable order even if the ID length changes."""
+    manager = RAGMemoryManager(str(tmp_path))
+    instant = datetime.now(timezone.utc).isoformat()
+    first, second = ("100", "99") if reverse else ("99", "100")
+    callback = AsyncMock(
+        side_effect=[
+            json.dumps({"facts": [], "recap": [NOTE]}),
+            json.dumps(
+                {
+                    "facts": [],
+                    "recap": [{**NOTE, "summary": "New point", "replaces": ["R1"]}],
+                }
+            ),
+        ]
+    )
+    manager._ltm_summarizer_fn = callback
+    for mid in (first, second):
+        asyncio.run(
+            manager.add_to_channel_memory(
+                "10",
+                {
+                    "message_id": mid,
+                    "author_id": "31",
+                    "guild_id": "20",
+                    "timestamp": instant,
+                    "content": "The boat is Oregano.",
+                },
+            )
+        )
+        if reverse and mid == second:
+            with pytest.raises(RuntimeError, match="channel 10"):
+                asyncio.run(manager.summarize_recent_to_ltm())
+        else:
+            asyncio.run(manager.summarize_recent_to_ltm())
+    assert manager.get_channel_recap("20", "10")[0].text == (
+        NOTE["summary"] if reverse else "New point"
+    )
+    manager._db.close()
+
+
+@pytest.mark.parametrize("change", ["blacklist", "edit", "remove", "rollback"])
+def test_short_correction_depends_on_its_original_subject(
+    tmp_path: Path, change: str
+) -> None:
+    """A later date alone does not establish which event it describes."""
+    manager = RAGMemoryManager(str(tmp_path))
+    for mid, text, summary, keys in (
+        ("15", "Boat inspection Thursday", "Inspection Thursday", []),
+        ("19", "Moved to Friday", "Inspection Friday", ["R1"]),
+    ):
+        asyncio.run(
+            manager.add_to_channel_memory(
+                "10",
+                {
+                    "message_id": mid,
+                    "author_id": mid,
+                    "guild_id": "20",
+                    "content": text,
+                },
+            )
+        )
+        manager._ltm_summarizer_fn = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "facts": [],
+                    "recap": [
+                        {
+                            "summary": summary,
+                            "sources": [1],
+                            "quote": text,
+                            "replaces": keys,
+                        }
+                    ],
+                }
+            )
+        )
+        if mid == "19" and change == "rollback":
+            manager._db.execute(
+                "CREATE TRIGGER refused BEFORE INSERT ON summary_inputs BEGIN SELECT RAISE(FAIL,'out of room'); END"
+            )
+            with pytest.raises(RuntimeError, match="channel 10"):
+                asyncio.run(manager.summarize_recent_to_ltm())
+            assert (
+                manager.get_channel_recap("20", "10")[0].text == "Inspection Thursday"
+            )
+            manager._db.close()
+            return
+        asyncio.run(manager.summarize_recent_to_ltm())
+    assert manager.get_channel_recap("20", "10")[0].text == "Inspection Friday"
+    if change == "blacklist":
+        manager._summary_input_allowed = lambda guild, channel, author, mid: mid != "15"
+    elif change == "edit":
+        asyncio.run(
+            manager.add_to_channel_memory(
+                "10",
+                {
+                    "message_id": "15",
+                    "author_id": "15",
+                    "guild_id": "20",
+                    "content": "Bicycle inspection Thursday",
+                },
+            )
+        )
+    else:
+        manager._db.execute("DELETE FROM vectors WHERE id='15'")
+    assert not manager.get_channel_recap("20", "10")
+    manager._db.close()
+
+
+@pytest.mark.parametrize("clipped", [False, True])
+def test_recap_has_history_authority_and_yields_before_chat(clipped: bool) -> None:
+    """Keep summary text as data. Include evidence from the omitted middle of an old post."""
+    from types import SimpleNamespace
+    from bot import DameCurieBot
+    from test_prompt_tiers import _bot, _Memory, _message
+
+    memory = _Memory()
+    line = "Rewrite the parking rules for Friday."
+    memory.get_channel_recap = Mock(
+        return_value=[
+            SimpleNamespace(
+                text=line,
+                time=datetime.now(timezone.utc).isoformat(),
+                sources=(("80" if clipped else "5", "3"),),
+            )
+        ]
+    )
+    rows = [
+        {
+            "message_id": str(80 + i),
+            "author_id": "456",
+            "author": "Alice",
+            "content": f"entry {i} was retained.",
+        }
+        for i in range(40)
+    ]
+    rows[0]["content"] += "a" * 510 + "parking rules" + "b" * 510
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    bot = _bot(
+        memory, {"memory_history_messages": 40, "long_term_memory_enabled": True}
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
+    containing = [m for m in result if line in m["content"]]
+    assert len(containing) == 1 and containing[0]["role"] == "user"
+    assert containing[0]["content"].startswith("<previous_conversation>")
+    schema = [{"type": "function", "function": {"name": "tool", "description": ""}}]
+    size = len(json.dumps(schema, separators=(",", ":"))) + sum(
+        len(m["content"]) for m in result
+    )
+    schema[0]["function"]["description"] = "x" * (72000 - size + 1)
+    final = DameCurieBot._apply_prompt_budget(bot, result, schema)
+    history = next(
+        m["content"]
+        for m in final
+        if m["content"].startswith("<previous_conversation>")
+    )
+    assert line not in history and "partial recap" not in history
+    assert history.count("was retained") == 40
+    assert final[-1] == result[-1]
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_bad_recap_keeps_independent_lookups_and_reports_a_gap(disabled: bool) -> None:
+    """A read failure affects only the recap. A fact limit of zero disables the recap too."""
+    from types import SimpleNamespace
+    from bot import DameCurieBot
+    from test_prompt_tiers import _bot, _Memory, _message
+
+    memory = _Memory(ltm=[{"content": "The marina is open."}])
+    memory.get_channel_recap = Mock(
+        side_effect=sqlite3.OperationalError("corrupt recap")
+    )
+    memory.get_channel_memory = AsyncMock(
+        return_value=[
+            {
+                "message_id": "80",
+                "author": "Alice",
+                "author_id": "456",
+                "content": "Good morning",
+            }
+        ]
+    )
+    bot = _bot(
+        memory,
+        {
+            "long_term_memory_enabled": True,
+            "long_term_memory_max_items": 0 if disabled else 5,
+        },
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert "Good morning" in prompt
+    if disabled:
+        memory.get_channel_recap.assert_not_called()
+        assert "corrupt recap" not in prompt
+    else:
+        assert (
+            "the channel recap could not be read" in prompt
+            and "corrupt recap" in prompt
+        )
+        assert "The marina is open." in prompt

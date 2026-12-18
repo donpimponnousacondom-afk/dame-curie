@@ -38,8 +38,8 @@ import numpy as np
 
 from context_budget import rank_shared_facts
 from conversation_memory import (
-    MAX_SUMMARY_HOURS, Note, Post, Room, SourceAllowed, SummaryError, batches,
-    pending_posts, verified_notes, verify_sources,
+    MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, Note, Post, Recap, Room, SourceAllowed, SummaryError,
+    batches, pending_posts, recap_input, verified_summary, verify_sources,
 )
 
 logger = logging.getLogger(__name__)
@@ -1045,6 +1045,26 @@ class RAGMemoryManager:
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS summary_evidence ("
             "message_id TEXT NOT NULL, note_id TEXT NOT NULL, PRIMARY KEY(message_id, note_id))"
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS channel_recaps ("
+            "id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, "
+            "timestamp TEXT NOT NULL, last_id TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_channel_recaps "
+            "ON channel_recaps(guild_id, channel_id, timestamp DESC)"
+        )
+        self._db.execute(
+            "CREATE TRIGGER IF NOT EXISTS clear_recap_evidence AFTER DELETE ON channel_recaps BEGIN "
+            "DELETE FROM summary_evidence WHERE note_id=OLD.id; END"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_summary_note ON summary_evidence(note_id)"
+        )
+        self._db.execute(
+            "CREATE TRIGGER IF NOT EXISTS expire_changed_recap AFTER DELETE ON summary_evidence BEGIN "
+            "DELETE FROM channel_recaps WHERE id=OLD.note_id; END"
         )
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS summary_window (id INTEGER PRIMARY KEY, last_full TEXT NOT NULL)"
@@ -2947,6 +2967,25 @@ class RAGMemoryManager:
             (message_id, channel_id, parent_id, time.time()),
         )
 
+    def get_channel_recap(self, guild: str, channel: str) -> list[Recap]:
+        """Read the rolling transcript for this room, in time order and with current eligibility."""
+        if not guild or not channel:
+            return []
+        rows = self._db.execute(
+            "SELECT id, timestamp, content, sources FROM channel_recaps "
+            "WHERE guild_id=? AND channel_id=? ORDER BY timestamp, length(last_id), last_id, rowid",
+            (guild, channel),
+        )
+        result = []
+        for mid, when, content, raw in rows:
+            sources = tuple((post, author) for post, author in json.loads(raw))
+            if self._summary_input_allowed and not all(
+                self._summary_input_allowed(guild, channel, author, post) for post, author in sources
+            ):
+                continue
+            result.append(Recap(mid, when, content, sources))
+        return result
+
     async def summarize_recent_to_ltm(
         self, hours: int = 24, max_facts: int = 20, *, min_posts: int = 1,
         on_error: Callable[[SummaryError], None] | None = None,
@@ -2990,15 +3029,23 @@ class RAGMemoryManager:
                         raise RuntimeError("no conversation summarizer is configured")
                     batch, transcript = item
                     verify_sources(self._db, guild, channel, batch, self._summary_input_allowed)
-                    response = await self._ltm_summarizer_fn(transcript, max_facts=max_facts)
-                    notes = verified_notes(response, batch, max_facts)
-                    saved = self._commit_summary(guild, channel, batch, notes)
+                    first = batch[0]
+                    earlier = [
+                        point for point in self.get_channel_recap(guild, channel)
+                        if (point.time, len(point.sources[-1][0]), point.sources[-1][0])
+                        < (first.timestamp, len(first.id), first.id)
+                    ]
+                    response = await self._ltm_summarizer_fn(
+                        recap_input(transcript, earlier), max_facts=max_facts
+                    )
+                    notes, recap = verified_summary(response, batch, max_facts, earlier)
+                    saved = self._commit_summary(guild, channel, batch, notes, recap, earlier)
                     for mid, content in saved:
                         self._spawn(self._embed_and_store(mid, content))
                     added += len(saved)
                     logger.info(
-                        "Conversation summary channel=%s posts=%d new_facts=%d",
-                        channel, len(batch), len(saved),
+                        "Conversation summary channel=%s posts=%d new_facts=%d recap_points=%d",
+                        channel, len(batch), len(saved), len(recap),
                     )
                     room.added += len(saved)
                     work.append(room)
@@ -3018,13 +3065,44 @@ class RAGMemoryManager:
             return added
 
     def _commit_summary(
-        self, guild: str, channel: str, batch: list[Post], notes: list[Note]
+        self, guild: str, channel: str, batch: list[Post],
+        notes: list[Note], recap: list[Note], earlier: list[Recap],
     ) -> list[tuple[str, str]]:
         """Verify the source snapshot and commit its notes and receipts together."""
         saved = []
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             verify_sources(self._db, guild, channel, batch, self._summary_input_allowed)
+            current = self.get_channel_recap(guild, channel)
+            if any(point not in current for point in earlier):
+                raise ValueError(f"the earlier recap of channel {channel} changed during summarization")
+            dependencies = {item.id: item.sources for item in earlier}
+            for point in recap:
+                # An abbreviated correction can inherit the subject of an older point.
+                sources = dict.fromkeys(source for key in point.replaces for source in dependencies[key])
+                sources.update(dict.fromkeys((post.id, post.author_id) for post in point.sources))
+                self._db.executemany(
+                    "DELETE FROM channel_recaps WHERE guild_id=? AND channel_id=? AND id=?",
+                    [(guild, channel, mid) for mid in point.replaces],
+                )
+                mid = uuid.uuid4().hex
+                self._db.execute(
+                    "INSERT INTO channel_recaps (id, guild_id, channel_id, timestamp, last_id, content, sources) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (mid, guild, channel, point.sources[-1].timestamp, point.sources[-1].id,
+                     point.summary, json.dumps(list(sources))),
+                )
+                self._db.executemany(
+                    "INSERT INTO summary_evidence (message_id, note_id) VALUES (?,?)",
+                    [(post_id, mid) for post_id, _ in sources],
+                )
+            if recap:
+                self._db.execute(
+                    "DELETE FROM channel_recaps WHERE id IN (SELECT id FROM channel_recaps "
+                    "WHERE guild_id=? AND channel_id=? ORDER BY timestamp DESC, length(last_id) DESC, "
+                    "last_id DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                    (guild, channel, MAX_RECAP_POINTS),
+                )
             for note in notes:
                 content_hash = hashlib.sha256(_strip_for_embedding(note.summary).encode()).hexdigest()
                 mid = uuid.uuid4().hex

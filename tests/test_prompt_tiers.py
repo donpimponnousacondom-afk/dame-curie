@@ -24,6 +24,7 @@ class _Memory:
         self.entity = entity
         self.facts = list(facts)
         self.ltm = list(ltm)
+        self.get_channel_recap = Mock(return_value=[])
         self.profile_calls = []
 
     async def get_channel_memory(self, channel_id):

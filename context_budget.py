@@ -254,9 +254,11 @@ class Transcript(str):
     FRESH_CHARS = 2500
     OLDER_CHARS = 600
     TOOL_NOTE_CHARS = 256
+    RECENT_LABEL = "\nRecent messages:\n"
 
     rows: tuple[tuple[bool, str], ...]
     block: int
+    recap: str
 
     @staticmethod
     def tool_note(row: dict, replies: set[str]) -> str | None:
@@ -282,12 +284,15 @@ class Transcript(str):
         return f"{name}: {result}"
 
     @classmethod
-    def render(cls, rows: list[tuple[bool, str]], block: int) -> Transcript:
+    def render(cls, rows: list[tuple[bool, str]], block: int, recap: str = "") -> Transcript:
         """Each row contains its tool flag and its complete labelled text."""
         body = "\n".join(text for _, text in rows)
+        if recap:
+            body = recap + cls.RECENT_LABEL + body
         history = cls(f"<previous_conversation>\n{body}\n</previous_conversation>")
         history.rows = tuple(rows)
         history.block = block
+        history.recap = recap
         return history
 
     def fit(self, budget: int) -> Transcript:
@@ -295,6 +300,8 @@ class Transcript(str):
         used = len(self)
         if used <= budget:
             return self
+        if self.recap:
+            return Transcript.render(list(self.rows), self.block).fit(budget)
         kept = []
         for is_tool, text in self.rows:
             if is_tool and used > budget:

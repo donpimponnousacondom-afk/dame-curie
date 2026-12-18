@@ -326,7 +326,7 @@ from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
 from provider_settings import PROVIDER_FIELDS
-from conversation_memory import BATCH_POSTS, SummaryError, summary_prompt
+from conversation_memory import BATCH_POSTS, MAX_RECAP_CHARS, SummaryError, summary_prompt
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
     FAILURE_NOTICE_HEADER,
@@ -14950,6 +14950,7 @@ class DameCurieBot(commands.Bot):
             schema_chars,
         )
         history = None
+        whole_posts: set[str] = set()
         if chat_indices or tool_indices:
             # Move the preview boundary by whole blocks for a stable prefix.
             older = max(0, len(chat_indices) - Transcript.FRESH_MESSAGES) // history_block * history_block
@@ -15020,7 +15021,10 @@ class DameCurieBot(commands.Bot):
                     " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
                 )
                 limit = Transcript.FRESH_CHARS if index in fresh else Transcript.OLDER_CHARS
-                content_str = DameCurieBot._trim_middle(_stored_chat_text(msg), limit)
+                full_text = _stored_chat_text(msg)
+                content_str = DameCurieBot._trim_middle(full_text, limit)
+                if content_str == full_text and msg.get("message_id"):
+                    whole_posts.add(str(msg["message_id"]))
                 # User lines get a 'Name(id) {notes}:' prefix so the model
                 # knows who is speaking. Your own lines get your text, then
                 # the reply note in braces: in a busy channel it shows which
@@ -15053,6 +15057,7 @@ class DameCurieBot(commands.Bot):
                 _, line = history.rows[0]
                 limit = history_limit - (len(history) - len(line))
                 history = Transcript.render([(False, DameCurieBot._trim_middle(line, limit))], history.block)
+                whole_posts.clear()
             kept = sum(not is_tool for is_tool, _ in history.rows)
             chat = chat[len(chat) - kept:]
             if len(history.rows) != len(history_rows):
@@ -15132,6 +15137,34 @@ class DameCurieBot(commands.Bot):
                 fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
                 ltm_cap = max(0, min(fact_limit, 100))
                 in_prompt = reply_ids | {str(r["message_id"]) for r in chat if r.get("message_id")}
+                if count and history and message.guild and ltm_cap:
+                    try:
+                        points = self.memory.get_channel_recap(server_id, channel_id)
+                    except (ValueError, TypeError, RuntimeError, sqlite3.Error, OSError) as exc:
+                        cause = describe_failure(exc)
+                        logger.error("Reading the channel recap failed: %s", cause)
+                        memory_gaps.append(f"the channel recap could not be read ({cause})")
+                        points = []
+                    heading = "Earlier in this channel (partial recap, oldest first). Later messages take priority.\n"
+                    available = min(
+                        MAX_RECAP_CHARS, ctx_plan.budget_for("ltm") // 3, history_limit - len(history)
+                    ) - len(heading) - len(Transcript.RECENT_LABEL)
+                    earlier = []
+                    for point in reversed(points):
+                        if all(mid in whole_posts and mid in in_prompt for mid, _ in point.sources) or point.text in shown_facts:
+                            continue
+                        stamp = _format_context_timestamp(point.time, relative=False)
+                        line = f"- [{stamp}] {point.text}"
+                        if len(line) > available:
+                            break
+                        earlier.append(line)
+                        available -= len(line) + 1
+                        shown_facts.add(point.text)
+                    if earlier:
+                        section = heading + "\n".join(reversed(earlier))
+                        history = Transcript.render(list(history.rows), history.block, section)
+                        ctx_plan.note_usage("ltm", len(section) + len(Transcript.RECENT_LABEL), items=len(earlier))
+                    _mark("channel_recap")
                 if semantic:
                     # Rank a wider pool on warm turns. The final cap still applies.
                     candidates = WARM_CANDIDATES if warm_recall else 8
@@ -15238,7 +15271,7 @@ class DameCurieBot(commands.Bot):
                     # sees both: the curated truths and the live context.
                     if rag_context and ltm_cap:
                         # Leave space for the original conversation, including corrections.
-                        allowance = ctx_plan.budget_for("ltm") + ctx_spare
+                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
                         if rag_recent:
                             allowance //= 2
                         rag_lines = list(dict.fromkeys(f"- {str(r['content']).strip()}" for r in rag_context))
@@ -15257,8 +15290,8 @@ class DameCurieBot(commands.Bot):
                             dynamic_parts.append(f"{title}:\n{body}")
                             ctx_plan.note_usage(
                                 "ltm",
-                                len(body),
-                                items=len(rag_lines),
+                                ctx_plan.tiers["ltm"].used + len(body),
+                                items=ctx_plan.tiers["ltm"].items + len(rag_lines),
                                 dropped=rag_dropped,
                             )
                     if rag_recent:
