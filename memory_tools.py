@@ -125,7 +125,7 @@ class ManageNoteTool(Tool):
             return (
                 f"Retired global note {current}. It stays in the revision history only."
             )
-        return f"{result}. Active global note_id={current}. Use search_notes to verify the wording."
+        return f"{result}. Active global note_id={current}: {' '.join(content.split())}"
 
 
 class SearchNotesTool(Tool):

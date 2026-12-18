@@ -25,13 +25,21 @@ def journal(tmp_path: Path) -> Iterator[RAGMemoryManager]:
     manager._db.close()
 
 
-@pytest.mark.parametrize("lines", [[2], [1, 2]])
+@pytest.mark.parametrize(
+    ("lines", "question", "quote"),
+    [
+        ([2], "Can you read another channel?", "only reach this room"),
+        ([1, 2], "Can you read another channel?", "only reach this room"),
+        ([1, 2], "Can your search only reach this room?", "only reach this room"),
+        ([1, 2], "Can you read another channel?", "read another channel"),
+    ],
+)
 def test_previous_answer_is_held_even_if_the_question_is_cited(
-    journal: RAGMemoryManager, lines: list[int]
+    journal: RAGMemoryManager, lines: list[int], question: str, quote: str
 ) -> None:
     """One unsupported claim cannot block a verified fact or a temporary recap."""
     for mid, author, text in (
-        ("101", "31", "Can you read another channel?"),
+        ("101", "31", question),
         ("102", "1", "My search tools only reach this room."),
         ("103", "31", "I chose Oregano for my boat."),
         ("104", "7", "My teammates call me Caterpillar."),
@@ -52,7 +60,7 @@ def test_previous_answer_is_held_even_if_the_question_is_cited(
     suspect = {
         "summary": "Search only reaches this room.",
         "sources": lines,
-        "quote": "only reach this room",
+        "quote": quote,
     }
     recap = {**suspect, "summary": "Curie said her search only reaches this room."}
     other = {
@@ -136,7 +144,7 @@ def test_tool_history_labels_snapshots_without_editing_current_results() -> None
     """A later correction can make a previous search result stale."""
     from context_budget import Transcript
 
-    for tool in ("search_notes", "search_messages"):
+    for tool in ("search_notes", "search_messages", "manage_note"):
         record = {"tool_name": tool, "tool_result": f"Tool {tool}: prior wording"}
         assert (
             Transcript.tool_note(record, set())
@@ -180,3 +188,11 @@ def test_a_later_unrelated_reply_cannot_revive_retired_evidence(
     journal._ltm_summarizer_fn = AsyncMock(return_value=RESPONSE)
     assert asyncio.run(journal.summarize_recent_to_ltm()) == 1
     assert journal.find_global_notes("Oregano")[0]["id"] != old
+
+
+def test_summary_needs_the_bot_identity_before_generation() -> None:
+    """An early request cannot omit the evidence rules for her own replies."""
+    from conversation_memory import summary_prompt
+
+    with pytest.raises(RuntimeError, match="Discord identity"):
+        summary_prompt("speech", 1, "")

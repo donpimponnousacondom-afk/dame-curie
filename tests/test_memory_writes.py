@@ -47,7 +47,7 @@ def test_search_edit_retire_and_restart(admin: SimpleNamespace, tmp_path: Path) 
     content = "Hazel named her boat Clover."
     result = change(admin, action="replace", note_id=old, content=content)
     current = admin.memory.find_global_notes("Clover")[0]["id"]
-    assert current != old and f"note_id={current}" in result
+    assert current != old and f"note_id={current}" in result and content in result
     assert not admin.memory.find_global_notes("Oregano")
     assert change(admin, action="retire", note_id=old).startswith("Error")
     db = admin.memory._db
@@ -220,3 +220,15 @@ def test_change_updates_literal_and_semantic_results(
         assert not memory.find_global_notes("Clover")
 
     asyncio.run(check())
+
+
+def test_other_scope_conflict_keeps_previous_note(admin: SimpleNamespace) -> None:
+    """The unique key can belong to a legacy row outside the global archive."""
+    old = admin.memory.get_long_term_memory()[0]
+    content = "A different scope owns this one."
+    hidden = asyncio.run(admin.memory.add_long_term_memory(content))
+    admin.memory._db.execute("UPDATE vectors SET scope='user:31' WHERE id=?", (hidden,))
+    result = change(admin, action="replace", note_id=old["id"], content=content)
+    assert result.startswith("Error") and "outside the global archive" in result
+    assert hidden not in result
+    assert admin.memory.find_global_notes("Oregano")[0]["id"] == old["id"]

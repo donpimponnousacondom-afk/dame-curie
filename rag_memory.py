@@ -2204,11 +2204,15 @@ class RAGMemoryManager:
         """Reuse matching evidence without changing its date. Create a fresh ID for new wording."""
         key = self._fact_hash(text)
         existing = self._db.execute(
-            "SELECT id FROM vectors WHERE kind='ltm' AND scope='global' AND channel_id='' "
-            "AND guild_id='' AND content_hash=? AND content=?", (key, text),
+            "SELECT id,scope,guild_id,content FROM vectors WHERE kind='ltm' AND channel_id='' "
+            "AND content_hash=?", (key,),
         ).fetchone()
         if existing:
-            return existing[0], False
+            if existing["scope"] != "global" or existing["guild_id"]:
+                raise ValueError("the same note key exists outside the global archive")
+            if existing["content"] != text:
+                raise ValueError("the note key conflicts with different global wording")
+            return existing["id"], False
         mid = uuid.uuid4().hex
         meta = {"source": "manage_note", "change": record}
         if previous:
@@ -3101,7 +3105,7 @@ class RAGMemoryManager:
                 "AND json_extract(metadata,'$.source_channel_id')=? GROUP BY 1", (completed, guild, channel),
             ))
             if counts.get("self"):
-                text += f" Archived without promotion: {counts['self']} supported only by your own replies."
+                text += f" Archived without promotion: {counts['self']} that cite your own replies."
             if counts.get("retired"):
                 text += f" Kept out of active notes: {counts['retired']} repeats of retired wording."
         elif covered:

@@ -184,7 +184,7 @@ def test_summary_payload_at_the_http_boundary(
     assert '"recap"' in system["content"] and "replaces" in system["content"]
     assert "A correction to a durable fact goes in facts" in system["content"]
     assert "Your Discord author_id is 99" in system["content"]
-    assert "Never use your own replies alone" in system["content"]
+    assert "Do not quote your own replies" in system["content"]
     assert transcript["role"] == "user" and "The lake is beautiful today." in transcript["content"]
     assert payload == {"model": "model", "messages": [system, transcript], **settings}
     bot._release_ai_slot.assert_awaited_once()
