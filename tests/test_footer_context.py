@@ -3,6 +3,7 @@ from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from error_reporting import FailureNotices
+from test_prompt_tiers import PromptRows
 
 import pytest
 
@@ -10,7 +11,7 @@ from bot import DameCurieBot, ToolCircuitBreaker
 import response_observability as observability
 
 
-class Memory:
+class Memory(PromptRows):
     def __init__(self, rows):
         self.rows = rows
 

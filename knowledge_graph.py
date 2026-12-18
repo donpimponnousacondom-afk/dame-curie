@@ -114,6 +114,7 @@ STOP_NAMES = frozenset(
     }
 )
 MAX_PROMPT_EDGES = 18
+MAX_ANCHORS = 12
 MAX_CHAT_TRIPLES = 12
 MAX_SITE_FILES = 16
 
@@ -262,6 +263,9 @@ class KnowledgeGraph:
         )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_graph_nodes_name ON graph_nodes(name)"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_graph_name_folded ON graph_nodes(lower(name))"
         )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_graph_edges_dst ON graph_edges(dst)"
@@ -521,12 +525,17 @@ class KnowledgeGraph:
         if user_id:
             add(f"user:{user_id}")
         text = str(query or "")
+        tested: set[str] = set()
         for match in SLUG_IN_TEXT_RE.finditer(text.lower()):
+            if len(ids) == MAX_ANCHORS:
+                return ids
             token = match.group(1)
-            if token in STOP_NAMES:
+            if token in STOP_NAMES or token in tested:
                 continue
+            tested.add(token)
+            # Preserve the old first match when an ID and a display name match different nodes.
             row = self._db.execute(
-                "SELECT id FROM graph_nodes WHERE id=? OR lower(name)=? LIMIT 1",
+                "SELECT id FROM graph_nodes WHERE id=? OR lower(name)=? ORDER BY rowid LIMIT 1",
                 (f"site:{token}", token),
             ).fetchone()
             if row:
@@ -540,7 +549,7 @@ class KnowledgeGraph:
                     add(str(row["id"]))
         # Longer unique names (display names, titles) via substring, bounded.
         tokens = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9_\-]{2,}", text) if t.lower() not in STOP_NAMES]
-        for token in tokens[:8]:
+        for token in dict.fromkeys(tokens[:8]):
             safe_token = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             rows = self._db.execute(
                 "SELECT id FROM graph_nodes WHERE name LIKE ? ESCAPE '\\' LIMIT 3",
@@ -548,7 +557,7 @@ class KnowledgeGraph:
             ).fetchall()
             for row in rows:
                 add(str(row["id"]))
-        return ids[:12]
+        return ids[:MAX_ANCHORS]
 
     def neighbors(self, node_ids: list[str], *, hops: int = 2, limit: int = 40) -> list[tuple[str, str, str, str, str]]:
         """Return ``(src_id, src_name, rel, dst_id, dst_name)`` within ``hops``."""

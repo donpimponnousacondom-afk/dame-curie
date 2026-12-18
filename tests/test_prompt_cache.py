@@ -12,6 +12,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from error_reporting import FailureNotices
+from test_prompt_tiers import PromptRows
 
 from bot import DameCurieBot, ToolCircuitBreaker, _format_context_timestamp
 from bot_tools import MoreToolsTool
@@ -20,7 +21,7 @@ from test_providers import FakeResponse, FakeSequenceSession
 from tool_schemas import CORE_TOOL_NAMES, trim_tool_tail
 
 
-class FakeMemory:
+class FakeMemory(PromptRows):
     def __init__(self, messages=None):
         self.messages = list(messages or [])
 
