@@ -302,3 +302,73 @@ def test_page_both_collections_by_source_date(bot: SimpleNamespace) -> None:
         assert ("offset=" in result) == (index < 2)
     result = asyncio.run(search.execute(_message(), query="Hazel", before="2000-03-03"))
     assert "blue" in result and "orange" not in result and "booked" not in result
+
+
+@pytest.mark.parametrize("configured", [0, -1, "0"])
+def test_shared_search_follows_prompt_limits(
+    bot: SimpleNamespace, configured: int | str
+) -> None:
+    """The prompt clamps the count. Only the switch disables the shared collection."""
+    bot._control["cross_context_max_items"] = configured
+    cid = asyncio.run(bot.memory.add_shared_context({"content": "Boat Hazel"}))
+    report = asyncio.run(SearchNotesTool(bot).execute(_message(), query="Boat"))
+    assert f"note_id=shared:{cid}" in report
+    assert "Retired" in change(bot, action="retire", note_id=f"shared:{cid}")
+
+
+def test_replace_conflict_keeps_both_originals(bot: SimpleNamespace) -> None:
+    """An existing administrator note can have an older content key."""
+    memory = bot.memory
+    target = asyncio.run(memory.add_shared_context({"content": "Maple"}))
+    other = asyncio.run(
+        memory.add_shared_context({"content": "Gorse", "source_kind": "admin"})
+    )
+    memory._db.execute("UPDATE vectors SET content_hash='legacy' WHERE id=?", (other,))
+    before = asyncio.run(memory.list_shared_context())
+    result = change(bot, action="replace", note_id=f"shared:{target}", content="Gorse")
+    assert result.startswith("Error") and "already exists" in result
+    assert asyncio.run(memory.list_shared_context()) == before
+    assert (
+        memory._db.execute("SELECT COUNT(*) FROM shared_note_revisions").fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.parametrize("action", ["retire", "replace"])
+def test_watcher_cannot_restore_the_same_evidence(
+    bot: SimpleNamespace, action: str
+) -> None:
+    """A later post can confirm the fact. Reprocessing the original cannot."""
+    entry = {
+        "scope": "user:456",
+        "source_user_id": "456",
+        "source_message_id": "4563",
+        "source_kind": "guild",
+        "content": "Hazel owns the Oregano.",
+    }
+    memory = bot.memory
+    original = asyncio.run(memory.add_shared_context(entry))
+    text = "Hazel owns the Clover." if action == "replace" else ""
+    assert not change(
+        bot, action=action, note_id=f"shared:{original}", content=text
+    ).startswith("Error")
+    with pytest.raises(ValueError, match="retired"):
+        asyncio.run(memory.add_shared_context(entry))
+    assert all(
+        row["content"] != entry["content"]
+        for row in asyncio.run(memory.list_shared_context())
+    )
+    next_id = asyncio.run(
+        memory.add_shared_context(entry | {"source_message_id": "4564"})
+    )
+    assert next_id and next_id != original
+
+
+def test_save_with_shared_id_explains_the_argument(bot: SimpleNamespace) -> None:
+    """An administrator needs the correct action, not different permissions."""
+    cid = asyncio.run(bot.memory.add_shared_context({"content": "Boat Hazel"}))
+    result = change(bot, action="save", content="Boat Oak", note_id=f"shared:{cid}")
+    assert result.startswith("Error") and "only for replace or retire" in result
+    assert "only an administrator" not in result
+    assert not bot.memory.find_global_notes("Boat Oak")
+    assert asyncio.run(bot.memory.list_shared_context())[0]["id"] == cid

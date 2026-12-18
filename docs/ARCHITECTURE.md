@@ -89,7 +89,7 @@ A profile copy uses the embedding from the copy and the current shared note for 
 
 Administrators also get a note ID when `manage_note` is available. Save creates a global note. To correct or retire an existing note, use its full ID. The tool checks access again inside the transaction. A global replacement gets a new ID or reuses identical active wording. Older sources cannot restore the same retired global wording through compaction.
 
-Shared IDs start with `shared:`. Replacements get fresh IDs and keep the original scope, visibility, importance, tags and expiry. The corrected text carries the administrator label. The old wording and its evidence stay in `shared_note_revisions` outside the search index. Each change records the permission actor, message ID and time. A retired ID cannot change the active note. The tools do not change another speaker's profile or other matching notes.
+Shared IDs start with `shared:`. Replacements get fresh IDs and keep the original scope, visibility, importance, tags and expiry. The corrected text carries the administrator label. The old wording and its evidence stay in `shared_note_revisions` outside the search index. Each change records the permission actor, message ID and time. A retired ID cannot change the active note. A retry from the same source cannot restore retired wording in that scope. A new post can confirm it again. The tools do not change another speaker's profile or other matching notes.
 
 A global note is separate from the room recap, the profile and Discord history. The current turn gets the full tool result. Future prompts keep receipts for older memory and history lookups. They preserve errors and omit stale copies of the results.
 

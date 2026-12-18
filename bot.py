@@ -356,7 +356,6 @@ from operator_commands import (  # noqa: E402
 )
 from prompt_storage import PromptStorageError, get_prompt_store  # noqa: E402
 from context_budget import (  # noqa: E402
-    DEFAULT_PASSIVE_FACTS,
     MENTION_POSTS,
     RECALLED_CHARS,
     RECALLED_POSTS,
@@ -411,7 +410,7 @@ from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E4
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool, _history_error, transcript_disabled_reason  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
-from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool, watcher_status  # noqa: E402 - load after the voice patch
+from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool, note_limits, watcher_status  # noqa: E402 - load after the voice patch
 from note_recall import SHARED_SCOPE_LABELS, NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
@@ -15099,8 +15098,7 @@ class DameCurieBot(commands.Bot):
         shortened = []
         echoes = 0
         eligible_points = None
-        fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
-        ltm_cap = max(0, min(fact_limit, 100))
+        ltm_cap, shared_limit = note_limits(self._control)
         if not message.guild:
             compaction = "DMs are outside server compaction."
         elif short_turn:
@@ -15792,9 +15790,7 @@ class DameCurieBot(commands.Bot):
             # The warm vector serves only the memory sections above. Later
             # searches in this turn (tools) embed their own text.
             QUERY_VECTOR_OVERRIDE.reset(warm_recall[1])
-        if self._control.get(
-            "cross_context_enabled", True
-        ) and not self._is_short_live_turn(message, user_message):
+        if shared_limit and not short_turn:
             try:
                 facts = await self.memory.get_relevant_shared_context(
                     user_id=str(message.author.id),
@@ -15805,16 +15801,7 @@ class DameCurieBot(commands.Bot):
                     shown_facts=shown_facts,
                     is_dm=isinstance(message.channel, discord.DMChannel),
                     is_admin=self._is_admin(message.author.id),
-                    max_items=max(
-                        1,
-                        min(
-                            _safe_int(
-                                self._control.get("cross_context_max_items", 10) or 10,
-                                10,
-                            ),
-                            50,
-                        ),
-                    ),
+                    max_items=shared_limit,
                 )
                 _mark("shared_context")
                 if facts:

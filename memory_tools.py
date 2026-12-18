@@ -112,13 +112,13 @@ def _note_scope(message: Message, admin: bool) -> SharedScope:
     )
 
 
-def _note_limits(control: dict) -> tuple[int, int]:
+def note_limits(control: dict) -> tuple[int, int]:
     """A disabled collection cannot supply either lookup results or edit targets."""
     global_limit = _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
-    shared_limit = _safe_int(control.get("cross_context_max_items"), 10)
+    shared_limit = _safe_int(control.get("cross_context_max_items", 10) or 10, 10)
     return (
-        max(0, global_limit) if control.get("long_term_memory_enabled", True) else 0,
-        max(0, shared_limit) if control.get("cross_context_enabled", True) else 0,
+        max(0, min(global_limit, 100)) if control.get("long_term_memory_enabled", True) else 0,
+        max(1, min(shared_limit, 50)) if control.get("cross_context_enabled", True) else 0,
     )
 
 
@@ -146,7 +146,7 @@ class ManageNoteTool(Tool):
             return "Error: only an administrator can change notes"
         if kwargs:
             return f"Error: unknown note arguments {', '.join(sorted(kwargs))}. No note changed."
-        global_limit, shared_limit = _note_limits(self.bot._control)
+        global_limit, shared_limit = note_limits(self.bot._control)
         shared = isinstance(note_id, str) and note_id.startswith("shared:")
         if shared and not shared_limit:
             return "Error: shared note recall is off"
@@ -195,7 +195,7 @@ class SearchNotesTool(Tool):
     ) -> str:
         """Keep pages within the configured fact count. Exclude source channel IDs and internal metadata."""
         control = self.bot._control
-        global_limit, shared_limit = _note_limits(control)
+        global_limit, shared_limit = note_limits(control)
         if not global_limit and not shared_limit:
             return "Global and shared note lookup is off."
         if kwargs:

@@ -1263,6 +1263,9 @@ class RAGMemoryManager:
             "metadata TEXT, timestamp TEXT NOT NULL, superseded_by TEXT NOT NULL, retirement TEXT NOT NULL)"
         )
         self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shared_revision ON shared_note_revisions(scope, content)"
+        )
+        self._db.execute(
             "CREATE TABLE IF NOT EXISTS summary_inputs ("
             "message_id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
         )
@@ -3070,6 +3073,13 @@ class RAGMemoryManager:
         importance = int(entry.get("importance") or 5)
         ts = str(entry.get("timestamp") or _utcnow_iso())
         meta = {k: v for k, v in entry.items() if k not in ("id", "content", "scope", "importance", "timestamp")}
+        source_id = meta.get("source_message_id")
+        if source_id and self._db.execute(
+            "SELECT 1 FROM shared_note_revisions WHERE scope=? AND content=? "
+            "AND json_extract(metadata,'$.source_message_id')=? LIMIT 1",
+            (scope, content, source_id),
+        ).fetchone():
+            raise ValueError("this note was retired by an administrator for the same source message")
         key = self._shared_hash(content, scope, meta)
         legacy = hashlib.sha256(_strip_for_embedding(content).encode()).hexdigest()
         rows = self._db.execute(
@@ -3139,6 +3149,18 @@ class RAGMemoryManager:
             )
             return True
 
+    def _shared_edit_key(self, context_id: str, content: str, scope: str, meta: dict) -> str:
+        """Check older identity keys too. They can differ even when the effective identity matches."""
+        key = self._shared_hash(content, scope, meta)
+        conflict = self._db.execute(
+            "SELECT metadata FROM vectors WHERE kind='shared_context' AND channel_id='' AND id!=? "
+            "AND scope=? AND content=?",
+            (str(context_id), scope, content),
+        )
+        if any(self._shared_hash(content, scope, json.loads(raw or "{}")) == key for (raw,) in conflict):
+            raise ValueError("A fact already exists with that scope and visibility. Both facts are unchanged.")
+        return key
+
     async def update_shared_context(self, context_id: str, updates: dict) -> bool:
         """Apply all changes to one snapshot and keep its identity in sync."""
         metadata_fields = {"visibility", "tags", "expires_at"}
@@ -3157,14 +3179,7 @@ class RAGMemoryManager:
         if content != previous["content"]:
             meta.pop("source_message_id", None)
             meta.pop("source_timestamp", None)
-        key = self._shared_hash(content, scope, meta)
-        conflict = self._db.execute(
-            "SELECT metadata FROM vectors WHERE kind='shared_context' AND channel_id='' AND id!=? "
-            "AND scope=? AND content=?",
-            (str(context_id), scope, content),
-        )
-        if any(self._shared_hash(content, scope, json.loads(raw or "{}")) == key for (raw,) in conflict):
-            raise ValueError("A fact already exists with that scope and visibility. Both facts are unchanged.")
+        key = self._shared_edit_key(str(context_id), content, scope, meta)
         self._db.execute(
             "UPDATE vectors SET content=?, scope=?, importance=?, metadata=?, content_hash=?, "
             "embedding=CASE WHEN content=? THEN embedding ELSE NULL END WHERE id=? AND kind='shared_context'",
@@ -3253,8 +3268,10 @@ class RAGMemoryManager:
         self, action: str, *, note_id: str, content: str, access: SharedScope, message_id: str,
     ) -> tuple[str, str]:
         """Replace or retire one visible note. The archive stays outside all vector searches."""
-        if not access.is_admin or action not in ("replace", "retire"):
+        if not access.is_admin:
             raise ValueError("only an administrator can replace or retire a shared note")
+        if action == "save":
+            raise ValueError("save takes no ID. Use a shared note_id only for replace or retire")
         text = self._note_text(action, note_id, content)
         now = _utcnow_iso()
         record = {"actor_id": access.user, "message_id": message_id, "action": action, "time": now}
@@ -3283,7 +3300,7 @@ class RAGMemoryManager:
             meta.pop("source_message_id", None)
             meta.pop("source_timestamp", None)
             meta.update(source_kind="admin", change=record, supersedes=[note_id])
-            key = self._shared_hash(text, row["scope"], meta)
+            key = self._shared_edit_key(note_id, text, row["scope"], meta)
             self._db.execute(
                 "UPDATE vectors SET id=?, content=?, metadata=?, content_hash=?, timestamp=?, created_at=?, "
                 "embedding=NULL, embedding_backend='' WHERE id=?",
