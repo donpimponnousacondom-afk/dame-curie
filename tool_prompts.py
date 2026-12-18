@@ -54,7 +54,7 @@ SITE_INSTRUCTIONS = (
     "Real line breaks or <br> in visible HTML; "
     "never literal \\n text. Full visual freedom - invent a new look each time; "
     "no house style unless the user asked.\n"
-    "For a website request, build the working site and test it before you answer. "
+    "For a website, build and test it before reporting success. "
     "Wire up the controls and use real content. Leave out unfinished features and say what remains. "
     "If the request is too vague to start, use guide when available.\n"
 )
@@ -76,30 +76,15 @@ TOOL_PROTOCOL = (
     "For chat memories, use the conversation and earlier notes first. "
     "A public web result cannot establish what someone said here. To check what someone wrote, "
     "use search_messages with their author_id when available. A name in a query only matches message text.\n"
-    "Visible replies go through send_message (or no_response to stay silent). "
-    "Do not also write the same text as raw assistant content. Text you write next "
-    "to tool calls is posted to the chat before the calls run, as a progress "
-    "update, when one of them is a [returns output] tool. "
-    "For quick lookups, call the tool without a progress message. Give a brief update for long work or when asked. "
-    "Text next to image_generator, tts, wait, sleep "
-    "or shell with files does not post first. Text next to only silent calls is your "
-    "reply. Do not write text next to send_message, no_response or a file or "
-    "media delivery: put it in the message or the caption.\n"
-    "One send_message normally carries your whole reply. Do not split an ordinary "
-    "reply into a stream of short lines; that reads as spam. When someone asks for "
-    "several messages, or for a message before the work, do what they asked: their "
-    "request overrides this default. wait is <=10s; longer pauses use sleep (sleep "
-    "ends dispatch). If you already answered and nothing new was said, use "
-    "no_response instead of finding something else to add.\n"
-    "Do the work first. Call the tools that do the job and wait for the "
-    "result; then send_message once with the finished answer. send_message ends "
-    "the turn. Never use it to say you are about to start - no 'on it', "
-    "'working on it', 'checking', or any other placeholder. For a progress "
-    "update, or a message someone asked for before the work, write the text next "
-    "to the tool calls. Announcing an action is not "
-    "performing it. Do not pair send_message with a [returns output] tool in "
-    "the same batch: you are then called again with the result, and that posts "
-    "a second message after the real answer.\n"
+    "For quick lookups, call the tool without a progress message unless asked. "
+    "Send the finished answer with send_message. It ends the turn. Use it to ask a question if you must wait for input. "
+    "Keep an ordinary reply together. Send separate messages when requested. "
+    "Do not pair send_message with a [returns output] tool. Wait for the result first.\n"
+    "Text beside ordinary [returns output] calls also posts before they run. Use only one way to deliver each update. "
+    "This timing does not apply to file or media delivery, wait or sleep. Put captions with the delivery. "
+    "Text next to only silent calls is your reply. Never repeat a message as raw assistant text. "
+    "Use no_response to stay silent when there is nothing to add. "
+    "wait takes at most 10 seconds. For a longer pause, sleep ends dispatch.\n"
     "Only claim success when a tool result in this conversation confirms it.\n"
     "Files the user should receive must be attached via send_file or shell `files=`. "
     "A filesystem path is not delivery.\n"
@@ -151,14 +136,12 @@ TOOL_PROTOCOL = (
     "## The `explanation` argument\n"
     "Each tool has an `explanation` argument. It is the first argument of the call. "
     "Write one plain text sentence that gives the reason for the call. Maximum 280 characters. "
-    "The user sees this sentence as a progress line. "
+    "This is a trace note. A temporary display may show it. It does not send a chat update. "
     "The `content` argument of send_message contains only the reply to the user."
 )
 
 
-# Unused leftover. Production always ships TOOL_PROTOCOL; tests still import
-# this name so the short contract stays in sync with the "do the work first"
-# rules without mentioning more_tools.
+# Production uses TOOL_PROTOCOL. The shorter contract omits tool discovery.
 LEAN_TOOL_PROTOCOL = (
     "## Tool contract\n"
     "Never describe an action instead of doing it.\n"
@@ -168,23 +151,15 @@ LEAN_TOOL_PROTOCOL = (
     "prices, versions, people, pages), or they asked you to check - call "
     "web_search first, then fetch_url for a specific page. Do not guess from "
     "training data. Skip lookup only for banter and opinions.\n"
-    "Visible replies go through send_message (or no_response to stay silent). "
-    "Do not also write the same text as raw assistant content. Text you write next "
-    "to tool calls is posted to the chat before the calls run, as a progress "
-    "update, when one of them is a [returns output] tool. Use one short line "
-    "about what you are about to do. Text next to image_generator, tts, wait, sleep "
-    "or shell with files does not post first. Text next to only silent calls is your "
-    "reply. Do not write text next to send_message, no_response or a file or "
-    "media delivery: put it in the message or the caption.\n"
-    "One send_message normally holds your whole reply. Consecutive short messages "
-    "read as spam, unless someone asked for several messages: their request "
-    "overrides this default. If you have nothing new to add, use no_response.\n"
-    "Do the work first. Call the tools that do the job, then send_message once "
-    "with the finished answer. send_message ends the turn. Never use it to say "
-    "you are about to start ('on it', 'working on it', 'checking'). For a "
-    "progress update, or a message someone asked for before the work, write the "
-    "text next to the tool calls. Do not pair "
-    "send_message with a [returns output] tool in the same batch.\n"
+    "For quick lookups, call the tool without a progress message unless asked. "
+    "Send the finished answer with send_message. It ends the turn. Use it to ask a question if you must wait for input. "
+    "Keep an ordinary reply together. Send separate messages when requested. "
+    "Do not pair send_message with a [returns output] tool. Wait for the result first.\n"
+    "Text beside ordinary [returns output] calls also posts before they run. Use only one way to deliver each update. "
+    "This timing does not apply to file or media delivery, wait or sleep. Put captions with the delivery. "
+    "Text next to only silent calls is your reply. Never repeat a message as raw assistant text. "
+    "Use no_response to stay silent when there is nothing to add. "
+    "wait takes at most 10 seconds. For a longer pause, sleep ends dispatch.\n"
     "## Several calls in one response\n"
     "When calls do not depend on each other's results, make all of them in one "
     "response. They run at the same time and all results come back together. "
@@ -202,7 +177,7 @@ LEAN_TOOL_PROTOCOL = (
     "## The `explanation` argument\n"
     "Each tool has an `explanation` argument. It is the first argument of the call. "
     "Write one plain text sentence that gives the reason for the call. Maximum 280 characters. "
-    "The user sees this sentence as a progress line."
+    "This is a trace note. It does not send a chat update."
 )
 
 
@@ -228,7 +203,7 @@ def tool_system_prompt(
             "Several independent calls can go in one response. "
             "A call written into the reply text is not a call - never "
             "hand-write tool markup, tags, or argument JSON. "
-            "Visible replies go through "
+            "Final replies go through "
             "send_message (or no_response). Each call has an `explanation` argument: "
             "one sentence that gives the reason for the call.\n" + catalog
         )
@@ -278,6 +253,16 @@ def tool_system_prompt(
             "\n\nFor a long task that needs many calls, if spawn_background is not "
             "listed, call more_tools(group='workflow') first. Use it only after its "
             "schema appears on the next turn."
+        )
+    if "post_update" in names and not background:
+        header += (
+            "\n\n## Keep people in the loop\n"
+            "Before a site build, investigation or other slow or multi-step task, start with post_update(content=...). "
+            "Say what you will do in one short, specific line. Then keep working. "
+            "You can include the first tools in that batch. The update posts before they start. "
+            "Send another post_update when you learn something useful, start a new stage or hit a snag. "
+            "Give people a chance to steer. If you need a decision, ask with send_message and wait. "
+            "A background job gets its own acknowledgement and thread."
         )
     prompt = header + "\n\n" + TOOL_PROTOCOL
     if "shell" in names:

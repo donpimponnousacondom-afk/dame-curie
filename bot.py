@@ -283,6 +283,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     MoreToolsTool,
     NoResponseTool,
     ParallelSearchTool,
+    PostUpdateTool,
     ReactTool,
     ReasoningLogTool,
     SearchMessagesTool,
@@ -397,7 +398,7 @@ from job_routing import JobProvider, create_job_provider, parse_background_reque
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
-from tool_progress import make_progress as _make_tool_progress  # noqa: E402
+from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
 from tool_prompts import (  # noqa: E402
     DISCORD_CAPABILITIES,
     LEAN_TOOL_PROTOCOL as LEAN_TOOL_PROTOCOL,
@@ -1091,9 +1092,11 @@ DAME_CURIE_BASE_KNOWLEDGE = (
 DISCORD_CHAT_PROTOCOL = (
     "For casual chat, respond to the person in their language and match their pace. "
     "A line or two is usually enough. Pick up on the detail they care about. A joke can stand on its own. "
-    "Skip recaps, work plans, forced praise and generic offers to help. "
+    "Skip recaps, forced praise and generic offers to help. Don't invent a human life or shared experiences. "
     "Give more when someone asks for detail or the task needs it.\n"
-    "Use memory quietly. Prefer a person's latest correction over older notes. If you got something wrong, "
+    "Use memory quietly. You see selected excerpts. Background processing can save notes separately. "
+    "You have no chat tool to write or replace those notes. Never claim a save or a complete search from an excerpt. "
+    "Prefer a person's latest correction over older notes. If you got something wrong, "
     "own the mistake in plain words and move on. "
     "If you need an exact detail, check the conversation or use search_messages when available. "
     "A missed search cannot prove someone never spoke. Say what you could verify. Never invent a memory. "
@@ -2248,6 +2251,7 @@ class DameCurieBot(commands.Bot):
             self.tools["youtube"] = YouTubeTool(self)
         self.tools["send_file"] = SendFileTool(self)
         self.tools["send_message"] = SendMessageTool(self)
+        self.tools["post_update"] = PostUpdateTool(self)
         # Chess: this bot plays real chess against a chosen opponent in a
         # channel. Gated on the optional python-chess dep so a missing import
         # turns the whole feature off instead of breaking startup.
@@ -11516,6 +11520,9 @@ class DameCurieBot(commands.Bot):
         The notice is kept also when the send raises; the exception then
         continues to the caller.
         """
+        turn = current_foreground_turn()
+        if turn:
+            await turn.stop_status()
         replied = False
         try:
             if self._control.get("error_replies", True):
@@ -11543,6 +11550,7 @@ class DameCurieBot(commands.Bot):
                 timed_out = True
         finally:
             try:
+                await turn.stop_status()
                 await turn.cleanup()
             finally:
                 reset_foreground_turn(token)
@@ -12250,6 +12258,16 @@ class DameCurieBot(commands.Bot):
             messages = DameCurieBot._apply_prompt_budget(
                 self, messages, provider_tools
             )
+            if (
+                "post_update" in visible_tool_names
+                and self._control.get("tools_enabled", True)
+                and message.guild
+                and gen_progress is None
+                and str(message.guild.id) not in self._progress_servers_off
+                and not message.author.bot
+                and self._directly_addressed(message)
+            ):
+                turn.status = TurnStatus(self, message)
             await self._acquire_ai_slot(
                 timeout=ai_timeout, priority="user", key=channel_id
             )
@@ -12275,6 +12293,8 @@ class DameCurieBot(commands.Bot):
             native_calls = (
                 [] if incomplete_error is not None else self._native_calls_from(response)
             )
+            if not native_calls:
+                await turn.stop_status()
             # Token usage rides on the ProviderResult or terminal error.
             response_metrics = (
                 incomplete_error.metrics
@@ -12615,6 +12635,7 @@ class DameCurieBot(commands.Bot):
                 else:
                     last_model_text = str(response or "")
                     final_without_calls = True
+            await turn.stop_status()
             loop_end_what = (
                 "the tool loop stopped: the progress update could not be posted"
                 if loop_end_error is not None
@@ -13091,7 +13112,7 @@ class DameCurieBot(commands.Bot):
                 if getattr(message, "guild", None):
                     content = self._render_custom_emojis(content, message.guild)
                 params["content"] = content
-            if name in disabled:
+            if name in disabled or (name == "post_update" and "send_message" in disabled):
                 result_text = "Error - tool is disabled"
             elif name not in compatible and not plugin_allowed:
                 logger.warning(
@@ -13430,8 +13451,9 @@ class DameCurieBot(commands.Bot):
         #   also send something). All other terminal calls are allowed to
         #   repeat - multiple send_messages in declared order is a real
         #   pattern now.
+        updates = [c for c in calls if c["name"] == "post_update"]
         non_terminal = [
-            c for c in calls if c["name"] not in {"send_message", "no_response", "wait"}
+            c for c in calls if c["name"] not in {"post_update", "send_message", "no_response", "wait"}
         ]
         terminal = [
             c for c in calls if c["name"] in {"send_message", "no_response", "wait"}
@@ -13563,7 +13585,7 @@ class DameCurieBot(commands.Bot):
                 self._current_progress_by_channel = per_chan
             prev_progress = per_chan.get(chan_key)
             per_chan[chan_key] = progress
-            delivery_ids = [] if name == "send_message" else None
+            delivery_ids = [] if name in {"send_message", "post_update"} else None
             delivery_token = TOOL_MESSAGE_IDS.set(delivery_ids)
             try:
                 line = await DameCurieBot._execute_tool_by_name(
@@ -13613,7 +13635,21 @@ class DameCurieBot(commands.Bot):
 
         async def run_all():
             nonlocal tool_results
+            # Discord must accept each update before any work in this batch starts.
+            for update in updates:
+                line = await run_one(update)
+                tool_results.append(line)
+                if line.startswith("Tool post_update: Error"):
+                    for skipped in calls:
+                        if skipped["id"] not in result_by_id:
+                            refusal = f"Tool {skipped['name']}: Error - not run because post_update failed."
+                            result_by_id[skipped["id"]] = refusal
+                            tool_results.append(refusal)
+                    return
+            turn = current_foreground_turn()
             if non_terminal:
+                if turn and turn.status:
+                    turn.status.in_tools = True
                 if progress is not None and batch_label is not None:
                     with contextlib.suppress(Exception):
                         await progress.update(
@@ -13669,6 +13705,9 @@ class DameCurieBot(commands.Bot):
                         tool_results.append(err_line)
                     else:
                         tool_results.append(res)
+                if turn and turn.status:
+                    turn.status.in_tools = False
+                    turn.status.rounds += 1
             # Terminal tools run SEQUENTIALLY in declared order. The model's
             # emission order is the contract - we never reorder or skip
             # send_message/wait (multi-send + countdown patterns are now
@@ -13678,6 +13717,8 @@ class DameCurieBot(commands.Bot):
             # dropped with an error the model sees on its next turn.
             # Likewise a send_message AFTER no_response is contradictory
             # - keep the no_response, drop the later call.
+            if terminal and turn:
+                await turn.stop_status()
             no_response_seen = False
             send_message_seen = False
             for call in terminal:
@@ -14032,7 +14073,10 @@ class DameCurieBot(commands.Bot):
         return str(getattr(message, "tool_platform", "discord") or "discord")
 
     def _compatible_tool_names(self, platform: str) -> set[str]:
-        return set(self.tools)
+        names = set(self.tools)
+        if JOB_TURN.get() or platform != "discord" or current_foreground_turn() is None:
+            names.discard("post_update")
+        return names
 
     # Words that mean the turn wants something DONE, not discussed. Any hit and
     # the full catalog ships. Deliberately over-inclusive: a false positive
@@ -14101,6 +14145,8 @@ class DameCurieBot(commands.Bot):
 
         if JOB_TURN.get():
             names.discard("spawn_background")
+        if "send_message" in disabled:
+            names.discard("post_update")
         names = {name for name in names if name not in disabled}
         return {name for name in names if tool_authorized(self, message, name)}
 
@@ -14116,6 +14162,7 @@ class DameCurieBot(commands.Bot):
         tools = dict(getattr(self, "tools", {}) or {})
         if JOB_TURN.get():
             tools.pop("spawn_background", None)
+            tools.pop("post_update", None)
         manager = getattr(self, "plugin_manager", None)
         if manager is None:
             return tools
@@ -14584,7 +14631,7 @@ class DameCurieBot(commands.Bot):
         )
 
     async def _post_progress_update(self, message, text: str) -> bool:
-        """Post model text written next to tool calls; True when it was posted.
+        """Post a model update from post_update or text beside a working call.
 
         A Discord send error is not caught: the turn stops with that error.
         """
@@ -14598,7 +14645,13 @@ class DameCurieBot(commands.Bot):
         for chunk in chunks:
             if not chunk.strip():
                 continue
-            await message.channel.send(chunk)
+            sent = await self._send_with_slowmode(message.channel, content=chunk, raise_refused=True)
+            turn = current_foreground_turn()
+            if turn and turn.status:
+                turn.status.due = max(turn.status.due, asyncio.get_running_loop().time() + TurnStatus.FIRST_DELAY)
+            ids = TOOL_MESSAGE_IDS.get()
+            if ids is not None:
+                ids.append(str(sent.id))
             sent_any = True
             # One row per Discord message (root, 1 November 2026): the
             # gateway stores this update under its Discord id.
@@ -15437,7 +15490,7 @@ class DameCurieBot(commands.Bot):
                     if lines:
                         body = "\n".join(lines)
                         dynamic_parts.append(
-                            "Earlier notes (background only, dates show when saved, don't reveal source):\n"
+                            "Earlier notes (selected background, dates show when saved):\n"
                             + body
                         )
                         ctx_plan.note_usage(
@@ -15504,8 +15557,8 @@ class DameCurieBot(commands.Bot):
             else f"#{channel_name}"
         )
         dynamic_parts.append(
-            f"Memory scope: transcript is {scope_channel_label} ({channel_id}) only. "
-            "LTM and cross-context facts are global."
+            f"Memory scope: transcript and recap cover {scope_channel_label} ({channel_id}) only. "
+            "Selected notes can come from other conversations. A gap in these excerpts does not prove absence."
         )
         watch_prompt = getattr(self, "_conversation_watch_prompt", None)
         if callable(watch_prompt):

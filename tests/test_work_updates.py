@@ -1,0 +1,426 @@
+"""Visible work, real tool dispatch and lifecycle checks for a foreground chat turn."""
+
+import asyncio
+import json
+from types import MethodType, SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+import pytest
+
+import bot_tools
+import tool_progress
+from bot import DameCurieBot, ToolCircuitBreaker
+from context_budget import Transcript
+from jobs import JOB_TURN
+from providers import OpenAICompatibleProvider, ProviderResult
+from response_observability import NOTICE_SEND
+from test_foreground_observability import Message, tool_call
+from test_foreground_observability import foreground_bot  # noqa: F401 - pytest fixture
+from test_prompt_cache import FakeMemory, _bot, _message
+from test_providers import FakeResponse, FakeSequenceSession
+from tool_prompts import tool_system_prompt
+from turn_budget import (
+    ForegroundTurn,
+    current_foreground_turn,
+    reset_foreground_turn,
+    set_foreground_turn,
+)
+
+
+@pytest.fixture
+def work_bot(foreground_bot: SimpleNamespace) -> SimpleNamespace:
+    """Bind the real schema and dispatcher. Only the provider and shell are doubles."""
+    bot = foreground_bot
+    for name in (
+        "_build_openai_tools",
+        "_select_tool_protocol",
+        "_native_tools_enabled",
+        "_dispatch_tool_calls",
+        "_post_progress_update",
+        "_tool_system_prompt",
+    ):
+        setattr(bot, name, MethodType(getattr(DameCurieBot, name), bot))
+    bot._is_admin = lambda uid: uid == 7
+    bot._directly_addressed = lambda message, **kwargs: True
+    bot._tool_breaker = ToolCircuitBreaker()
+    bot.memory.add_to_channel_memory = AsyncMock()
+    bot.tools = {
+        "post_update": bot_tools.PostUpdateTool(bot),
+        "shell": SimpleNamespace(
+            get_description=str, execute=AsyncMock(return_value="37.80")
+        ),
+        "send_message": bot_tools.SendMessageTool(bot),
+    }
+    return bot
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_slow_work_has_a_distinct_first_step(native: bool) -> None:
+    """Keep long work visible without making every quick question a status report."""
+    names = ["send_message", "post_update", "shell"]
+    prompt = tool_system_prompt(names, dict.fromkeys(names, "test"), native=native)
+    assert "start with post_update" in prompt
+    assert "Send another post_update" in prompt
+    assert "Do the work first" not in prompt
+    assert "The user sees this sentence" not in prompt
+    assert "without a progress message unless asked" in prompt
+    assert "post_update" not in tool_system_prompt(
+        ["shell"], {"shell": "test"}, native=native
+    )
+
+
+def test_scope_and_tone_fit_the_current_memory_capabilities() -> None:
+    """Give the answer without promising writes or treating a gap as proof."""
+    bot = _bot(FakeMemory())
+    messages = asyncio.run(
+        DameCurieBot._build_messages(bot, _message(), "Will you remember that?")
+    )
+    system = " ".join(m["content"] for m in messages if m["role"] == "system")
+    assert "selected excerpts" in system
+    assert "no chat tool to write or replace those notes" in system
+    assert "Don't invent a human life" in system
+    assert "Skip recaps, work plans" not in system
+    assert "LTM and cross-context facts are global" not in system
+
+
+def test_update_at_the_http_boundary(work_bot: SimpleNamespace) -> None:
+    """Keep routing settings and make the update address only this chat."""
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider(
+        "https://provider.invalid/v1", "model", extra_body=settings
+    )
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    token = set_foreground_turn(ForegroundTurn.from_controls({}))
+    try:
+        schemas = work_bot._build_openai_tools(message=Message())
+        messages = [
+            {
+                "role": "system",
+                "content": work_bot._tool_system_prompt(message=Message()),
+            },
+            {"role": "user", "content": "Build the ferry page."},
+        ]
+        asyncio.run(provider.generate_response(messages, tools=schemas))
+    finally:
+        reset_foreground_turn(token)
+    payload = json.loads(json.dumps(provider._session.payloads[0]))
+    assert payload == {
+        "model": "model",
+        "tools": schemas,
+        "messages": messages,
+        **settings,
+    }
+    spec = next(
+        t["function"]
+        for t in payload["tools"]
+        if t["function"]["name"] == "post_update"
+    )
+    assert "[returns output]" in spec["description"]
+    params = spec["parameters"]
+    assert params["required"] == ["explanation", "content"]
+    assert set(params["properties"]) == {"explanation", "content"}
+    assert (
+        "does not send a chat message"
+        in params["properties"]["explanation"]["description"]
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["disabled", "messages_off", "job", "other_platform", "outside_turn"]
+)
+def test_updates_respect_the_turn_catalog(work_bot: SimpleNamespace, case: str) -> None:
+    """A fabricated call outside the catalog cannot send a progress message."""
+    bot, message = work_bot, Message()
+    if case == "disabled":
+        bot._control["disabled_tools"] = ["post_update"]
+    if case == "messages_off":
+        bot._control["disabled_tools"] = ["send_message"]
+    if case == "other_platform":
+        message.tool_platform = "voice"
+    platform = bot._message_tool_platform(message)
+    token = (
+        set_foreground_turn(ForegroundTurn.from_controls({}))
+        if case != "outside_turn"
+        else None
+    )
+    bg = JOB_TURN.set(case == "job")
+    try:
+        assert "post_update" not in bot._turn_tool_names(platform, message)
+        call = tool_call("post_update", content="one")
+        _, lines = asyncio.run(
+            bot._dispatch_tool_calls(message, "", native_tool_calls=[call])
+        )
+    finally:
+        JOB_TURN.reset(bg)
+        if token is not None:
+            reset_foreground_turn(token)
+    assert "Error" in lines[0]
+    assert not message.channel.sent
+
+
+def test_updates_arrive_before_sibling_work_and_keep_the_turn_open(
+    work_bot: SimpleNamespace,
+) -> None:
+    """Execute the update first even if the provider put the shell first."""
+    bot, message = work_bot, Message()
+    seen = []
+
+    async def work(*args: object, **kwargs: object) -> str:
+        """Observe Discord at the point where work begins."""
+        seen.extend(sent.content for sent in message.channel.sent)
+        return "37.80"
+
+    bot.tools["shell"].execute.side_effect = work
+    start = tool_call("post_update", content="I'll test the ferry fares.") | {
+        "id": "start"
+    }
+    next_step = tool_call(
+        "post_update", content="Six adults cost 37.80. I'll check the boundary."
+    )
+    shell = tool_call("shell", command="check") | {"id": "run"}
+    bot._generate_response = AsyncMock(
+        side_effect=[
+            ProviderResult("", tool_calls=[shell, start]),
+            ProviderResult("", tool_calls=[next_step]),
+            ProviderResult("Both checks passed."),
+        ]
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert seen == ["I'll test the ferry fares."]
+    assert [s.content for s in message.channel.sent] == [
+        *seen,
+        "Six adults cost 37.80. I'll check the boundary.",
+        "Both checks passed.",
+    ]
+    assert bot._generate_response.await_count == 3
+    tail = [
+        row
+        for row in bot._generate_response.await_args_list[1].args[0]
+        if row["role"] == "tool"
+    ]
+    assert [row["tool_call_id"] for row in tail] == ["run", "start"]
+    assert "37.80" in tail[0]["content"] and "Posted to this chat" in tail[1]["content"]
+    stored = bot.memory.add_to_channel_memory.await_args_list[0].args[1]
+    assert stored["tool_message_ids"] == ["1000"]
+    assert Transcript.tool_note(stored, {"1000"}) is None
+    assert Transcript.tool_note(stored, set()) is not None
+
+
+@pytest.mark.parametrize("reason", ["empty", "refused", "different_room"])
+def test_failed_update_stops_sibling_work(
+    work_bot: SimpleNamespace, reason: str
+) -> None:
+    """Refuse the work and the terminal action. Report an error for every call id."""
+    bot, message = work_bot, Message()
+    args = {"content": " " if reason == "empty" else "I'll check."}
+    if reason == "different_room":
+        args["channel_id"] = "9999"
+    if reason == "refused":
+        error = discord.Forbidden(
+            SimpleNamespace(status=403, reason="no access"), "missing permission"
+        )
+        message.channel.send = AsyncMock(side_effect=error)
+    calls = [
+        tool_call("shell", command="check") | {"id": "work"},
+        tool_call("post_update", **args) | {"id": "start"},
+        tool_call("send_message", content="Done!") | {"id": "final"},
+    ]
+    bot._generate_response = AsyncMock(
+        side_effect=[
+            ProviderResult("", tool_calls=calls),
+            ProviderResult("It didn't start."),
+        ]
+    )
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    bot.tools["shell"].execute.assert_not_awaited()
+    results = [
+        r
+        for r in bot._generate_response.await_args_list[1].args[0]
+        if r["role"] == "tool"
+    ]
+    assert [r["tool_call_id"] for r in results] == ["work", "start", "final"]
+    assert all("Error" in row["content"] for row in results)
+    assert (
+        "post_update failed" in results[0]["content"]
+        and "post_update failed" in results[2]["content"]
+    )
+    detail = {
+        "empty": "nonempty",
+        "refused": "missing permission",
+        "different_room": "channel_id",
+    }[reason]
+    assert detail in results[1]["content"]
+    assert all("Done!" not in s.content for s in message.channel.sent)
+
+
+@pytest.mark.parametrize("stage", ["first", "work", "followup"])
+def test_slow_turn_reports_only_the_current_stage(
+    work_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """One timer spans the first request, tool batches and follow-up responses."""
+    bot, message = work_bot, Message()
+    monkeypatch.setattr(tool_progress.TurnStatus, "FIRST_DELAY", 0.02)
+    monkeypatch.setattr(tool_progress.TurnStatus, "REPEAT_DELAY", 0.02)
+    sent = message.channel.send
+    received = asyncio.Event()
+    notices = []
+    timers = []
+
+    async def deliver(text: str, **kwargs: object) -> object:
+        """Separate timed notices from her own replies."""
+        if NOTICE_SEND.get():
+            notices.append(text)
+            if len(notices) == 2:
+                received.set()
+        return await sent(text, **kwargs)
+
+    async def work(*args: object, **kwargs: object) -> str:
+        """Hold the tool open until the second notice when requested."""
+        if stage == "work":
+            await asyncio.wait_for(received.wait(), 2)
+        return "private-tool-result"
+
+    async def generate(*args: object, **kwargs: object) -> ProviderResult:
+        """Hold open either the first or the second generation."""
+        timers.append(current_foreground_turn().status.task)
+        if (len(timers) == 1 and stage == "first") or (
+            len(timers) == 2 and stage == "followup"
+        ):
+            await asyncio.wait_for(received.wait(), 2)
+        if len(timers) == 1:
+            return ProviderResult(
+                "", tool_calls=[tool_call("shell", command="private-argument")]
+            )
+        return ProviderResult("Done.")
+
+    message.channel.send = deliver
+    bot.tools["shell"].execute.side_effect = work
+    bot._generate_response = generate
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert timers[0] is timers[1] and timers[0].done()
+    assert len(notices) == 2 and all(
+        text.startswith("```") and "Still working" in text for text in notices
+    )
+    assert ("Running tools." in notices[0]) == (stage == "work")
+    assert ("Tool rounds finished: 1." in notices[0]) == (stage == "followup")
+    assert "private" not in str(notices)
+    assert message.channel.sent[-1].content == "Done."
+
+
+def test_a_visible_update_postpones_the_timer(work_bot: SimpleNamespace) -> None:
+    """A just-posted plan gives the tool time to run before a timed notice."""
+    bot, message = work_bot, Message()
+    deadlines = []
+
+    async def generate(*args: object, **kwargs: object) -> ProviderResult:
+        """Place the first deadline near the start of dispatch and inspect it after delivery."""
+        status = current_foreground_turn().status
+        if not deadlines:
+            status.due = asyncio.get_running_loop().time() + 1
+            deadlines.append(status.due)
+            return ProviderResult(
+                "",
+                tool_calls=[
+                    tool_call("post_update", content="Checking the last fare.")
+                ],
+            )
+        deadlines.append(status.due)
+        return ProviderResult("It costs 30.")
+
+    bot._generate_response = generate
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert deadlines[1] - deadlines[0] >= 59
+    assert [s.content for s in message.channel.sent] == [
+        "Checking the last fare.",
+        "It costs 30.",
+    ]
+
+
+@pytest.mark.parametrize("case", ["dm", "watch", "off", "another_bot", "disabled"])
+def test_no_automatic_status_for_quiet_turns(
+    work_bot: SimpleNamespace, case: str
+) -> None:
+    """Respect direct messages, normal room chatter and server controls."""
+    bot, message = work_bot, Message()
+    if case == "dm":
+        message.guild = None
+        message.channel.guild = None
+        message.reply = message.channel.send
+    if case == "watch":
+        bot._directly_addressed = lambda message: False
+    if case == "off":
+        bot._progress_servers_off.add("9")
+    if case == "another_bot":
+        message.author = SimpleNamespace(id=8, bot=True)
+    if case == "disabled":
+        bot._control["disabled_tools"] = ["post_update"]
+    timers = []
+
+    async def generate(*args: object, **kwargs: object) -> ProviderResult:
+        """Read the real timer state during generation."""
+        timers.append(current_foreground_turn().status)
+        return ProviderResult("817")
+
+    bot._generate_response = generate
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert timers == [None]
+    assert [s.content for s in message.channel.sent] == ["817"]
+
+
+def test_a_new_direct_ping_cancels_the_timer(work_bot: SimpleNamespace) -> None:
+    """The next message must not inherit a pending timer or a stale update."""
+    bot, message = work_bot, Message()
+    started = asyncio.Event()
+    timers = []
+
+    async def wait(*args: object, **kwargs: object) -> ProviderResult:
+        """Keep the request open until the caller cancels it."""
+        timers.append(current_foreground_turn().status.task)
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("request was not interrupted")
+
+    async def interrupt() -> None:
+        """Follow the direct ping path for the same speaker."""
+        active = asyncio.create_task(DameCurieBot._handle_message(bot, message))
+        await asyncio.wait_for(started.wait(), 2)
+        bot._active_requests["100"] = active
+        bot._active_request_user["100"] = "7"
+        assert DameCurieBot._should_interrupt_inflight(bot, Message())
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active
+        assert timers[0].cancelled()
+        assert "100" not in bot._active_requests
+
+    bot._generate_response = wait
+    asyncio.run(interrupt())
+    assert message.channel.sent == []
+
+
+def test_a_failed_timed_notice_reports_its_cause(
+    work_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A status send failure stops that timer and remains visible to the next turn."""
+    bot, message = work_bot, Message()
+    monkeypatch.setattr(tool_progress.TurnStatus, "FIRST_DELAY", 0.01)
+    sent = message.channel.send
+
+    async def deliver(text: str, **kwargs: object) -> object:
+        """Only the timed notice fails."""
+        if NOTICE_SEND.get():
+            raise OSError("test delivery failed")
+        return await sent(text, **kwargs)
+
+    async def generate(*args: object, **kwargs: object) -> ProviderResult:
+        """Wait for the notice to fail once."""
+        await asyncio.wait_for(current_foreground_turn().status.task, 2)
+        return ProviderResult("817")
+
+    bot._generate_response = generate
+    message.channel.send = deliver
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    assert "test delivery failed" in bot._failure_notices.pending("100")[1]
+    assert [s.content for s in message.channel.sent] == ["817"]

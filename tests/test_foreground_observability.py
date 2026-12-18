@@ -122,6 +122,7 @@ def foreground_bot():
         _message_update_fingerprint=lambda message: (),
         _message_media_fingerprint=lambda message: (),
         _progress_enabled=lambda guild: False,
+        _progress_servers_off=set(),
         _build_messages=AsyncMock(return_value=[{"role": "user", "content": "hello"}]),
         _build_openai_tools=lambda *args, **kwargs: [],
         _select_tool_protocol=lambda tools: (False, []),

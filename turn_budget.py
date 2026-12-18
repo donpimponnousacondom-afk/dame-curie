@@ -4,6 +4,10 @@ import contextvars
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tool_progress import TurnStatus
 
 
 class TurnBudgetExceeded(RuntimeError):
@@ -36,6 +40,7 @@ class ForegroundTurn:
     failure_notice_sequence: int = 0
     deadline_seconds: int = 0
     request_media: list[dict] = field(default_factory=list)
+    status: TurnStatus | None = None
     _cleanup: Callable[[], Awaitable[None]] | None = None
 
     @classmethod
@@ -81,6 +86,12 @@ class ForegroundTurn:
 
     def clear_cleanup(self) -> None:
         self._cleanup = None
+
+    async def stop_status(self) -> None:
+        """Stop the timer before any final delivery or release of the channel."""
+        if self.status is not None:
+            status, self.status = self.status, None
+            await status.stop()
 
     async def cleanup(self) -> None:
         if self._cleanup is not None:

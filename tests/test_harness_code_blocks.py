@@ -259,6 +259,7 @@ REVIEWED_SENDS = Counter(
         ("bot_tools.py", "EditMessageTool.execute"): 1,
         ("bot_tools.py", "ForwardMessageTool.execute"): 1,
         ("bot_tools.py", "ImageGeneratorTool._deliver_generated_image"): 1,
+        ("bot_tools.py", "PostUpdateTool.execute"): 1,  # Her own text before the other tools.
         ("bot_tools.py", "SendFileTool._send_blob"): 2,
         ("bot_tools.py", "SendMediaTool.execute"): 1,
         ("bot_tools.py", "SendMemeTool.execute"): 1,

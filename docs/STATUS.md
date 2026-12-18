@@ -113,6 +113,7 @@ How to revert one change:
 | #80 | `git log --grep '(#80)'` | 18 December 2026. The model chooses web search. Adding a fact keeps existing long-term memory above 999 rows. | Unrequested searches or loss of old facts after a write. |
 | #81 | `git log --grep '(#81)'` | 18 December 2026. Compact server conversations in separate batches by channel. Keep global notes with citations and record processed input. | Repeated summaries after a restart, a missing correction or an incorrect source. |
 | #82 | `git log --grep '(#82)'` | 18 December 2026. Keep a rolling recap of older channel messages. Carry unresolved work across restarts without a second model call. | Missing corrections, duplicate recap points or a recap from another room. |
+| #83 | `git log --grep '(#83)'` | 18 December 2026. Post plans and milestones before other tools. Report long waits during direct requests. Clarify what the selected notes show. | Silent builds, duplicate progress, late notices or incorrect claims about saved notes. |
 
 ### Known open items
 
