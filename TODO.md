@@ -2,10 +2,10 @@
 
 ## Discord identity, after #72
 
-Root, 18 December 2026: she uses root's browser token and the identity of root's Zen browser. The bot stays stopped until then.
+Root, 18 December 2026: she uses root's browser token and the identity of a Chrome 152 browser on Linux that root tested on this machine. Discord accepted that login. User agent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36`. The bot stays stopped until then.
 
-- [ ] Root sends the Zen user agent. Add `bot.env` settings for the identity, and pass them to `HeadersContext`. A missing setting stops startup with its name.
-- [ ] Select the curl_cffi Firefox fingerprint that is nearest to the Zen version.
+- [ ] Add `bot.env` settings for the identity, and pass them to `HeadersContext` (platform `Linux`, browser `chrome`, version 152). A missing setting stops startup with its name.
+- [ ] Use the curl_cffi `chrome152` fingerprint. `HeadersContext.impersonate` returns `DEFAULT_CHROME`, which is `chrome154` in curl_cffi 0.17.1, so the code must select `chrome152`.
 - [ ] Root changes the account password and puts the new token in `bot.env`. Then deploy and try one login.
 - [ ] If Discord revokes the token again, stop the bot and wait for new upstream fingerprints (upstream issue 951).
 

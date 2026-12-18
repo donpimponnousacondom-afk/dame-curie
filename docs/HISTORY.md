@@ -27,7 +27,7 @@ Dated milestones and the Git references that recover retired material. Historica
 | 11 December 2026 | Root: remove the test bloat before new work. |
 | 11 December 2026 | Root: try Parallel (`parallel.ai`, 5 dollars per month) as a second search tool. `web_search` stays as it is. Root decides later which one stays. |
 | 13 December 2026 | Root replaced the council's GPT Sol 6.2 member with GPT Astra 6.3 (`gpt-6.3-astra`, high effort). Sol kept leaving the scope. The scope drift rule now applies to each member. |
-| 18 December 2026 | On 17 December at 21:23 UTC, Discord revoked her token while she was connected (close codes 4003, then 4004). Three new tokens failed at the gateway within 2 seconds, and each one also logged out root's browser. The bot is stopped. Root chose to pin the upstream `discord.py-self` master and to copy the identity of root's Zen browser in a later change. |
+| 18 December 2026 | On 17 December at 21:23 UTC, Discord revoked her token while she was connected (close codes 4003, then 4004). Three new tokens failed at the gateway within 2 seconds, and each one also logged out root's browser. The bot is stopped. Root chose to pin the upstream `discord.py-self` master and to copy the identity of a Chrome 152 browser on Linux in a later change. Root tested that browser on this machine, and Discord accepted the login. |
 
 ## Recovery references
 
