@@ -1,7 +1,7 @@
 import asyncio
 from collections import OrderedDict
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from error_reporting import FailureNotices
 
 import pytest
@@ -23,6 +23,7 @@ class Memory:
 
 def make_bot(rows=None):
     bot = SimpleNamespace(
+        _in_blacklisted_place=lambda channel: False,
         _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _control={
@@ -156,6 +157,27 @@ def test_edit_tool_records_returned_sdk_message_not_unchanged_original(call_metr
     assert "OLD WIRE FOOTER" not in str(payload[-1]["content"])
 
 
+@pytest.mark.parametrize("other_channel", [False, True])
+def test_failed_message_lookup_does_not_claim_there_are_no_matches(other_channel: bool) -> None:
+    """A failed source must stop a recall request and name the cause."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message("check the ticket")
+    failed = Mock(side_effect=OSError("Discord history unavailable"))
+    current.channel.history = failed
+    if other_channel:
+        current.channel.history = Mock(return_value=AsyncMock())
+        other = SimpleNamespace(
+            id=456, name="other", history=failed,
+            permissions_for=lambda user: SimpleNamespace(read_messages=True, read_message_history=True),
+        )
+        current.guild = SimpleNamespace(text_channels=[other], me=bot.user)
+    result = asyncio.run(SearchMessagesTool(bot).execute(current, query="Cobalt"))
+    assert result.startswith("Error") and "Discord history unavailable" in result
+    assert "No messages found" not in result
+
+
 @pytest.mark.parametrize("mode", ["query", "recent", "other-channel"])
 def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
     from bot_tools import SearchMessagesTool
@@ -178,7 +200,7 @@ def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
         current.channel.history = empty_history
         other = SimpleNamespace(
             id=456, name="other", history=matching_history,
-            permissions_for=lambda user: SimpleNamespace(read_messages=True),
+            permissions_for=lambda user: SimpleNamespace(read_messages=True, read_message_history=True),
         )
         current.guild = SimpleNamespace(text_channels=[other], me=bot.user)
     query = "" if mode == "recent" else "NEEDLE IN FOOTER"
@@ -189,3 +211,71 @@ def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
     assert observability.FOOTER_MARKER not in result
     assert sent.content == raw
     assert bot.memory.rows == []
+
+
+@pytest.mark.parametrize("other_channel", [False, True])
+def test_search_can_recover_a_detail_in_the_middle_of_an_old_post(other_channel: bool) -> None:
+    """Return the passage here. Keep the existing prefix preview for a different channel."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message("Where was Cobalt Quay?")
+    current.id = str(current.id)
+    old = message("a" * 800 + " Cobalt Quay platform 17 " + "b" * 800, message_id=900)
+    if other_channel:
+        history = AsyncMock()
+        history.__aiter__.return_value = [old]
+        other = SimpleNamespace(
+            id=456, name="other", history=Mock(return_value=history),
+            permissions_for=lambda user: SimpleNamespace(read_messages=True, read_message_history=True),
+        )
+        current.guild = SimpleNamespace(text_channels=[other], me=bot.user)
+    here = AsyncMock()
+    question = message(current.content, message_id=int(current.id))
+    here.__aiter__.return_value = [question] if other_channel else [question, old]
+    current.channel.history = Mock(return_value=here)
+    result = asyncio.run(SearchMessagesTool(bot).execute(current, query="COBALT QUAY", limit="1"))
+    assert "900" in result
+    if other_channel:
+        assert "a" * 150 in result and "platform 17" not in result
+    else:
+        assert "Cobalt Quay platform 17" in result
+    assert "Where was" not in result and len(result) < 225
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_search_skips_unavailable_rooms_before_counting_channels(blocked: bool) -> None:
+    """Skipped rooms cannot discard a local hit or consume the eight available slots."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message()
+    here = AsyncMock()
+    here.__aiter__.return_value = [message("Cobalt here", message_id=100)]
+    current.channel.history = Mock(return_value=here)
+    closed = Mock(side_effect=PermissionError("unavailable"))
+    rooms = [
+        SimpleNamespace(
+            id=i, name="closed", history=closed,
+            permissions_for=lambda user: SimpleNamespace(read_messages=True, read_message_history=blocked),
+        )
+        for i in range(8)
+    ]
+    bot._in_blacklisted_place = lambda channel: blocked and channel.id < 8
+    open_history = AsyncMock()
+    open_history.__aiter__.return_value = [message("Cobalt there", message_id=101)]
+    rooms.append(SimpleNamespace(
+        id=456, name="other", history=Mock(return_value=open_history),
+        permissions_for=lambda user: SimpleNamespace(read_messages=True, read_message_history=True),
+    ))
+    current.guild = SimpleNamespace(text_channels=rooms, me=bot.user)
+    result = asyncio.run(SearchMessagesTool(bot).execute(current, query="Cobalt"))
+    closed.assert_not_called()
+    assert "Cobalt here" in result and "Cobalt there" in result
+
+
+def test_search_centres_the_match_after_expanding_lowercase_characters() -> None:
+    """Lowercase dotted I occupies two code points in a case-insensitive search."""
+    sent = message("İ" * 200 + " Cobalt Quay platform 17 " + "x" * 400)
+    excerpt = observability.discord_message_excerpt(sent, query="cobalt quay")
+    assert "Cobalt Quay platform 17" in excerpt and len(excerpt) <= 156

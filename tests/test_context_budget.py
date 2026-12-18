@@ -19,6 +19,15 @@ from context_budget import (  # noqa: E402
 )
 
 
+def test_weak_word_overlap_cannot_replace_a_stronger_memory() -> None:
+    """A few shared words can resolve a close match without overruling a clear lead."""
+    from context_budget import rank_warm_matches
+
+    close = {"similarity": 0.9, "content": "Alice picked Friday."}
+    weak = {"similarity": 0.73, "content": "what about her old plan from the meeting before the last one"}
+    assert rank_warm_matches([weak, close], "what about her?") == [close, weak]
+
+
 def _total(plan):
     return sum(t.budget for t in plan.tiers.values())
 
@@ -49,6 +58,11 @@ def test_fit_lines_keeps_nothing_rather_than_half_a_line():
     # A truncated first fact reads to the model as the complete fact.
     assert fit_lines(["a long fact"], 4) == ([], 1)
     assert fit_lines(["anything"], 0) == ([], 1)
+
+
+def test_fit_lines_skips_a_large_fact_without_starving_shorter_evidence() -> None:
+    """One oversized result must not remove smaller complete facts."""
+    assert fit_lines(["a long fact", "red", "too long", "tan"], 7) == (["red", "tan"], 2)
 
 
 def test_usage_reporting_and_remaining():

@@ -11,6 +11,7 @@ conversation.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -143,6 +144,180 @@ def test_what_the_bot_knows_about_a_person_reaches_the_prompt():
     assert "also seen as: BongoCat" in prompt
     assert "also seen as: alice" not in prompt
     assert "2 server(s) and DMs" in prompt
+
+
+def test_recall_uses_one_snapshot_and_finds_the_older_reply() -> None:
+    """Keep the live turn and recent window out of older evidence. Retain the parent attribution."""
+    memory = _Memory(entity={"user_id": "456"})
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "first", "author": "alice", "author_id": "456", "content": "The two options are teak and pine."},
+        {"message_id": "second", "author": "Curie", "author_id": "1", "content": "Both would work."},
+        {"message_id": "789", "author": "alice", "author_id": "456", "content": "already stored live question"},
+    ])
+    old = {
+        "id": "older", "kind": "message", "author": "bob", "author_id": "321",
+        "channel_id": "123", "content": "The second one won.", "similarity": 0.94,
+        "timestamp": "2026-11-01T10:00:00+00:00",
+        "reply_to_author": "alice", "reply_to_author_id": "456",
+        "reply_to_message_id": "first", "reply_to_content": "Obsolete: spruce or pine?",
+    }
+    memory.rag_search = AsyncMock(side_effect=[[], [old]])
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "And the second one?")
+    memory.get_channel_memory.assert_awaited_once_with("123")
+    lookup = memory.rag_search.await_args_list[1]
+    assert "And the second one?" in lookup.args[0] and "teak and pine" in lookup.args[0]
+    assert "already stored live question" not in lookup.args[0]
+    assert lookup.kwargs["exclude_ids"] == {"first", "second", "789"}
+    assert "The second one won." in prompt and 'replying to="alice(456)"' in prompt
+    assert "Obsolete" not in prompt
+    assert "94% match" not in prompt
+
+
+def test_recall_includes_a_correction_evicted_by_the_transcript_limit() -> None:
+    """Only chat that survives the cap can count as evidence already in the prompt."""
+    memory = _Memory()
+    correction = {
+        "message_id": "update", "author": "alice", "author_id": "456",
+        "content": "The pickup moved to Friday.", "timestamp": "2026-11-01T10:00:00+00:00",
+    }
+    memory.get_channel_memory = AsyncMock(return_value=[
+        correction, {"message_id": "last", "author": "bob", "author_id": "222", "content": "x" * 1400},
+    ])
+
+    async def lookup(
+        query: str, *, kinds: list[str], exclude_ids: set[str] | None = None, **kwargs: object,
+    ) -> list[dict]:
+        """Return the matching correction only if this search permits it."""
+        if "message" not in kinds or (exclude_ids and "update" in exclude_ids):
+            return []
+        return [{**correction, "id": "update", "similarity": 0.96}]
+
+    memory.rag_search = AsyncMock(side_effect=lookup)
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_context_budget": 1000})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What day is pickup?")
+    assert memory.rag_search.await_args_list[-1].kwargs["exclude_ids"] == {"last", "789"}
+    assert prompt.count("The pickup moved to Friday.") == 1
+    assert "bob(222)" in prompt and "prompt budget trimmed" in prompt
+
+
+def test_recall_excludes_only_the_visible_rows_in_a_small_prompt() -> None:
+    """The entire prompt can fill up before the transcript reaches its own cap."""
+    memory = _Memory()
+    rows = [
+        {"message_id": str(i), "author": "bob", "author_id": "222", "content": f"entry {i:02} " + "x" * 2300}
+        for i in range(20)
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    memory.rag_search = AsyncMock(return_value=[])
+    bot = _bot(memory, {
+        "long_term_memory_enabled": True, "prompt_context_budget": 32000, "memory_context_budget": 96000,
+    })
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What happened?")
+    visible = {str(i) for i in range(20) if f"entry {i:02} " in prompt}
+    assert 0 < len(visible) < len(rows)
+    assert memory.rag_search.await_args_list[-1].kwargs["exclude_ids"] == visible | {"789"}
+
+
+def test_reply_in_chat_uses_the_current_parent_after_an_edit() -> None:
+    """An old quote must not contradict a correction that we can see now."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "first", "author": "alice", "author_id": "456", "content": "Red."},
+        {"message_id": "next", "author": "bob", "content": "Agreed.", "reply_to_author": "alice",
+         "reply_to_message_id": "first", "reply_to_content": "Blue."},
+    ])
+    prompt = _prompt(_bot(memory), "Which colour?")
+    assert 'replying to="alice"' in prompt and "Red." in prompt
+    assert "Blue." not in prompt
+
+
+def test_a_successful_empty_search_never_injects_unrelated_facts() -> None:
+    """A topic with no matches should not cause a full read of long-term memory."""
+    memory = _Memory(ltm=[{"content": "unrelated workshop schedule"}])
+    memory.rag_search = AsyncMock(return_value=[])
+    memory.get_long_term_memory = Mock(wraps=memory.get_long_term_memory)
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What's your favourite colour?")
+    assert "unrelated workshop schedule" not in prompt
+    memory.get_long_term_memory.assert_not_called()
+
+
+def test_recall_prefers_a_direct_reply_and_avoids_another_speakers_topic() -> None:
+    """Keep the live query independent of intervening speakers and tool records."""
+    memory = _Memory(entity={"user_id": "456"})
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"author_id": "456", "content": "forgotten topic"},
+        {"author_id": "222", "content": "foreign topic"},
+        {"is_tool": True, "content": "raw command"},
+    ])
+    bot = _bot(memory)
+    _prompt(bot, "What about that?")
+    assert memory.profile_calls[-1]["query"] == "What about that?"
+    bot._reply_parent = lambda message: SimpleNamespace(content="the cherry desk")
+    _prompt(bot, "What about that?")
+    assert memory.profile_calls[-1]["query"] == "What about that?\nthe cherry desk"
+
+
+def test_passive_facts_are_short_unique_and_leave_space_for_older_chat() -> None:
+    """Reserve room for a recent correction and avoid repeating profile facts."""
+    fact = "keeps a blue notebook"
+    memory = _Memory(entity={"user_id": "456"}, facts=[{"content": fact}])
+    facts = [
+        {"kind": "ltm", "content": body, "similarity": 0.9}
+        for body in [fact] + [f"project {i} " + "x" * 800 for i in range(20)]
+    ]
+    reply = {"kind": "message", "author": "sam", "content": "The notebook is now red.",
+             "timestamp": "2026-11-01T10:00:00+00:00", "similarity": 0.8}
+    memory.rag_search = AsyncMock(side_effect=[facts, [reply], facts, [reply]])
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot)
+    assert prompt.count(fact) == 1
+    assert 1 <= prompt.count("project ") <= 5
+    assert "The notebook is now red." in prompt and "90% match" not in prompt
+    bot._control["long_term_memory_max_items"] = 2
+    assert _prompt(bot).count("project ") == 2
+
+
+def test_current_tools_do_not_reserve_their_budget_twice() -> None:
+    """Keep enough room for the speaker's profile before the first tool call."""
+    memory = _Memory(entity={"user_id": "456"}, facts=[{"content": "prefers Ada"}])
+    bot = _bot(memory, {"tools_enabled": True, "native_tool_calls": True, "prompt_context_budget": 48000})
+    bot.tools = {"send_message": SimpleNamespace(get_description=str)}
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+    prompt = _prompt(bot)
+    assert "## Tool contract" in prompt
+    assert "prefers Ada" in prompt and len(prompt) <= 32000
+
+
+def test_warm_recall_ranks_the_live_topic_ahead_of_the_previous_one() -> None:
+    """The warm vector still supplies candidates. The current text helps order them."""
+    import time
+    from collections import OrderedDict
+
+    memory = _Memory()
+    memory.cached_embedding = Mock(return_value=None)
+    memory.embeddings_enabled = Mock(return_value=True)
+    memory._embed_for_query = AsyncMock(return_value=object())
+    old = [
+        {"kind": "message", "content": f"previous conversation about sailboats {index}",
+         "author": "bob", "timestamp": "2026-11-01T10:00:00+00:00", "score": 0.83, "similarity": 0.85}
+        for index in range(8)
+    ]
+    new = {**old[0], "content": "Our ticket for Cobalt Quay.", "score": 0.72, "similarity": 0.76}
+    memory.rag_search = AsyncMock(side_effect=[[], old + [new]])
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    bot._warm_query_vectors = OrderedDict({("123", "456"): (object(), time.monotonic())})
+    prompt = _prompt(bot, "Cobalt Quay ticket?")
+    assert prompt.index(new["content"]) < prompt.index(old[0]["content"])
+    assert memory.rag_search.await_args_list[-1].kwargs["top_k"] >= 9
 
 
 def test_the_tier_is_asked_about_the_current_message():

@@ -632,12 +632,51 @@ def test_query_vector_override_serves_only_its_own_text(memory, monkeypatch):
     assert len(transport.calls) == 1
 
 
+def test_history_ids_do_not_use_up_the_recall_slots(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Find older evidence even when the eight highest scores are already in chat."""
+    axis = np.array(vector(), dtype=np.float32)
+    monkeypatch.setattr(memory, "_embed_for_query", AsyncMock(return_value=axis))
+    visible = {f"m{index}" for index in range(40)}
+    for row_id in sorted(visible):
+        insert(memory, row_id, row_id, "message", axis.tobytes(), memory.embedding_backend)
+    other = np.array([0.8, 0.6, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    insert(memory, "old", "the original ticket", "message", other.tobytes(), memory.embedding_backend)
+    hits = asyncio.run(memory.rag_search(
+        "ticket", kinds=["message"], exclude_ids=visible, top_k=5, apply_recency=False
+    ))
+    assert [row["id"] for row in hits] == ["old"]
+
+
 def test_cached_embedding_reads_the_cache_without_a_request(memory, monkeypatch):
     transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
     assert memory.cached_embedding("cached text") is None
     stored = asyncio.run(memory._embed("cached text"))
     assert np.array_equal(memory.cached_embedding("cached text"), stored)
     assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_operator_reply_text_stays_out_of_the_embedding_request(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch, private: bool,
+) -> None:
+    """Test the outgoing HTTP body for operator commands and private reports."""
+    from operator_commands import PRIVATE_ERROR_REPORT_MARKER
+    from test_prompt_tiers import _bot, _prompt
+
+    bot = _bot(memory)
+    parent = SimpleNamespace(
+        author=bot.user if private else SimpleNamespace(id=456, bot=False),
+        content="restricted report" + PRIVATE_ERROR_REPORT_MARKER if private else "!error 2",
+    )
+    bot._reply_parent = lambda message: parent
+    memory.embed_request_dimensions = 8
+    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
+    _prompt(bot, "What failed?")
+    assert [call[1]["json"] for call in transport.calls] == [
+        {"model": "test-model-a", "input": "What failed?", "dimensions": 8},
+    ]
 
 
 def _recall_bot(memory, **control):
@@ -778,7 +817,7 @@ def test_cold_turn_without_a_vector_reports_the_gap_to_the_prompt(memory, monkey
     assert gaps[0].endswith(
         "older messages, cached web results and the relevance ranking of "
         "long-term memories and of this person's facts are missing from "
-        "this prompt; the most recent long-term memories still appear"
+        "this prompt"
     )
 
 

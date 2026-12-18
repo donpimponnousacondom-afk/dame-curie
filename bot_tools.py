@@ -2665,7 +2665,10 @@ class SearchMessagesTool(Tool):
     """Search for messages in the server"""
 
     def get_description(self):
-        return "Search messages in this server. Params: query (required), limit (optional, default 5)."
+        return (
+            "Find a literal phrase in recent Discord messages, including text outside shortened history previews. "
+            "Use a distinctive phrase. An empty query reads recent messages here. Default limit is 5."
+        )
 
     async def execute(
         self, message: Message, query: str | None = None, limit: str = "5", **kwargs
@@ -2691,62 +2694,51 @@ class SearchMessagesTool(Tool):
                     return f"Recent messages ({len(results)}):\n" + "\n".join(results)
                 return "Error: query is required"
 
-            # 1. First search recent history in current channel (bots can always read accessible channel history)
+            # A failed history read must reach the caller as a search error.
             if chan and hasattr(chan, "history"):
-                try:
-                    async for msg in chan.history(limit=100):
-                        content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
-                        if clean_query in content.lower():
-                            snippet = discord_message_excerpt(msg)
-                            results.append(
-                                f"[#{getattr(chan, 'name', 'chat')} - {msg.id}] {msg.author.display_name}: {snippet}"
-                            )
-                            if len(results) >= search_limit:
-                                break
-                except Exception as e:
-                    # Without this log a permissions/rate-limit failure was
-                    # indistinguishable from "no messages matched".
-                    logger.warning(
-                        "search_messages: current-channel scan failed: %s", e
-                    )
+                current_id = str(getattr(message, "id", "") or "")
+                async for msg in chan.history(limit=100):
+                    if str(msg.id) == current_id:
+                        continue
+                    content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
+                    if clean_query in content.lower():
+                        snippet = discord_message_excerpt(msg, query=clean_query)
+                        results.append(
+                            f"[#{getattr(chan, 'name', 'chat')} - {msg.id}] {msg.author.display_name}: {snippet}"
+                        )
+                        if len(results) >= search_limit:
+                            break
 
-            # 2. If not enough results and in a guild, search across other accessible text channels
+            # Search other accessible channels if the current one has too few matches.
             if len(results) < search_limit and getattr(message, "guild", None):
                 guild = message.guild
                 channels_to_check = [
                     c
                     for c in getattr(guild, "text_channels", [])
                     if c.id != getattr(chan, "id", None)
-                    and c.permissions_for(guild.me).read_messages
+                    and not self.bot._in_blacklisted_place(c)
+                    and (permissions := c.permissions_for(guild.me)).read_messages
+                    and permissions.read_message_history
                 ][:8]
                 for c in channels_to_check:
                     if len(results) >= search_limit:
                         break
-                    try:
-                        async for msg in c.history(limit=50):
-                            content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
-                            if clean_query in content.lower():
-                                snippet = discord_message_excerpt(msg)
-                                results.append(
-                                    f"[#{c.name} - {msg.id}] {msg.author.display_name}: {snippet}"
-                                )
-                                if len(results) >= search_limit:
-                                    break
-                    except Exception as e:
-                        # Expected for channels we cannot read; keep scanning.
-                        logger.debug(
-                            "search_messages: skipping #%s: %s",
-                            getattr(c, "name", "?"),
-                            e,
-                        )
-                        continue
+                    async for msg in c.history(limit=50):
+                        content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
+                        if clean_query in content.lower():
+                            snippet = discord_message_excerpt(msg)
+                            results.append(
+                                f"[#{c.name} - {msg.id}] {msg.author.display_name}: {snippet}"
+                            )
+                            if len(results) >= search_limit:
+                                break
 
             if not results:
                 return f"No messages found matching '{query}'"
             return "Search results:\n" + "\n".join(results)
         except Exception as e:
             capture_incident(f"tool.{type(self).__name__}", str(e), exception=e, details=str(getattr(e, "text", "") or ""))
-            return f"Error searching messages: {e}"
+            return f"Error searching messages: {type(e).__name__}: {e}"
 
 
 class SetNicknameTool(Tool):

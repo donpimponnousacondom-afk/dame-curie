@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # input.
 TURN_INPUT: ContextVar[str] = ContextVar("turn_input", default="")
 
+# Each send_message call has its own list, including any confirmed partial send.
+TOOL_MESSAGE_IDS: ContextVar[list[str] | None] = ContextVar("tool_message_ids", default=None)
+
 # True while the bot posts one of its own notices - a sleep gate, a public error.
 # A notice is a real message in the channel but never the model's answer, so the
 # turn observer records it as evidence and not as output. Set only around the
@@ -142,10 +145,24 @@ def footer_text(text: str) -> str:
     return body.rpartition("\n")[2].removesuffix(FOOTER_MARKER).removeprefix("-# ")
 
 
-def discord_message_excerpt(message, limit: int = 150) -> str:
+def discord_message_excerpt(message: object, limit: int = 150, *, query: str = "") -> str:
+    """Show the matching passage when search recovers a detail outside the preview."""
     text = str(getattr(message, "content", "") or "")
     body = strip_footer(text, self_authored=True).replace(FOOTER_MARKER, "")
-    excerpt = body[:limit] + ("..." if len(body) > limit else "")
+    lowered = body.lower() if query else ""
+    offset = lowered.find(query) if query else 0
+    if offset > 0 and len(lowered) != len(body):
+        # A lowercase character can occupy more than one code point.
+        used = 0
+        for index, character in enumerate(body):
+            used += len(character.lower())
+            if used > offset:
+                offset = index
+                break
+    start = max(0, min(len(body) - limit, offset - max(0, limit - len(query)) // 2))
+    excerpt = ("..." if start else "") + body[start : start + limit]
+    if len(body) > start + limit:
+        excerpt += "..."
     footer = footer_text(text)
     return excerpt + (f"\n[Message footer: {footer}]" if footer else "")
 
@@ -350,6 +367,9 @@ def record_delivery(
     channel_id = getattr(channel, "id", None)
     if platform == "discord":
         record_delivered_footer(bot, channel, sent_message, replace=replace)
+        ids = TOOL_MESSAGE_IDS.get()
+        if ids is not None and message_id is not None and not replace and not NOTICE_SEND.get():
+            ids.append(str(message_id))
     registry = getattr(bot, "_delivery_measurements", None)
     if replace and registry is not None and platform == "discord":
         registry.records.pop((str(channel_id), str(message_id)), None)

@@ -120,6 +120,25 @@ def test_disabled_tools_still_hidden():
     assert "image_generator" not in catalog
 
 
+def test_website_instructions_follow_the_shell_catalog() -> None:
+    """Keep authoring rules available during work without priming ordinary chat for code."""
+    bot = _live_bot({"site_status": FakeTool()})
+    msg = _msg("hello")
+    msg.author = SimpleNamespace(id=2)
+    for native in (True, False):
+        bot._control["native_tool_calls"] = native
+        chat = bot._tool_system_prompt(message=msg)
+        assert "DAME_CURIE_SITE_DIR" not in chat
+        assert "site_status" in chat and "publisher" in chat
+        assert "Never describe an action instead of doing it" in chat
+        msg.author.id = 1
+        work = bot._tool_system_prompt(message=msg)
+        assert "DAME_CURIE_SITE_DIR" in work and "Never poll it" in work
+        assert "Sites are the work you are judged on" not in work
+        assert "report something broken, reproduce it and fix it" not in work
+        msg.author.id = 2
+
+
 def test_tool_directory_leads_to_the_authorized_schema() -> None:
     """The directory can describe a tool without enabling it before discovery."""
     bot = _live_bot()
