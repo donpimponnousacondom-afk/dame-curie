@@ -727,3 +727,43 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
     assert [
         t["function"]["name"] for t in work_bot._build_openai_tools(message=request)
     ] == ["search_notes"]
+
+
+def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot) -> None:
+    """Verify tool visibility and the exact HTTP request for older conversation retrieval."""
+    from discord_history import SearchMessagesTool
+    from memory_tools import SearchNotesTool
+    from transcript_search import SearchTranscriptTool
+
+    work_bot.tools = {
+        "search_messages": SearchMessagesTool(work_bot),
+        "search_transcript": SearchTranscriptTool(work_bot),
+        "search_notes": SearchNotesTool(work_bot),
+    }
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    request = Message()
+    tools = work_bot._build_openai_tools(message=request)
+    system = work_bot._tool_system_prompt(message=request)
+    assert "Use search_transcript for older chat" in system
+    assert "Use search_messages for exact Discord posts" in system
+    assert "search_notes" in system
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "What did Hazel actually say about Oregano last week?"},
+    ]
+    asyncio.run(provider.generate_response(messages, tools=tools))
+    assert json.loads(json.dumps(provider._session.payloads[0])) == {
+        "model": "model", "tools": tools, "messages": messages, **settings
+    }
+    spec = next(t["function"] for t in tools if t["function"]["name"] == "search_transcript")
+    assert set(spec["parameters"]["properties"]) == {
+        "explanation", "channel_id", "author", "around_id", "query", "limit", "offset", "before", "after",
+    }
+    assert spec["parameters"]["additionalProperties"] is False
+    assert "[returns output]" in spec["description"]
+    work_bot._control["disabled_tools"] = ["search_transcript"]
+    assert "search_transcript" not in work_bot._tool_system_prompt(message=request)
+    assert "search_transcript" not in [t["function"]["name"] for t in work_bot._build_openai_tools(message=request)]

@@ -76,6 +76,19 @@ def _history_error(bot: Any, channel: Any, guild: discord.Guild) -> str:
     return ""
 
 
+async def _history_target(guild: discord.Guild, target: int) -> Any:
+    """Resolve archived threads on this server when they leave the cache."""
+    channel = guild.get_channel_or_thread(target)
+    if channel is not None:
+        return channel
+    try:
+        return await guild.fetch_channel(target)
+    except READ_ERRORS as exc:
+        raise RuntimeError(
+            f"Cannot resolve channel_id {target} on this server"
+        ) from exc
+
+
 DIRECTORY_PAGE = 50
 
 
@@ -195,15 +208,7 @@ class SearchMessagesTool(Tool):
             if target and target != channel.id:
                 if not guild:
                     return f"Error: cannot resolve channel_id {target}. This conversation has no server."
-                channel = guild.get_channel_or_thread(target)
-                if channel is None:
-                    # Archived threads leave the cache. Guild.fetch_channel rejects DMs and other servers.
-                    try:
-                        channel = await guild.fetch_channel(target)
-                    except READ_ERRORS as exc:
-                        raise RuntimeError(
-                            f"Cannot resolve channel_id {target} on this server"
-                        ) from exc
+                channel = await _history_target(guild, target)
                 if reason := _history_error(self.bot, channel, guild):
                     return f"Error: cannot read channel_id {target}. {reason}"
             if not hasattr(channel, "history"):
@@ -238,6 +243,8 @@ def _room_result(page: Page, limit: int, phrase: str, here: bool) -> str:
     heading = f"Read {page.scanned} {place}"
     if shown:
         heading += f", showing {len(shown)} newest matches"
+        if page.size == limit + 1 and len(page.matches) > limit:
+            heading += " (1 extra for paging)"
     if len(page.matches) > limit or page.full:
         cursor = shown[-1].id if len(page.matches) > limit else page.last_id
         heading += f" (older: before_id={cursor})"

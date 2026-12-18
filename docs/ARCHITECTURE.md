@@ -53,6 +53,10 @@ Discord `list_channels` finds readable text channels and active threads by name 
 
 A phrase alone checks up to 100 posts here and 50 in each other readable server text channel. Each search reads at most three rooms at once. The newest matches show the source channel, author, message ID and matching passage. Footers can match. The counts exclude the current request. The bot checks its own history permissions and the blacklist. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
+Use `search_transcript` to find retained Discord posts by speaker, literal text or local date. Results cover readable text rooms and active threads in this server, or only the current DM. A channel ID selects one room. It can resolve an archived thread. The search checks room access and source eligibility. It excludes tool rows, the current request and identified smoke messages.
+
+The worker scans a read-only database connection without an embedding request. The main loop rechecks access and the selected revisions before display. Each page contains up to 15 excerpts. The offset counts matches in the current snapshot. New posts or edits can move the page boundary. An `around_id` lookup favors the parent and direct replies over nearby messages. It shows the selected exchange in time order. The stored text can include media labels and resolved mentions. Missing posts can be outside retention.
+
 The model decides when to call web search. Its search instructions use the current catalog. The harness no longer searches the web before the first model call because of words in a message. The separate YouTube link handler stays active, including explicit YouTube results links. Configured search memory can still save results from a tool call.
 
 Adding a long-term fact does not delete older facts. The archive has no row limit on insert. A creation time index supports small reads for the recent fact list and the background planner. Prompt limits, duplicate detection and explicit edits and deletions still apply.

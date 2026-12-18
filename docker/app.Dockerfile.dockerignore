@@ -12,6 +12,7 @@
 !control_defaults.py
 !conversation_memory.py
 !discord_history.py
+!transcript_search.py
 !discord_vc_compat.py
 !docker_runtime.py
 !doctor.py

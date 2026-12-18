@@ -368,7 +368,7 @@ class Transcript(str):
             ids = row.get("tool_message_ids")
             if ids and replies.issuperset(ids):
                 return None
-        if name in {"search_notes", "search_messages", "manage_note"}:
+        if name in {"search_notes", "search_messages", "search_transcript", "manage_note"}:
             name += " (past lookup, may be stale)"
         if name == "send_message":
             params = row.get("tool_params") or {}

@@ -144,7 +144,7 @@ def test_tool_history_labels_snapshots_without_editing_current_results() -> None
     """A later correction can make a previous search result stale."""
     from context_budget import Transcript
 
-    for tool in ("search_notes", "search_messages", "manage_note"):
+    for tool in ("search_notes", "search_messages", "search_transcript", "manage_note"):
         record = {"tool_name": tool, "tool_result": f"Tool {tool}: prior wording"}
         assert (
             Transcript.tool_note(record, set())

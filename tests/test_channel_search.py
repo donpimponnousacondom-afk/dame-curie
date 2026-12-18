@@ -253,3 +253,12 @@ def test_directory_order_survives_new_activity_between_pages() -> None:
     rooms[0].last_message_id = 10000
     page = asyncio.run(directory.execute(request, offset=50))
     assert "#room-1 (1)" in page and "offset=" not in page
+
+
+def test_latest_posts_explain_the_pagination_read() -> None:
+    """A request for three posts can read a fourth to detect an older page."""
+    other = room(48, *(message("ferry", message_id=i) for i in range(600, 596, -1)))
+    tool, request = setup(other)
+    result = asyncio.run(tool.execute(request, channel_id="48", limit=3))
+    assert "Read 4 in #room-48" in result and "1 extra for paging" in result
+    assert "before_id=598" in result and " - 597]" not in result
