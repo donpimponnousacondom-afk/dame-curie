@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from conversation_memory import SummaryError
+from conversation_memory import SummaryError, earlier_facts, pending_posts
 from rag_memory import RAGMemoryManager
 from test_conversation_memory import NOTE, RESPONSE, populate
 
@@ -44,6 +44,37 @@ def send(memory: RAGMemoryManager, channel: str = "10", **fields: object) -> Non
         **fields,
     }
     asyncio.run(memory.add_to_channel_memory(channel, row))
+
+
+def test_correction_lookup_does_not_pair_every_post_with_every_fact(
+    history: RAGMemoryManager,
+) -> None:
+    """Keep the one cited fact. Count SQLite instructions independently of machine speed."""
+    send(history)
+    db = history._db
+    batch = pending_posts(db, "20", "10", "")
+    with db:
+        db.execute("BEGIN")
+        db.executemany(
+            "INSERT INTO vectors (id,kind,channel_id,guild_id,content,timestamp,created_at) "
+            "SELECT ?,kind,channel_id,guild_id,content,timestamp,created_at FROM vectors WHERE id='101'",
+            ((f"post-{i}",) for i in range(500)),
+        )
+        db.executemany(
+            "INSERT INTO vectors (id,kind,scope,content,timestamp,created_at) "
+            "VALUES (?,'ltm','global','Unlinked','',0)",
+            ((f"fact-{i}",) for i in range(1000)),
+        )
+
+    # Even one instruction per unrelated pair would need 500,000 steps.
+    ticks: list[None] = []
+    db.set_progress_handler(lambda: ticks.append(None) or 0, 1000)
+    try:
+        facts = earlier_facts(db, "20", "10", batch, None)
+    finally:
+        db.set_progress_handler(None, 0)
+    assert [fact.text for fact in facts] == [NOTE["summary"]]
+    assert len(ticks) < 100
 
 
 @pytest.mark.parametrize("reply", [True, False])
