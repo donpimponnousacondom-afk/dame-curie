@@ -152,6 +152,25 @@ def test_a_reply_without_a_fence_keeps_the_full_footer_limit():
     assert wire == [f"{text}\n{footer}"]
 
 
+def test_a_closed_fence_does_not_move_the_cut_into_a_mention():
+    template = "x" * 280
+    bot = SimpleNamespace(
+        _control={"footer_enabled": True, "footer_format": template},
+        bot_name="Dame Curie",
+    )
+    footer = render_footer(template, None, "Dame Curie")
+    mention = " <@1482143139828596916>"
+    line = "a" * (2000 - len(footer) - 1 - len(mention)) + mention
+    _, wire = prepare_delivery(
+        bot,
+        "```py\npass\n```\n" + line,
+        None,
+        DameCurieBot._split_response,
+        unmeasured=True,
+    )
+    assert wire == ["```py\npass\n```", f"{line}\n{footer}"]
+
+
 def test_harness_block_stays_inside_its_limit():
     block = harness_block("``" * 2000, 1990)
     assert len(block) == 1990
@@ -238,6 +257,7 @@ REVIEWED_SENDS = Counter(
         ("bot.py", "DameCurieBot._handle_vc_utterance"): 1,
         ("bot_tools.py", "CreatePollTool.execute"): 1,
         ("bot_tools.py", "EditMessageTool.execute"): 1,
+        ("bot_tools.py", "ForwardMessageTool.execute"): 1,
         ("bot_tools.py", "ImageGeneratorTool._deliver_generated_image"): 1,
         ("bot_tools.py", "SendFileTool._send_blob"): 2,
         ("bot_tools.py", "SendMediaTool.execute"): 1,
@@ -274,7 +294,7 @@ REVIEWED_SENDS = Counter(
 
 # Wrappers that post plain text. A call of one of them is a plain send too.
 PLAIN_WRAPPERS = {"send_measured", "_send_with_slowmode", "_post_progress_update"}
-SEND_NAMES = {"send", "reply", "send_message"}
+SEND_NAMES = {"send", "reply", "send_message", "forward"}
 
 
 ALL_SEND_NAMES = SEND_NAMES | PLAIN_WRAPPERS | {"edit"}
@@ -293,22 +313,23 @@ def _is_send_lookup(node) -> bool:
     )
 
 
+def _branches(node) -> list:
+    """The values that a conditional or an "or" expression can give."""
+    if isinstance(node, ast.IfExp):
+        return [*_branches(node.body), *_branches(node.orelse)]
+    if isinstance(node, ast.BoolOp):
+        return [branch for value in node.values for branch in _branches(value)]
+    return [node]
+
+
 def _aliases(function) -> set[str]:
     """Names that a function saves from a send lookup, for example send_fn = getattr(channel, "send")."""
-
-    def values(node):
-        if isinstance(node, ast.IfExp):
-            return [*values(node.body), *values(node.orelse)]
-        if isinstance(node, ast.BoolOp):
-            return [v for value in node.values for v in values(value)]
-        return [node]
-
     names = set()
     for node in ast.walk(function):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if node.value is not None and any(
-                _is_send_lookup(v) for v in values(node.value)
+                _is_send_lookup(branch) for branch in _branches(node.value)
             ):
                 names |= {t.id for t in targets if isinstance(t, ast.Name)}
     return names
@@ -319,8 +340,10 @@ def _is_send(node, aliases=frozenset()) -> bool:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
-    if _is_send_lookup(func) and isinstance(func, ast.Call):
+    if isinstance(func, ast.Call) and _is_send_lookup(func):
         return True
+    if isinstance(func, (ast.IfExp, ast.BoolOp)):
+        return any(_is_send_lookup(branch) for branch in _branches(func))
     name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
     if isinstance(func, ast.Name) and name in aliases:
         return True
@@ -371,6 +394,8 @@ def test_every_discord_send_is_reviewed_for_the_harness_block():
 def test_the_scanner_finds_indirect_sends():
     for source in (
         'getattr(channel, "send")("x")',
+        '(message.reply if reply else channel.send)("x")',
+        "original.forward(destination)",
         "message.edit(**changes)",
         "send_measured(bot, channel, text, None)",
         "state.http.send_message(1, params=params)",

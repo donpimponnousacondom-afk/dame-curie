@@ -203,21 +203,28 @@ def prepare_delivery(
             str(getattr(bot, "bot_name", "Dame Curie")),
             code_block=code_block,
         )
-    if footer:
-        limit = min(limit, 2000 - len(footer) - 1)
-        # _split_response can add 8 characters when it splits her code fence.
-        # Only text with a fence that does not fit can get them.
-        # A splitter that does not repair fences passes fence_repair=False.
-        if fence_repair and not code_block and "```" in text and len(text) > limit:
-            limit -= 8
+    limit = min(limit, 2000 - len(footer) - 1) if footer else limit
     if code_block:
         text = escape_fences(text)
         limit = min(limit, 2000) - len(HARNESS_OPEN) - 4
-    clean_chunks = (
-        splitter(text, limit=limit)
-        if splitter is not None
-        else [text[i : i + limit] for i in range(0, len(text), limit)]
-    )
+
+    def split(size: int) -> list[str]:
+        if splitter is not None:
+            return splitter(text, limit=size)
+        return [text[i : i + size] for i in range(0, len(text), size)]
+
+    clean_chunks = split(limit)
+    # _split_response can add 8 characters to a chunk when it splits her code fence.
+    # Split 8 characters shorter only when the last chunk and the footer do not fit.
+    # A splitter that does not repair fences passes fence_repair=False.
+    if (
+        footer
+        and fence_repair
+        and not code_block
+        and clean_chunks
+        and len(clean_chunks[-1]) + 1 + len(footer) > 2000
+    ):
+        clean_chunks = split(limit - 8)
     wire_chunks = list(clean_chunks)
     if footer and wire_chunks and wire_chunks[-1]:
         wire_chunks[-1] += "\n" + footer
