@@ -14,7 +14,7 @@ python3.14 -m venv .venv
 
 Do not use `--system-site-packages`, `--clear` or a generic `python3`. `install.sh` (also through `setup.sh`) installs host dependencies and the app requirements; it does not deploy. The image uses `docker/requirements.lock`; the shell venv inside the container uses `docker/shell-requirements.lock` (see [OPERATIONS.md](OPERATIONS.md)). `/opt/dame-curie/.venv` is the root-owned operator venv, not a development environment.
 
-Known pin conflict: `discord-ext-voice-recv==0.5.2a179` declares `discord-py` while the lock supplies `discord.py-self==2.1.0`; `pip check` reports it. Do not install the competing distribution or weaken pins. Voice is unverified.
+Known pin conflict: `discord-ext-voice-recv==0.5.2a179` declares `discord-py` while the lock supplies `discord.py-self`; `pip check` reports it. The lock pins `discord.py-self` to upstream commit `f3301d9` (version 2.2.0a) by its archive URL. The full commit hash in the URL is the pin. Do not replace it with a branch name or a version range. Do not install the competing distribution or weaken pins. Voice is unverified.
 
 ## Quality gate
 

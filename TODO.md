@@ -1,5 +1,14 @@
 # Open items
 
+## Discord identity, after #72
+
+Root, 18 December 2026: she uses root's browser token and the identity of root's Zen browser. The bot stays stopped until then.
+
+- [ ] Root sends the Zen user agent. Add `bot.env` settings for the identity, and pass them to `HeadersContext`. A missing setting stops startup with its name.
+- [ ] Select the curl_cffi Firefox fingerprint that is nearest to the Zen version.
+- [ ] Root changes the account password and puts the new token in `bot.env`. Then deploy and try one login.
+- [ ] If Discord revokes the token again, stop the bot and wait for new upstream fingerprints (upstream issue 951).
+
 ## GPT Image 2.6 is parked
 
 Root, 6 November 2026: she stays on 2.5 Sunburst as the only image model, because the routing of 2.6 is not trusted yet. The code stays. See [docs/IMAGE_GENERATION.md](docs/IMAGE_GENERATION.md).
