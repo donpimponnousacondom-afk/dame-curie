@@ -1,10 +1,10 @@
-"""Inspect compaction, search the global archive and commit deliberate revisions."""
+"""Inspect compaction, find visible notes and commit deliberate revisions."""
 
 import sqlite3
 from datetime import date, datetime
 from typing import Any
 
-from discord import Message
+from discord import DMChannel, Message
 
 from context_budget import DEFAULT_PASSIVE_FACTS
 from conversation_memory import (
@@ -15,7 +15,7 @@ from conversation_memory import (
 )
 from error_reporting import capture_incident, describe_failure
 from jobs import JOB_TURN
-from note_recall import note_line
+from note_recall import SHARED_SCOPE_LABELS, SharedScope, note_line, note_order
 from tool_policy import tool_authorized
 from tools import Tool
 from turn_budget import current_foreground_turn
@@ -101,15 +101,36 @@ class ContextStatusTool(Tool):
         return "\n".join(lines)
 
 
+def _note_scope(message: Message, admin: bool) -> SharedScope:
+    """Use only the permission actor and the actual conversation when selecting watcher notes."""
+    return SharedScope(
+        str(message.author.id),
+        str(message.guild.id) if message.guild else "",
+        str(message.channel.id),
+        isinstance(message.channel, DMChannel),
+        admin,
+    )
+
+
+def note_limits(control: dict) -> tuple[int, int]:
+    """A disabled collection cannot supply either lookup results or edit targets."""
+    global_limit = _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
+    shared_limit = _safe_int(control.get("cross_context_max_items", 10) or 10, 10)
+    return (
+        max(0, min(global_limit, 100)) if control.get("long_term_memory_enabled", True) else 0,
+        max(1, min(shared_limit, 50)) if control.get("cross_context_enabled", True) else 0,
+    )
+
+
 class ManageNoteTool(Tool):
-    """Apply a deliberate global note change using the existing administrator role."""
+    """Apply a deliberate note change using the existing administrator role."""
 
     def get_description(self) -> str:
         """Distinguish these durable changes from a promise to remember."""
         return (
-            "Save, replace or retire one global note for an admin. Every chat can recall active global notes. "
-            "Get an exact current note_id from search_notes before replacing or retiring. "
-            "Keeps earlier versions. Does not edit messages, profiles or channel recaps."
+            "Save a new global fact for an admin. Replace or retire one visible global or shared note by note_id. "
+            "Copy its full ID from search_notes. Edits keep the original scope and archive the previous version. "
+            "Does not edit messages or channel recaps."
         )
 
     async def execute(
@@ -122,43 +143,46 @@ class ManageNoteTool(Tool):
     ) -> str:
         """Return the committed ID. Give the exact reason when the archive cannot change."""
         if not tool_authorized(self.bot, message, "manage_note"):
-            return "Error: only an administrator can change global notes"
+            return "Error: only an administrator can change notes"
         if kwargs:
-            return f"Error: unknown global note arguments {', '.join(sorted(kwargs))}. No note changed."
-        control = self.bot._control
-        if not control.get("long_term_memory_enabled", True) or (
-            _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
-            <= 0
-        ):
+            return f"Error: unknown note arguments {', '.join(sorted(kwargs))}. No note changed."
+        global_limit, shared_limit = note_limits(self.bot._control)
+        shared = isinstance(note_id, str) and note_id.startswith("shared:")
+        if shared and not shared_limit:
+            return "Error: shared note recall is off"
+        if not shared and not global_limit:
             return "Error: long-term note recall is off"
+        kind = "shared" if shared else "global"
         try:
-            result, current = self.bot.memory.manage_global_note(
-                action,
-                note_id=note_id,
-                content=content,
-                actor=str(message.author.id),
-                message_id=str(message.id or ""),
-            )
+            if shared:
+                result, current = self.bot.memory.manage_shared_note(
+                    action, note_id=note_id.removeprefix("shared:"), content=content,
+                    access=_note_scope(message, True), message_id=str(message.id or ""),
+                )
+                current = "shared:" + current
+            else:
+                result, current = self.bot.memory.manage_global_note(
+                    action, note_id=note_id, content=content, actor=str(message.author.id),
+                    message_id=str(message.id or ""),
+                )
         except (ValueError, sqlite3.Error) as exc:
             detail = describe_failure(exc)
             if isinstance(exc, sqlite3.Error):
                 capture_incident("tool.ManageNoteTool", detail, exception=exc)
-            return f"Error changing a global note: {detail}"
+            return f"Error changing a {kind} note: {detail}"
         if result == "Retired":
-            return (
-                f"Retired global note {current}. It stays in the revision history only."
-            )
-        return f"{result}. Active global note_id={current}: {' '.join(content.split())}"
+            return f"Retired {kind} note {current}. It stays in the revision history only."
+        return f"{result}. Active {kind} note_id={current}: {' '.join(content.split())}"
 
 
 class SearchNotesTool(Tool):
-    """Read global notes privately available to the model through long-term recall."""
+    """Find active notes that apply to this conversation."""
 
     def get_description(self) -> str:
         """Distinguish a saved summary from a chat quotation."""
         return (
-            "Search saved global notes by a literal name or phrase. Use for older memories missing from this prompt. "
-            "These are dated summaries, not exact messages. No profile, DM or Discord history lookup. Read only."
+            "Search global summaries and shared notes visible here by a literal name or phrase. "
+            "Includes notes from the background fact watcher. No transcript or profile lookup. Read only."
         )
 
     async def execute(
@@ -171,14 +195,11 @@ class SearchNotesTool(Tool):
     ) -> str:
         """Keep pages within the configured fact count. Exclude source channel IDs and internal metadata."""
         control = self.bot._control
-        cap = min(
-            DEFAULT_PASSIVE_FACTS,
-            _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS),
-        )
-        if not control.get("long_term_memory_enabled", True) or cap <= 0:
-            return "Long-term note lookup is off."
+        global_limit, shared_limit = note_limits(control)
+        if not global_limit and not shared_limit:
+            return "Global and shared note lookup is off."
         if kwargs:
-            return f"Error: unknown global note filters {', '.join(sorted(kwargs))}. Use query, before and offset."
+            return f"Error: unknown note filters {', '.join(sorted(kwargs))}. Use query, before and offset."
         if not isinstance(query, str) or not query.strip():
             return "Error: supply a nonempty name or phrase in query."
         if not isinstance(before, str) or type(offset) is not int or offset < 0:
@@ -191,17 +212,37 @@ class SearchNotesTool(Tool):
                 return (
                     "Error: before must be an existing local date in YYYY-MM-DD format."
                 )
-        hits = self.bot.memory.find_global_notes(query.strip(), before=before)
+        admin = tool_authorized(self.bot, message, "manage_note")
+        hits = []
+        if global_limit:
+            hits = self.bot.memory.find_global_notes(query.strip(), before=before)
+        if shared_limit:
+            hits.extend(self.bot.memory.find_shared_notes(query.strip(), _note_scope(message, admin), before=before))
+            hits.sort(key=note_order)
+        return self._page(hits, offset, global_limit, shared_limit, admin)
+
+    def _page(self, hits: list[dict], offset: int, global_limit: int, shared_limit: int, admin: bool) -> str:
+        """Keep both stores in one date order and label their scopes without exposing raw source IDs."""
+        cap = min(limit for limit in (DEFAULT_PASSIVE_FACTS, global_limit, shared_limit) if limit)
+        shared_count = sum("scope" in hit for hit in hits)
+        collections = f"Visible notes ({len(hits) - shared_count} global, {shared_count} shared)"
+        if not shared_limit:
+            collections = "Global summaries (shared notes off)"
+        if not global_limit:
+            collections = "Visible shared notes (global summaries off)"
         matches = "match" if len(hits) == 1 else "matches"
         lines = [
-            f"Global summaries. {len(hits)} literal {matches}. Source dates refer to posts. "
+            f"{collections}. {len(hits)} literal {matches}. Source dates refer to posts. "
             "Save dates can be later. A miss does not rule out an event."
         ]
-        editable = tool_authorized(
-            self.bot, message, "manage_note"
-        ) and "manage_note" not in (control.get("disabled_tools") or ())
+        editable = admin and "manage_note" not in (self.bot._control.get("disabled_tools") or ())
         for hit in hits[offset : offset + cap]:
             text = note_line(hit, self.bot.memory._summary_self_id)
+            if "scope" in hit:
+                scope = SHARED_SCOPE_LABELS[hit["scope"].partition(":")[0]]
+                text = f"[shared, {scope}] {text}"
+            else:
+                text = "[global] " + text
             if hit["downvotes"]:
                 text = "[downvoted] " + text
             if len(text) > NOTE_PREVIEW_CHARS:

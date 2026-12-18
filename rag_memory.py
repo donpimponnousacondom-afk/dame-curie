@@ -42,7 +42,7 @@ import aiohttp
 import numpy as np
 
 from context_budget import SHARED_NOTE_CACHE_CHARS, SHARED_NOTE_CACHE_ROWS, rank_shared_facts
-from note_recall import MAX_SUBJECT_NOTES, NoteQuery, note_time, rank_room_posts, rank_subject_notes
+from note_recall import MAX_SUBJECT_NOTES, NoteQuery, SharedScope, note_order, note_time, rank_room_posts, rank_subject_notes
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
     Activity, SUMMARY_BACKOFF_MINUTES, SUMMARY_IDLE_SECONDS, SUMMARY_MAX_WAIT_MINUTES, SUMMARY_SPLIT_MINUTES,
@@ -1257,6 +1257,14 @@ class RAGMemoryManager:
             )
 
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_kind ON vectors(kind)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS shared_note_revisions ("
+            "id TEXT PRIMARY KEY, content TEXT NOT NULL, scope TEXT NOT NULL, importance INTEGER NOT NULL, "
+            "metadata TEXT, timestamp TEXT NOT NULL, superseded_by TEXT NOT NULL, retirement TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shared_revision ON shared_note_revisions(scope, content)"
+        )
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS summary_inputs ("
             "message_id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
@@ -2509,10 +2517,9 @@ class RAGMemoryManager:
         )
         return mid, True
 
-    def manage_global_note(
-        self, action: str, *, note_id: str, content: str, actor: str, message_id: str,
-    ) -> tuple[str, str]:
-        """Keep previous wording and evidence. Only a current global note can change."""
+    @staticmethod
+    def _note_text(action: str, note_id: str, content: str) -> str:
+        """Check the complete edit request before either archive opens a transaction."""
         if action not in ("save", "replace", "retire"):
             raise ValueError("action must be save, replace or retire")
         if not isinstance(note_id, str) or bool(note_id) != (action != "save"):
@@ -2525,6 +2532,13 @@ class RAGMemoryManager:
                 raise ValueError("retire takes no content")
         elif not 1 <= len(text) <= MAX_NOTE_CHARS:
             raise ValueError(f"content must have 1 to {MAX_NOTE_CHARS} characters")
+        return text
+
+    def manage_global_note(
+        self, action: str, *, note_id: str, content: str, actor: str, message_id: str,
+    ) -> tuple[str, str]:
+        """Keep previous wording and evidence. Only a current global note can change."""
+        text = self._note_text(action, note_id, content)
         now = _utcnow_iso()
         record = {"actor_id": actor, "message_id": message_id, "action": action, "time": now}
         with self._db:
@@ -3059,6 +3073,13 @@ class RAGMemoryManager:
         importance = int(entry.get("importance") or 5)
         ts = str(entry.get("timestamp") or _utcnow_iso())
         meta = {k: v for k, v in entry.items() if k not in ("id", "content", "scope", "importance", "timestamp")}
+        source_id = meta.get("source_message_id")
+        if source_id and self._db.execute(
+            "SELECT 1 FROM shared_note_revisions WHERE scope=? AND content=? "
+            "AND json_extract(metadata,'$.source_message_id')=? LIMIT 1",
+            (scope, content, source_id),
+        ).fetchone():
+            raise ValueError("this note was retired by an administrator for the same source message")
         key = self._shared_hash(content, scope, meta)
         legacy = hashlib.sha256(_strip_for_embedding(content).encode()).hexdigest()
         rows = self._db.execute(
@@ -3128,6 +3149,18 @@ class RAGMemoryManager:
             )
             return True
 
+    def _shared_edit_key(self, context_id: str, content: str, scope: str, meta: dict) -> str:
+        """Check older identity keys too. They can differ even when the effective identity matches."""
+        key = self._shared_hash(content, scope, meta)
+        conflict = self._db.execute(
+            "SELECT metadata FROM vectors WHERE kind='shared_context' AND channel_id='' AND id!=? "
+            "AND scope=? AND content=?",
+            (str(context_id), scope, content),
+        )
+        if any(self._shared_hash(content, scope, json.loads(raw or "{}")) == key for (raw,) in conflict):
+            raise ValueError("A fact already exists with that scope and visibility. Both facts are unchanged.")
+        return key
+
     async def update_shared_context(self, context_id: str, updates: dict) -> bool:
         """Apply all changes to one snapshot and keep its identity in sync."""
         metadata_fields = {"visibility", "tags", "expires_at"}
@@ -3146,14 +3179,7 @@ class RAGMemoryManager:
         if content != previous["content"]:
             meta.pop("source_message_id", None)
             meta.pop("source_timestamp", None)
-        key = self._shared_hash(content, scope, meta)
-        conflict = self._db.execute(
-            "SELECT metadata FROM vectors WHERE kind='shared_context' AND channel_id='' AND id!=? "
-            "AND scope=? AND content=?",
-            (str(context_id), scope, content),
-        )
-        if any(self._shared_hash(content, scope, json.loads(raw or "{}")) == key for (raw,) in conflict):
-            raise ValueError("A fact already exists with that scope and visibility. Both facts are unchanged.")
+        key = self._shared_edit_key(str(context_id), content, scope, meta)
         self._db.execute(
             "UPDATE vectors SET content=?, scope=?, importance=?, metadata=?, content_hash=?, "
             "embedding=CASE WHEN content=? THEN embedding ELSE NULL END WHERE id=? AND kind='shared_context'",
@@ -3210,6 +3236,79 @@ class RAGMemoryManager:
             exp = exp.replace(tzinfo=timezone.utc)
         return exp >= now
 
+    def _visible_shared_notes(self, access: SharedScope, limit: int | None) -> list[dict]:
+        """Apply the same scopes, visibility and expiry before literal search or ranking."""
+        rows = self._recall_rows.read_shared(self._db, access.keys(), limit)
+        now = datetime.now(timezone.utc)
+        return [
+            entry for entry in rows
+            if (access.is_admin or not entry["scope"].startswith("dm:") or entry["scope"] == f"dm:{access.user}")
+            and self._shared_visible(entry["id"], entry, access.user, access.is_admin, now)
+        ]
+
+    def find_shared_notes(self, query: str, access: SharedScope, *, before: str = "") -> list[dict]:
+        """Match literal text in this conversation's eligible notes without fetching profiles."""
+        phrase = query.casefold()
+        hits = []
+        for entry in self._visible_shared_notes(access, None):
+            if phrase not in entry["content"].casefold():
+                continue
+            stamp = entry.get("source_timestamp") or entry["timestamp"]
+            if before and (not stamp or note_time(stamp).date().isoformat() >= before):
+                continue
+            hits.append({
+                "id": "shared:" + entry["id"], "content": entry["content"], "scope": entry["scope"],
+                "source_timestamp": entry.get("source_timestamp"), "timestamp": entry["timestamp"],
+                "source": "manage_note" if entry.get("source_kind") == "admin" else "watcher",
+                "downvotes": 0,
+            })
+        return hits
+
+    def manage_shared_note(
+        self, action: str, *, note_id: str, content: str, access: SharedScope, message_id: str,
+    ) -> tuple[str, str]:
+        """Replace or retire one visible note. The archive stays outside all vector searches."""
+        if not access.is_admin:
+            raise ValueError("only an administrator can replace or retire a shared note")
+        if action == "save":
+            raise ValueError("save takes no ID. Use a shared note_id only for replace or retire")
+        text = self._note_text(action, note_id, content)
+        now = _utcnow_iso()
+        record = {"actor_id": access.user, "message_id": message_id, "action": action, "time": now}
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT content, scope, importance, metadata, timestamp FROM vectors "
+                "WHERE id=? AND kind='shared_context'", (note_id,),
+            ).fetchone()
+            if not row or row["scope"] not in access.keys():
+                raise ValueError("no active shared note with that ID is available here. Search again")
+            meta = json.loads(row["metadata"] or "{}")
+            if not self._shared_visible(note_id, meta, access.user, access.is_admin, datetime.now(timezone.utc)):
+                raise ValueError("no active shared note with that ID is available here. Search again")
+            if text and row["content"] == text:
+                return "Unchanged", note_id
+            new_id = uuid.uuid4().hex if text else ""
+            self._db.execute(
+                "INSERT INTO shared_note_revisions "
+                "(id,content,scope,importance,metadata,timestamp,superseded_by,retirement) VALUES (?,?,?,?,?,?,?,?)",
+                (note_id, *row, new_id, json.dumps(record)),
+            )
+            if not text:
+                self._db.execute("DELETE FROM vectors WHERE id=?", (note_id,))
+                return "Retired", note_id
+            meta.pop("source_message_id", None)
+            meta.pop("source_timestamp", None)
+            meta.update(source_kind="admin", change=record, supersedes=[note_id])
+            key = self._shared_edit_key(note_id, text, row["scope"], meta)
+            self._db.execute(
+                "UPDATE vectors SET id=?, content=?, metadata=?, content_hash=?, timestamp=?, created_at=?, "
+                "embedding=NULL, embedding_backend='' WHERE id=?",
+                (new_id, text, json.dumps(meta), key, now, time.time(), note_id),
+            )
+        self._spawn(self._embed_and_store(new_id, text))
+        return "Replaced", new_id
+
     async def get_relevant_shared_context(
         self,
         user_id: str = "",
@@ -3229,31 +3328,8 @@ class RAGMemoryManager:
         For chat, check visibility and expiry before ranking the eligible facts.
         Other callers retain the original importance order.
         """
-        scopes = ["global"]
-        if guild_id:
-            scopes.append(f"guild:{guild_id}")
-        if channel_id:
-            scopes.append(f"channel:{channel_id}")
-        if user_id:
-            scopes.append(f"user:{user_id}")
-        if is_dm and user_id:
-            scopes.append(f"dm:{user_id}")
-
-        result = self._recall_rows.read_shared(
-            self._db, tuple(scopes), None if query is not None else max_items * 2,
-        )
-
-        # Filter DM-to-admin-only
-        if not is_admin:
-            result = [
-                e
-                for e in result
-                if not str(e.get("scope", "")).startswith("dm:")
-                or str(e.get("scope", "")) == f"dm:{user_id}"
-            ]
-
-        now = datetime.now(timezone.utc)
-        filtered = [entry for entry in result if self._shared_visible(entry["id"], entry, user_id, is_admin, now)]
+        access = SharedScope(user_id, guild_id, channel_id, is_dm, is_admin)
+        filtered = self._visible_shared_notes(access, None if query is not None else max_items * 2)
         if query is not None:
             filtered = rank_shared_facts(filtered, query, references or set())
             if shown_facts:
@@ -4048,12 +4124,7 @@ class RAGMemoryManager:
                 "source_timestamp": source, "downvotes": row["downvotes"],
                 "source": metadata.get("source"), "source_author_ids": metadata.get("source_author_ids", []),
             })
-        # A retry can commit an older statement after a newer correction.
-        matches.sort(key=lambda hit: (
-            hit["downvotes"],
-            -note_time(hit["source_timestamp"] or hit["timestamp"]).timestamp()
-            if hit["source_timestamp"] or hit["timestamp"] else float("inf"),
-        ))
+        matches.sort(key=note_order)
         return self._without_negative_matches(matches)
 
     async def rag_search(
