@@ -984,7 +984,8 @@ class RAGMemoryManager:
         import hashlib as _hashlib
 
         for r in self._db.execute(
-            "SELECT id, content FROM vectors WHERE content_hash='' OR content_hash IS NULL"
+            "SELECT id, content FROM vectors WHERE kind NOT IN ('message', 'bot_output') "
+            "AND (content_hash='' OR content_hash IS NULL)"
         ).fetchall():
             normalized = _strip_for_embedding(r["content"])
             h = _hashlib.sha256(normalized.encode("utf-8")).hexdigest()
@@ -1873,25 +1874,15 @@ class RAGMemoryManager:
           - if source='user'  → store as kind='message', full embedding
           - if content stripped of URLs/mentions/emoji is < 4 chars,
             store the row but do NOT request an embedding (cheap skip)
-          - dedupe by (channel_id, content_hash) - silent ignore on collision
+          - keep one event per message id, including identical replies
         """
-        # 2026-07-31: the multi-statement write sequence (SELECT dedup →
-        # UPDATE/INSERT → DELETE → INSERT → SELECT count → DELETE excess)
-        # is wrapped in self._lock so concurrent calls for different
-        # channels don't interleave on the same SQLite connection.
-        # Previously the Lock was created but never acquired; the bot.py
-        # channel lock serialized same-channel writes but cross-channel
-        # writes raced, producing IntegrityError on the unique content-hash
-        # index that was silently swallowed by bot.py:2997.
+        # Serialize the write and the pruning of this channel.
         async with self._lock:
             await self._add_to_channel_memory_locked(channel_id, message)
 
     async def _add_to_channel_memory_locked(
         self, channel_id: str, message: dict
     ) -> None:
-        # NOTE: body of the original add_to_channel_memory, kept under
-        # the caller's _lock to make the (SELECT existing, INSERT,
-        # DELETE excess) sequence atomic across writers.
         channel_id = str(channel_id)
         msg_id = str(message.get("message_id") or uuid.uuid4().hex)
         content = str(message.get("content") or "")
@@ -1916,13 +1907,6 @@ class RAGMemoryManager:
             should_embed = False
         else:
             should_embed = len(normalized) >= _MIN_EMBED_LEN
-
-        import hashlib as _hashlib
-
-        # Two identical tool calls are separate events. Content deduplication
-        # moved the old row to the end with its original timestamp.
-        dedup_key = f"tool:{msg_id}" if message.get("is_tool") else normalized
-        content_hash = _hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()
 
         # Build metadata from extra fields. We ENRICH with structured
         # signals the embed model can't see: author (formatted as
@@ -1971,65 +1955,21 @@ class RAGMemoryManager:
         # doesn't pollute user-message RAG results.
         kind = "bot_output" if source == "bot" else "message"
 
-        # MESSAGE_UPDATE uses the real Discord message id. Give that exact row
-        # precedence over content-hash deduplication so an edited message
-        # cannot leave its old text in the transcript (or silently collapse
-        # into a different message that happens to have the new same text).
-        # The normal idempotent create path still remains cheap: only an
-        # existing row with this exact id is removed before the usual hash
-        # collision check.
-        exact = self._db.execute(
-            "SELECT id FROM vectors WHERE id=? AND channel_id=? "
-            "AND kind IN ('message', 'bot_output') LIMIT 1",
-            (msg_id, channel_id),
-        ).fetchone()
-        if exact:
-            self._db.execute("DELETE FROM vectors WHERE id=?", (msg_id,))
-
-        # Dedupe by (channel_id, content_hash). If a row already exists
-        # with the same hash in this channel, just refresh its source/metadata
-        # and bail - no new row, no re-embed. An edited message is different:
-        # preserve its exact Discord id even if another message already has
-        # the new text. A blank hash intentionally bypasses the partial
-        # unique index, and _embed_and_store accepts it after the insert.
-        existing = self._db.execute(
-            "SELECT id FROM vectors WHERE channel_id=? AND content_hash=? "
-            "AND id != ? LIMIT 1",
-            (channel_id, content_hash, msg_id),
-        ).fetchone()
-        if existing and message.get("edited_at"):
-            content_hash = ""
-            existing = None
-        if existing:
-            # Refresh the row in place - but bump created_at so repeated
-            # identical messages (e.g. the bot saying "ok" twice) stay at
-            # the correct position in the transcript instead of pinning the
-            # original timestamp forever. Without this, get_channel_memory
-            # returns a stale ordering and the turn boundary is wrong.
-            self._db.execute(
-                "UPDATE vectors SET metadata=?, source=?, created_at=?, updated_at=? "
-                "WHERE id=?",
-                (
-                    json.dumps(metadata),
-                    source,
-                    time.time(),
-                    time.time(),
-                    existing["id"],
-                ),
-            )
-            return
-
-        # Delete any prior row with this exact message_id (idempotent re-send).
-        self._db.execute("DELETE FROM vectors WHERE id=?", (msg_id,))
-
-        # Insert main row.
+        # Only the event id identifies a message. Normalization strips links
+        # and mentions, so different messages can have the same embedding text.
+        # Leave the fact deduplication index empty and preserve order on edit.
         _now = time.time()
         self._db.execute(
             "INSERT INTO vectors "
             "(id, kind, channel_id, guild_id, author, author_id, source, content, "
             " content_hash, embedding, metadata, scope, importance, parent_id, "
             " chunk_index, downvotes, timestamp, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, '', 0, '', 0, 0, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, '', 0, '', 0, 0, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "kind=excluded.kind, channel_id=excluded.channel_id, guild_id=excluded.guild_id, "
+            "author=excluded.author, author_id=excluded.author_id, source=excluded.source, "
+            "content=excluded.content, content_hash='', embedding=NULL, embedding_backend='', "
+            "metadata=excluded.metadata, timestamp=excluded.timestamp, updated_at=excluded.updated_at",
             (
                 msg_id,
                 kind,
@@ -2039,7 +1979,6 @@ class RAGMemoryManager:
                 author_id,
                 source,
                 content[:8000],
-                content_hash,
                 json.dumps(metadata),
                 ts,
                 _now,

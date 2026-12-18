@@ -99,6 +99,43 @@ def test_shared_context(tmp_path):
     _run(run())
 
 
+def test_chat_identity_survives_matching_bodies_links_and_restart(tmp_path: Path) -> None:
+    """Keep distinct messages in order even when their embedding inputs are identical."""
+    async def run() -> None:
+        """Exercise the unique index and its boot migration against a real store."""
+        mgr = RAGMemoryManager(str(tmp_path))
+        rows = [
+            ("m1", "Alice", "11", "https://a.example/one"),
+            ("m2", "Alice", "11", "https://b.example/two"),
+            ("m3", "Alice", "11", "yes"),
+            ("m4", "Bob", "22", "yes"),
+            ("m5", "Curie", "33", "yes"),
+        ]
+        for mid, author, uid, body in rows:
+            await mgr.add_to_channel_memory("chan1", {
+                "message_id": mid, "author": author, "author_id": uid,
+                "content": body, "author_is_bot": uid == "33",
+            })
+        reopened = RAGMemoryManager(str(tmp_path))
+        actual = await reopened.get_channel_memory("chan1")
+        assert [(r["message_id"], r["author"], r["author_id"], r["content"]) for r in actual] == rows
+
+    asyncio.run(run())
+
+
+def test_edit_of_an_old_message_keeps_its_place(tmp_path: Path) -> None:
+    """An old edit must not outrank a user's later correction."""
+    async def run() -> None:
+        """Replay a gateway edit and verify both its body and its order."""
+        mgr = RAGMemoryManager(str(tmp_path))
+        for mid, content in [("a", "red"), ("b", "tan"), ("a", "tan")]:
+            await mgr.add_to_channel_memory("chan1", {"message_id": mid, "content": content})
+        seen = await mgr.get_channel_memory("chan1")
+        assert [(r["message_id"], r["content"]) for r in seen] == [("a", "tan"), ("b", "tan")]
+
+    asyncio.run(run())
+
+
 def test_message_dedup(tmp_path):
     """Adding a message with the same ID should replace, not duplicate."""
     async def run():
