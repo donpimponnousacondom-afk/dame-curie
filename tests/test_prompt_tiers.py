@@ -354,13 +354,175 @@ def test_reply_links_never_follow_tool_records_or_the_wrong_author() -> None:
         {"message_id": "63", "author": "Hazel", "author_id": "321", "content": "the brass key",
          "reply_to_message_id": "61", "reply_to_content": "stale quote"},
         {"message_id": "64", "author": "Basil", "author_id": "322", "content": "the blue key",
-         "reply_to_message_id": "62", "reply_to_author_id": "777"},
+         "reply_to_message_id": "62", "reply_to_author_id": "777", "reply_to_author": "Eve"},
         {"message_id": "65", "author": "alice", "author_id": "456", "content": "recent line"},
     ])
     bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1, "tool_history_messages": 0})
     prompt = _prompt(bot, "What did Hazel and Basil say?")
     assert "the brass key" in prompt and "the blue key" in prompt
     assert "long shell output" not in prompt and "unrelated text" not in prompt and "stale quote" not in prompt
+    assert "Eve(777)" not in prompt
+
+
+@pytest.mark.parametrize("target,first,second", [
+    ("1546111222333444555", "May", "June"),
+    ("Red Fox", "Red", "Fox"),
+])
+def test_an_exact_reference_beats_newer_partial_matches(target: str, first: str, second: str) -> None:
+    """Prefer a typed ID and recognize an entire display name before any of its parts."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "51", "author": "Red Fox", "author_id": "1546111222333444555", "content": "first post"},
+        {"message_id": "52", "author": first, "author_id": "202", "content": "other post"},
+        {"message_id": "53", "author": second, "author_id": "203", "content": "third post"},
+        {"message_id": "54", "author": "sam", "author_id": "205", "content": "chat in progress"},
+    ])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    prompt = _prompt(bot, f"Did {target} speak in May or June?")
+    assert "first post" in prompt
+    assert "other post" not in prompt and "third post" not in prompt
+
+
+@pytest.mark.parametrize("history", [1, 2])
+def test_live_reply_excludes_older_copies_but_retains_the_original_question(history: int) -> None:
+    """A resolved reply can link to an earlier post absent from Discord's live reference."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "71", "author_id": "456", "author": "alice", "content": "What colour?"},
+        {"message_id": "72", "author_id": "321", "author": "Hazel", "content": "Original orange",
+         "reply_to_message_id": "71", "reply_to_author_id": "456"},
+        {"message_id": "73", "author_id": "222", "author": "sam", "content": "A later topic"},
+    ])
+    memory.rag_search = AsyncMock(return_value=[])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": history})
+    bot.config = SimpleNamespace()
+    msg = _message()
+    parent = SimpleNamespace(id=72, author=SimpleNamespace(id=321, display_name="Hazel"), content="Corrected green")
+    msg.reference = SimpleNamespace(message_id=72, resolved=parent)
+    bot._render_reply_parent = lambda message, ref: ref.content
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What did Hazel say?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert prompt.count("Corrected green") == 1 and "Original orange" not in prompt
+    assert prompt.count("What colour?") == 1
+    assert "72" in memory.rag_search.await_args_list[-1].kwargs["exclude_ids"]
+
+
+def test_reply_labels_use_the_actual_parent_link_for_each_exchange() -> None:
+    """Two questions by one person must still have distinct answer links."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "91", "author": "Sam", "author_id": "123", "content": "What time?"},
+        {"message_id": "92", "author": "Sam", "author_id": "123", "content": "Where?"},
+        {"message_id": "93", "author": "Hazel", "author_id": "321", "content": "Noon.",
+         "reply_to_message_id": "91", "reply_to_author_id": "123", "reply_to_author": "Sam"},
+        {"message_id": "94", "author": "Basil", "author_id": "322", "content": "The lake.",
+         "reply_to_message_id": "92", "reply_to_author_id": "123", "reply_to_author": "Sam"},
+        {"message_id": "95", "author": "Jo", "author_id": "203", "content": "A different topic"},
+    ])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    prompt = _prompt(bot, "What did Hazel and Basil say?")
+    assert "post 93, reply to 91" in prompt and "post 94, reply to 92" in prompt
+
+
+def test_tight_exchange_budget_keeps_the_requested_speaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the beginning of the reply ahead of a short parent with a small lookup budget."""
+    from context_budget import allocate
+
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "71", "author_id": "456", "content": "Old question"},
+        {"message_id": "72", "author_id": "321", "author": "Hazel", "content": "The answer is green. " + "x" * 800,
+         "reply_to_message_id": "71", "timestamp": "2026-10-12T09:30:00+00:00"},
+        {"message_id": "73", "author_id": "222", "content": "new topic"},
+    ])
+    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 185})
+    monkeypatch.setattr(DameCurieBot, "_context_budget_plan", lambda *args: plan)
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1, "entity_memory_enabled": False})
+    prompt = _prompt(bot, "What did Hazel say?")
+    assert "Hazel(321)" in prompt and "The answer is green." in prompt and " local" in prompt
+    assert "Old question" not in prompt and plan.tiers["ltm"].used <= 185
+
+
+@pytest.mark.parametrize("mention", [False, True])
+def test_a_matching_name_leaves_space_for_the_actual_topic(mention: bool) -> None:
+    """A name that is also a common word must not occupy the whole recall budget."""
+    memory = _Memory()
+    rows = [
+        {"message_id": str(i), "author_id": "321", "author": "Sky", "content": f"old post {i} " + "x" * 290,
+         "reply_to_message_id": str(i - 1)} for i in range(50, 55)
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=[
+        *rows, {"message_id": "60", "author_id": "456", "content": "unrelated chat"},
+    ])
+    memory.rag_search = AsyncMock(side_effect=[[], [
+        {"id": str(i), "author_id": "277", "author": "Lee", "content": f"our telescope plans {i}", "similarity": 0.9}
+        for i in range(11, 14)
+    ]])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    bot.config = SimpleNamespace()
+    msg = _message()
+    if mention:
+        msg.mentions = [SimpleNamespace(id=321, display_name="Sky")]
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "The sky is clear tonight, any plans?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert prompt.count("our telescope plans") == 3
+    assert "old post 54" in prompt and prompt.count("old post ") <= 2
+
+
+def test_an_exchange_with_both_speakers_keeps_all_five_realistic_lengths() -> None:
+    """Keep the original question even when an unrelated earlier vector returns several topic matches."""
+    lens = (114, 553, 156, 281, 165)
+    speakers = ("456", "1", "321", "1", "321")
+    rows = [
+        {"message_id": str(1555000000000000000 + i), "author_id": uid,
+         "author": {"456": "alice", "321": "Moss Lantern", "1": "Curie"}[uid],
+         "content": f"discussion {i} " + "x" * (lens[i] - 13), "timestamp": "2026-10-12T09:30:00+00:00",
+         "reply_to_message_id": str(1555000000000000000 + i - 1)}
+        for i, uid in enumerate(speakers)
+    ]
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        *rows, {"message_id": "1556000000000000000", "author_id": "222", "content": "recent chat"},
+    ])
+    memory.rag_search = AsyncMock(side_effect=[[], [
+        {"id": str(i), "author_id": "277", "author": "Lee", "content": f"other topic {i}", "similarity": 0.9}
+        for i in range(11, 14)
+    ]])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "Did you forget Moss Lantern? We talked half an hour ago.")
+    assert all(prompt.count(f"discussion {i} ") == 1 for i in range(5))
+    assert "other topic 11" in prompt
+
+
+def test_an_author_name_can_have_decorative_symbols() -> None:
+    """Match the words of a name even if a member decorates the name with emoji."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "71", "author": "✨Hazel✨", "author_id": "321", "content": "the lapis badge"},
+        {"message_id": "72", "author": "sam", "author_id": "222", "content": "good morning"},
+    ])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    assert "the lapis badge" in _prompt(bot, "What did Hazel say?")
+
+
+def test_no_gap_inside_a_shortened_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An old short line must not replace the longer correction between it and the latest post."""
+    from context_budget import allocate
+
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "71", "author_id": "456", "content": "Old question"},
+        {"message_id": "72", "author_id": "222", "content": "Correction " + "x" * 500, "reply_to_message_id": "71"},
+        {"message_id": "73", "author_id": "321", "author": "Hazel", "content": "I agree.", "reply_to_message_id": "72"},
+        {"message_id": "74", "author_id": "222", "content": "a new topic"},
+    ])
+    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 185})
+    monkeypatch.setattr(DameCurieBot, "_context_budget_plan", lambda *args: plan)
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1, "entity_memory_enabled": False})
+    prompt = _prompt(bot, "What did Hazel say?")
+    assert "I agree." in prompt and "Old question" not in prompt
+    assert plan.tiers["ltm"].used <= 185
 
 
 def test_mention_recall_preserves_recent_facts_with_embeddings_off() -> None:

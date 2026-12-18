@@ -350,11 +350,14 @@ from operator_commands import (  # noqa: E402
 from prompt_storage import PromptStorageError, get_prompt_store  # noqa: E402
 from context_budget import (  # noqa: E402
     DEFAULT_PASSIVE_FACTS,
+    MENTION_POSTS,
+    RECALLED_CHARS,
     RECALLED_POSTS,
     WARM_CANDIDATES,
     BudgetPlan,
     Transcript,
     allocate,
+    fit_exchange,
     fit_lines,
     mentioned_posts,
     named_speakers,
@@ -2902,7 +2905,7 @@ class DameCurieBot(commands.Bot):
             return f"{rendered}\n{reactions}" if rendered else reactions
         return rendered
 
-    def _reply_parent_context_lines(self, message) -> list[str]:
+    def _reply_parent_context_lines(self, message: object, shown: set[str] | None = None) -> list[str]:
         """Full parent payload when they ping him off a reply, especially their own.
 
         If they pinged him while answering someone else, walk that person's
@@ -2914,6 +2917,8 @@ class DameCurieBot(commands.Bot):
             return []
         ref = chain[0]
         if isinstance(ref, discord.DeletedReferencedMessage):
+            if shown is not None:
+                shown.add(str(ref.id))
             # Root, 13 December 2026: she knows that the parent is gone.
             return [f"This is a reply to message {ref.id}, which was deleted. Its text and attachments are not available."]
         if not hasattr(ref, "author"):
@@ -2926,6 +2931,8 @@ class DameCurieBot(commands.Bot):
         )
         own = self._replying_to_own_message(message)
         full = self._render_reply_parent(message, ref)
+        if shown is not None and full and getattr(ref, "id", None):
+            shown.add(str(ref.id))
         pinged = self._directly_addressed(message)
         lines: list[str] = []
         if own and pinged:
@@ -2953,6 +2960,8 @@ class DameCurieBot(commands.Bot):
             prev_name = reply_target
             for ancestor in chain[1:]:
                 if isinstance(ancestor, discord.DeletedReferencedMessage):
+                    if shown is not None:
+                        shown.add(str(ancestor.id))
                     lines.append(f"{prev_name} was replying to message {ancestor.id}, which was deleted.")
                     break
                 if not hasattr(ancestor, "author"):
@@ -2966,6 +2975,8 @@ class DameCurieBot(commands.Bot):
                 body = self._render_reply_parent(message, ancestor)
                 cap = 2500
                 if body:
+                    if shown is not None and getattr(ancestor, "id", None):
+                        shown.add(str(ancestor.id))
                     lines.append(
                         f"{prev_name} was replying to {aname}({aid}), who said:\n"
                         f"{body[:cap]}"
@@ -15007,10 +15018,14 @@ class DameCurieBot(commands.Bot):
             count = min(count, 40)
         tool_limit = max(0, min(_safe_int(self._control.get("tool_history_messages"), 8), 50))
         live_id = str(getattr(message, "id", "") or "")
+        reply_ids: set[str] = set()
+        reply_lines = self._reply_parent_context_lines(message, reply_ids)
+        if live_id:
+            reply_ids.add(live_id)
         chat_indices = []
         tool_indices = []
         for index, msg in enumerate(memory):
-            if live_id and str(msg.get("message_id")) == live_id:
+            if str(msg.get("message_id")) in reply_ids:
                 continue
             if msg.get("is_tool"):
                 tool_indices.append(index)
@@ -15366,6 +15381,7 @@ class DameCurieBot(commands.Bot):
                 rag_recent = []
                 fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
                 ltm_cap = max(0, min(fact_limit, 100))
+                in_prompt = reply_ids | {str(r["message_id"]) for r in chat if r.get("message_id")}
                 if semantic:
                     # Rank a wider pool on warm turns. The final cap still applies.
                     candidates = WARM_CANDIDATES if warm_recall else 8
@@ -15395,9 +15411,6 @@ class DameCurieBot(commands.Bot):
                     # private). The guild match is exact, so a DM row never
                     # enters a server prompt. In a DM, search that DM channel only.
                     recall_guild = str(getattr(message.guild, "id", "") or "")
-                    in_prompt = {str(r["message_id"]) for r in chat if r.get("message_id")}
-                    if live_id:
-                        in_prompt.add(live_id)
                     recent_results = await self.memory.rag_search(
                         query,
                         kinds=["message", "bot_output"],
@@ -15428,10 +15441,16 @@ class DameCurieBot(commands.Bot):
                 speakers = mentioned_ids or named_speakers(
                     memory, user_message, {self_user_id, str(message.author.id)}
                 )
-                posts = mentioned_posts(memory, chat, speakers, live_id)
-                post_ids = {str(row["message_id"]) for row in posts}
-                other_hits = [row for row in rag_recent if str(row.get("id")) not in post_ids]
-                rag_recent = (posts + other_hits)[:RECALLED_POSTS]
+                posts = mentioned_posts(memory, in_prompt, speakers, live_id)
+                taken = in_prompt | {str(row["message_id"]) for row in posts}
+                other_hits = [row for row in rag_recent if str(row.get("id")) not in taken]
+                # A name alone is weak evidence. Give a conversation between
+                # the current speaker and this bot more room, but keep a topic match.
+                participants = {str(row.get("author_id")) for row in posts}
+                shared = {self_user_id, str(message.author.id)} <= participants
+                slots = min(len(posts), RECALLED_POSTS - 1 if shared else MENTION_POSTS)
+                other_hits = other_hits[:RECALLED_POSTS - slots]
+                rag_recent = posts + other_hits
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
                 # are semantically related to the current message. Only
@@ -15493,6 +15512,8 @@ class DameCurieBot(commands.Bot):
                                 dropped=rag_dropped,
                             )
                     if rag_recent:
+                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
+                        linked = []
                         rec_lines = []
                         for index, r in enumerate(rag_recent):
                             who = _recalled_author_label(
@@ -15510,25 +15531,28 @@ class DameCurieBot(commands.Bot):
                                 if row_channel and row_channel != str(message.channel.id)
                                 else ""
                             )
+                            if index < len(posts):
+                                mid = r["message_id"]
+                                link = f", reply to {r['linked_parent']}" if r.get("linked_parent") else ""
+                                prefix = f"- [{who}{stamp}, post {mid}{link}] "
+                                body = DameCurieBot._trim_middle(_stored_chat_text(r), RECALLED_CHARS)
+                                linked.append((prefix, body))
+                                continue
                             # Stored quotes can predate an edit. Keep the attribution.
                             relation = _reply_relation_bit({**r, "reply_to_content": ""})
                             note = f" {{{relation}}}" if relation else ""
-                            body = DameCurieBot._trim_middle(_stored_chat_text(r), 300)
+                            body = DameCurieBot._trim_middle(_stored_chat_text(r), RECALLED_CHARS)
                             rec_lines.append(f"- [{who}{where}{stamp}]{note} {body}")
                         # Same tier as the facts above - recalled chat and
                         # recalled facts are both "things looked up about this
                         # topic", so they share one budget rather than each
                         # getting an unbounded item count.
-                        # Fit the newest posts first. Read the exchange in the order it happened.
-                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
-                        exchange, dropped = fit_lines(rec_lines[:len(posts)], allowance)
-                        other, rec_dropped = fit_lines(
-                            rec_lines[len(posts):], allowance - sum(len(line) + 1 for line in exchange)
-                        )
-                        rec_dropped += dropped
+                        exchange = fit_exchange(linked, allowance, len(rec_lines))
+                        other, rec_dropped = fit_lines(rec_lines, allowance - sum(len(line) + 1 for line in exchange))
+                        rec_dropped += len(posts) - len(exchange)
                         if exchange:
                             dynamic_parts.append(
-                                "Earlier exchange in this channel (past messages, oldest first):\n"
+                                "Earlier messages in this channel (past exchanges, oldest first):\n"
                                 + "\n".join(reversed(exchange))
                             )
                         if other:
@@ -15827,7 +15851,7 @@ class DameCurieBot(commands.Bot):
                 + ", ".join(mention_names)
                 + f". Mentions Dame Curie: {'yes' if mentions_dame_curie else 'no'}."
             )
-        user_parts.extend(self._reply_parent_context_lines(message))
+        user_parts.extend(reply_lines)
         delivered_footer = latest_delivered_footer(self, channel_id)
         if delivered_footer:
             user_parts.append(delivered_footer)

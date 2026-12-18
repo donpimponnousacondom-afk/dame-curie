@@ -48,6 +48,7 @@ COMMON_TERMS = frozenset({
 MENTION_POSTS = 2
 RECALLED_POSTS = 5
 MIN_AUTHOR_CHARS = 3
+RECALLED_CHARS = 300
 
 # Tier order is the order they are filled and, on a tie, the order in which
 # leftover characters are offered. Transcript first: losing the running
@@ -160,26 +161,36 @@ def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> li
 
 
 def named_speakers(memory: list[dict], query: str, excluded: set[str]) -> set[str]:
-    """Match complete author names in this channel. Only a Discord ID can resolve a shared nickname."""
-    phrase = " " + " ".join(query.casefold().translate(WORD_BREAKS).split()) + " "
+    """Match complete names in this channel, preferring Discord IDs and longer names."""
+    terms = tuple("".join(c if c.isalnum() else " " for c in query.casefold()).split())
     people = {
         (str(row["author_id"]), str(row.get("author") or ""))
         for row in memory if row.get("author_id") and not row.get("is_tool")
     }
-    names: dict[str, set[str]] = {}
-    ids = set()
+    ids = {uid for uid, _ in people if uid not in excluded and uid.isdecimal() and uid in terms}
+    if ids:
+        return ids
+    names: dict[tuple[str, ...], set[str]] = {}
     for uid, author in people:
-        if uid.isdecimal() and f" {uid} " in phrase:
-            ids.add(uid)
-        name = " ".join(author.casefold().translate(WORD_BREAKS).split())
-        if len(name) >= MIN_AUTHOR_CHARS and f" {name} " in phrase:
+        name = tuple("".join(c if c.isalnum() else " " for c in author.casefold()).split())
+        if len(" ".join(name)) >= MIN_AUTHOR_CHARS and name[0] in terms:
             names.setdefault(name, set()).add(uid)
-    matches = {uid for group in names.values() if len(group) == 1 for uid in group}
-    return (ids | matches) - excluded
+    # A shorter nickname inside a longer name does not identify a second speaker.
+    covered = set()
+    for name in sorted(names, key=len, reverse=True):
+        for i, term in enumerate(terms):
+            if term != name[0] or terms[i:i + len(name)] != name:
+                continue
+            span = range(i, i + len(name))
+            if covered.isdisjoint(span):
+                covered.update(span)
+                if len(names[name]) == 1:
+                    ids.update(names[name])
+    return ids - excluded
 
 
 def mentioned_posts(
-    memory: list[dict], chat: list[dict], mentioned_ids: set[str], live_id: str,
+    memory: list[dict], visible: set[str], mentioned_ids: set[str], live_id: str,
 ) -> list[dict]:
     """Find a speaker's latest Discord post and its reply chain in the current room."""
     if not mentioned_ids:
@@ -198,7 +209,6 @@ def mentioned_posts(
 
     # Visit one level at a time so both speakers have room. Use the actual
     # parent rows, since the text quoted at reply time can predate an edit.
-    visible = {str(row.get("message_id")) for row in chat}
     pending = deque(sorted(latest.values(), reverse=True)[:MENTION_POSTS])
     selected = {}
     visited = set()
@@ -208,16 +218,33 @@ def mentioned_posts(
             continue
         visited.add(mid)
         row = by_id[str(mid)]
-        if str(mid) not in visible:
-            selected[mid] = row
-            if len(selected) == RECALLED_POSTS:
-                break
         parent = str(row.get("reply_to_message_id") or "")
         if parent in by_id and int(parent) < mid:
             expected = str(row.get("reply_to_author_id") or "")
             if not expected or expected == str(by_id[parent].get("author_id")):
                 pending.append(int(parent))
+                row = {**row, "linked_parent": parent}
+        if str(mid) not in visible:
+            selected[mid] = row
+            if len(selected) == RECALLED_POSTS:
+                break
     return [selected[key] for key in sorted(selected, reverse=True)]
+
+
+def fit_exchange(lines: list[tuple[str, str]], budget: int, other_count: int) -> list[str]:
+    """Keep the latest contiguous replies. Short posts can share the space of a single preview."""
+    room = (RECALLED_POSTS - other_count) * RECALLED_CHARS
+    kept = []
+    for prefix, body in lines:
+        available = min(room, budget - len(prefix))
+        if available < len(body):
+            if not kept and available > 3:
+                kept.append(prefix + body[:available - 3] + "...")
+            break
+        kept.append(prefix + body)
+        room -= len(body)
+        budget -= len(prefix) + len(body) + 1
+    return kept
 
 
 class Transcript(str):

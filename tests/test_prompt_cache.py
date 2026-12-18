@@ -473,7 +473,7 @@ def test_stored_exchange_and_recent_chat_share_the_outgoing_budget() -> None:
     assert payload == {"model": "model", "tools": schemas, "messages": messages, **settings}
     text = "\n".join(m["content"] for m in payload["messages"])
     assert "later 153" in text and "later 0 " not in text
-    assert "Earlier exchange in this channel" in text
+    assert "Earlier messages in this channel" in text
     assert _format_context_timestamp(when, relative=False) in text
     assert text.count("Yes, with a twig.") == 1 and text.index("Did you fix") < text.index("Yes, with")
     assert len(text) + len(json.dumps(schemas, separators=(",", ":"), ensure_ascii=False)) <= 72000
