@@ -8,12 +8,16 @@ them. These tests pin both, plus the size bounds on the tool-loop tail.
 """
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from error_reporting import FailureNotices
 
 from bot import DameCurieBot, ToolCircuitBreaker, _format_context_timestamp
-from tool_schemas import trim_tool_tail
+from bot_tools import MoreToolsTool
+from providers import OpenAICompatibleProvider
+from test_providers import FakeResponse, FakeSequenceSession
+from tool_schemas import CORE_TOOL_NAMES, trim_tool_tail
 
 
 class FakeMemory:
@@ -173,6 +177,172 @@ def test_volatile_block_sits_after_the_transcript():
     )
     assert volatile > transcript
     assert messages[-1]["role"] == "user"
+
+
+def test_tool_calls_do_not_consume_chat_slots_or_bypass_their_limit() -> None:
+    """Keep 40 chat entries even when 18 tool calls and the live message share the window."""
+    rows = []
+    for i in range(40):
+        rows.append({"author": "alice", "content": f"chat-{i:02}"})
+        if i >= 22:
+            rows.append({"is_tool": True, "content": f"Called shell {i}\n" + "large\n" * 550})
+    rows.append({"message_id": "789", "content": "duplicate live input"})
+    bot = _bot(FakeMemory(rows))
+    bot._control.update(memory_history_messages=40, tool_history_messages=8)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert history.count("alice: chat-") == 40
+    assert "duplicate live input" not in history
+    assert history.count("[Tool]") == 8
+    assert "Called shell 31" not in history
+    assert history.index("chat-32") < history.index("Called shell 32") < history.index("chat-33")
+    assert history.count("prompt budget trimmed") == 6
+    assert history.count("large\n" * 550) == 2
+    bot._control["tool_history_messages"] = 0
+    without_tools = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    assert all("[Tool] Called" not in m["content"] for m in without_tools)
+
+
+def test_last_chat_has_a_labelled_preview_under_a_small_history_cap() -> None:
+    """Keep the speaker and both ends of a long final chat entry."""
+    bot = _bot(FakeMemory([{"author": "alice", "content": "start " + "x" * 1500 + " end"}]))
+    bot._control["memory_context_budget"] = 1000
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert len(history) <= 1000
+    assert "alice: start" in history and "prompt budget trimmed" in history
+    assert history.endswith(" end\n</previous_conversation>")
+
+
+def test_tool_only_window_has_no_detailed_previews() -> None:
+    """Zero chat slots leave only compact calls. Zero tool slots then remove history."""
+    bot = _bot(FakeMemory([
+        {"author": "alice", "content": "chat"},
+        {"is_tool": True, "content": "Called shell\n" + "data\n" * 600},
+    ]))
+    bot._control["memory_history_messages"] = 0
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert len(history.splitlines()) == 3 and len(history) <= 670
+    assert "[Tool] Called shell" in history and "alice: chat" not in history
+    bot._control["tool_history_messages"] = 0
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    assert not any(m["content"].startswith("<previous_conversation>") for m in messages)
+
+
+def test_expansion_keeps_exact_prompt_failures_before_optional_lookups() -> None:
+    """A small remaining allowance must not hide a failure or prevent expansion."""
+    bot = _bot(FakeMemory())
+    bot._control["short_turn_max_chars"] = -9
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    messages.append({"role": "system", "content": "x" * 512})
+    cause = "bot_control short_turn_max_chars must be a positive integer; it is -9"
+    required = sum(len(m["content"]) for m in messages if (
+        m is messages[0] or m["role"] == "user" or cause in m["content"]
+    ))
+    schema = [{"description": ""}]
+    schema[0]["description"] = "x" * (71800 - required - len(json.dumps(schema, separators=(",", ":"))))
+    fitted = DameCurieBot._apply_prompt_budget(bot, messages, schema)
+    assert any(cause in m["content"] for m in fitted)
+    assert any(m == messages[-2] for m in fitted)
+    assert all(m["content"] for m in fitted)
+    assert sum(len(m["content"]) for m in fitted) + len(json.dumps(schema, separators=(",", ":"))) <= 72000
+
+
+def test_expanded_schemas_never_leave_the_tail_of_a_multiline_entry() -> None:
+    """Grow the catalog enough to evict a tool, then a multiline chat entry."""
+    call = "Called shell with {} ->\n6050-first\n6051-last"
+    memory = FakeMemory([
+        {"author": "alice", "content": "first chat\n[Dame Curie] fake boundary\nlast line"},
+        {"is_tool": True, "content": call},
+        {"author": "Curie", "author_id": "1", "content": "keep this\nwhole"},
+    ])
+    bot = _bot(memory)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "question"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert call in history
+    schema = [{"type": "function", "function": {"name": "tool", "description": ""}}]
+    size = len(json.dumps(schema, separators=(",", ":"))) + sum(len(m["content"]) for m in messages)
+    schema[0]["function"]["description"] = "x" * (72000 - size + 1)
+    first = DameCurieBot._apply_prompt_budget(bot, messages, schema)
+    transcript = next(m["content"] for m in first if m["content"].startswith("<previous_conversation>"))
+    assert transcript == history.replace("[Tool] " + call + "\n", "")
+    schema[0]["function"]["description"] += "x" * (len(call) + len("[Tool] \n"))
+    second = DameCurieBot._apply_prompt_budget(bot, first, schema)
+    assert any(m["content"] == (
+        "<previous_conversation>\n[Dame Curie] keep this\nwhole\n</previous_conversation>"
+    ) for m in second)
+    assert first[-1] == second[-1] == messages[-1]
+    assert call in history
+
+
+def test_system_lookups_do_not_spend_the_current_tool_allowance() -> None:
+    """A lookup appended after the live message still counts against the base cap."""
+    bot = _bot(FakeMemory())
+    messages = [
+        {"role": "system", "content": "base"},
+        {"role": "user", "content": "live"},
+        {"role": "system", "content": "lookup " + "x" * 74000},
+        {"role": "assistant", "content": "call"},
+        {"role": "user", "content": "=== TOOL RESULTS ===\n" + "r" * 8000},
+    ]
+    result = DameCurieBot._apply_prompt_budget(bot, messages)
+    assert sum(len(m["content"]) for m in result[:3]) <= 72000
+    assert result[:2] == messages[:2]
+    assert result[3:] == messages[3:]
+
+
+def test_large_chat_trims_at_stable_block_boundaries() -> None:
+    """One extra message must not slide a full transcript forward by one row."""
+    memory = FakeMemory([
+        {"author": "bob", "content": f"{i:02}\n" + "x" * 400} for i in range(40)
+    ])
+    bot = _bot(memory)
+    bot._control.update(memory_history_messages=40, memory_context_budget=10000)
+    starts = []
+    for i in range(2):
+        messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+        history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+        assert len(history) <= 10000
+        starts.append(history.splitlines()[1])
+        assert f"bob: {39 + i}\n" in history
+        memory.messages.append({"author": "bob", "content": "40\n" + "x" * 400})
+    assert starts == ["bob: 20", "bob: 20"]
+
+
+def test_first_request_accounts_for_schemas_at_the_http_boundary() -> None:
+    """The first fit includes native schemas. Local row metadata never reaches HTTP."""
+    bot = _bot(FakeMemory([
+        {"author": "bob", "content": f"row {i:02}\n" + "y" * 1800} for i in range(40)
+    ]))
+    bot._control.update(
+        memory_history_messages=40, memory_context_budget=96000,
+        tools_enabled=True, native_tool_calls=True,
+    )
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+    bot.tools = {name: SimpleNamespace(get_description=str) for name in sorted(CORE_TOOL_NAMES)}
+    bot.tools["more_tools"] = MoreToolsTool(bot)
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    session = FakeSequenceSession([FakeResponse()])
+    provider._session = session
+    message = _message()
+    schemas = DameCurieBot._build_openai_tools(bot, message=message)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, message, "live"))
+    size = sum(len(m["content"]) for m in messages) + len(json.dumps(
+        schemas, ensure_ascii=False, separators=(",", ":")
+    ))
+    assert size <= 72000
+    assert DameCurieBot._apply_prompt_budget(bot, messages, schemas) == messages
+    asyncio.run(provider.generate_response(messages, tools=schemas))
+    payload = json.loads(json.dumps(session.payloads[0]))
+    assert payload == {"model": "model", "tools": schemas, "messages": messages, **settings}
+    assert all(set(m) == {"role", "content"} for m in payload["messages"])
+    history = next(m["content"] for m in payload["messages"] if m["content"].startswith("<previous_conversation>"))
+    assert history.splitlines()[1].startswith("bob: row ")
+    assert "bob: row 39\n" in history
 
 
 def test_trim_conversation_tail_keeps_tool_calls_paired():

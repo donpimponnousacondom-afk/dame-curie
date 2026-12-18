@@ -548,6 +548,8 @@ def test_no_response_tool_results_do_not_trigger_followup():
 
 
 def test_prompt_budget_trims_large_background_blocks():
+    from context_budget import Transcript
+
     bot = SimpleNamespace(
         _failure_notices=FailureNotices(),
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
@@ -558,9 +560,9 @@ def test_prompt_budget_trims_large_background_blocks():
     catalog = {"role": "system", "content": "## Available tools\n" + "t" * 300}
     server = {"role": "system", "content": "Server-specific instructions:\n" + "s" * 300}
     filler = {"role": "system", "content": "Unprotected system filler " + "u" * 20000}
-    history = "<previous_conversation>\n" + "".join(
-        f"history {index} " + "h" * 140 + "\n" for index in range(350)
-    ) + "</previous_conversation>"
+    history = Transcript.render(
+        [(False, f"history {index} " + "h" * 140) for index in range(350)], block=5
+    )
     paired_call = {
         "role": "assistant",
         "tool_calls": [

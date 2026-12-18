@@ -158,12 +158,38 @@ def test_update_server_prompt_rejects_non_admin(bot, non_admin_msg, text):
     assert bot.memory.get_server_prompt("12345") == "original server prompt"
 
 
-def test_update_server_prompt_requires_server_id(bot, admin_msg):
-    async def run():
-        tool = UpdateServerPromptTool(bot)
-        return await tool.execute(admin_msg, server_id="", text="hi")
-    result = asyncio.run(run())
+def test_update_server_prompt_rejects_blank_server_id(
+    bot: SimpleNamespace, admin_msg: SimpleNamespace,
+) -> None:
+    """An explicit blank target is invalid."""
+    tool = UpdateServerPromptTool(bot)
+    result = asyncio.run(tool.execute(admin_msg, server_id="", text="hi"))
     assert "server_id" in result.lower()
+
+
+@pytest.mark.parametrize("target", ["DM", "12345"])
+def test_omitted_prompt_target_uses_the_current_conversation(
+    bot: SimpleNamespace, admin_msg: SimpleNamespace, target: str,
+) -> None:
+    """Use the same target as the prompt command. Never change another prompt."""
+    admin_msg.guild = None if target == "DM" else SimpleNamespace(id=int(target))
+    other = "12345" if target == "DM" else "DM"
+    bot.memory.set_server_prompt(other, "untouched")
+    tool = UpdateServerPromptTool(bot)
+    result = asyncio.run(tool.execute(admin_msg, text="new prompt"))
+    assert f"updated for server_id={target}" in result
+    assert bot.memory.get_server_prompt(target) == "new prompt"
+    assert bot.memory.get_server_prompt(other) == "untouched"
+
+
+def test_missing_prompt_text_cannot_clear_a_prompt(
+    bot: SimpleNamespace, admin_msg: SimpleNamespace,
+) -> None:
+    """An omitted required argument cannot be a clear request."""
+    bot.memory.set_server_prompt("DM", "retain")
+    result = asyncio.run(UpdateServerPromptTool(bot).execute(admin_msg, server_id="DM"))
+    assert "'text' is required" in result
+    assert bot.memory.get_server_prompt("DM") == "retain"
 
 
 def test_update_server_prompt_clears_on_empty(bot, admin_msg):

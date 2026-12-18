@@ -1,5 +1,6 @@
 """Tests for RAGMemoryManager (replaces old MemoryManager tests)."""
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -121,6 +122,22 @@ def test_message_dedup(tmp_path):
         assert mem[0]["content"] == "updated"
 
     _run(run())
+
+
+def test_repeated_tool_calls_keep_their_own_timestamps(tmp_path: Path) -> None:
+    """An identical discovery call can occur before and after the same chat message."""
+    async def run() -> None:
+        """Check storage order with two calls and one chat row."""
+        mgr = RAGMemoryManager(str(tmp_path))
+        call = {"is_tool": True, "author": "Tool", "content": "Called more_tools with workflow"}
+        await mgr.add_to_channel_memory("chan1", {**call, "timestamp": "first"})
+        await mgr.add_to_channel_memory("chan1", {"content": "hello", "timestamp": "middle"})
+        await mgr.add_to_channel_memory("chan1", {**call, "timestamp": "last"})
+        rows = await mgr.get_channel_memory("chan1")
+        assert [row["timestamp"] for row in rows] == ["first", "middle", "last"]
+        assert rows[0]["message_id"] != rows[-1]["message_id"]
+
+    asyncio.run(run())
 
 
 def test_shared_context_accepts_budget_and_hides_expired_admin_facts(tmp_path):
