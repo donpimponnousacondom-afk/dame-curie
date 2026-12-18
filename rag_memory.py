@@ -486,7 +486,8 @@ class _RecallRows:
         self.rows: OrderedDict[int, _RecallRow] = OrderedDict()
         self.size = 0
         self.version = -1
-        self.shared: tuple[tuple[str, ...], int, list[dict]] | None = None
+        self.shared: OrderedDict[tuple[str, ...], list[dict]] = OrderedDict()
+        self.shared_version = -1
         db.create_function("invalidate_recall", -1, self._discard)
         for event, keys in (
             ("INSERT", "NEW.kind='shared_context', NEW.rowid"),
@@ -500,11 +501,22 @@ class _RecallRows:
 
         self.schema = db.execute("PRAGMA main.schema_version").fetchone()[0]
         self.temp_schema = db.execute("PRAGMA temp.schema_version").fetchone()[0]
+        self.triggers = self._invalidation_triggers(db)
+
+    @staticmethod
+    def _invalidation_triggers(db: sqlite3.Connection) -> tuple[str, ...]:
+        """Resume reuse after unrelated schema changes only when all invalidation triggers still match."""
+        return tuple(
+            row[0] for row in db.execute(
+                "SELECT sql FROM sqlite_temp_schema WHERE type='trigger' "
+                "AND name GLOB 'invalidate_recall_*' ORDER BY name"
+            )
+        )
 
     def _discard(self, shared: int, *positions: int) -> None:
         """A rollback can evict a valid entry. It can never leave an uncommitted entry in the cache."""
         if shared:
-            self.shared = None
+            self.shared.clear()
         for position in positions:
             previous = self.rows.pop(position, None)
             if previous is not None:
@@ -570,7 +582,7 @@ class _RecallRows:
     def read_shared(
         self, db: sqlite3.Connection, scopes: tuple[str, ...], limit: int | None,
     ) -> list[dict]:
-        """Reuse one full set of decoded notes before any visibility checks or ranking."""
+        """Reuse decoded notes for recent speakers before any visibility checks or ranking."""
         placeholders = ",".join("?" * len(scopes))
         source = f"FROM vectors WHERE kind='shared_context' AND scope IN ({placeholders})"
         sql = (
@@ -587,13 +599,19 @@ class _RecallRows:
             schema = db.execute("PRAGMA main.schema_version").fetchone()[0]
             temp_schema = db.execute("PRAGMA temp.schema_version").fetchone()[0]
             if schema != self.schema or temp_schema != self.temp_schema:
-                self.shared = None
-                return [_decode_shared_note(row) for row in db.execute(sql, params).fetchall()]
+                self.shared.clear()
+                if self._invalidation_triggers(db) != self.triggers:
+                    return [_decode_shared_note(row) for row in db.execute(sql, params).fetchall()]
+                self.schema, self.temp_schema = schema, temp_schema
             version = db.execute("PRAGMA data_version").fetchone()[0]
-            if self.shared is not None and self.shared[:2] == (scopes, version):
-                notes = self.shared[2]
+            if version != self.shared_version:
+                self.shared.clear()
+                self.shared_version = version
+            if scopes in self.shared:
+                notes = self.shared.pop(scopes)
                 # REPLACE can delete a shared note without firing its DELETE trigger.
                 if db.execute("SELECT COUNT(*) " + source, scopes).fetchone()[0] == len(notes):
+                    self.shared[scopes] = notes
                     return notes
             rows = db.execute(sql, params).fetchall()
         notes = [_decode_shared_note(row) for row in rows]
@@ -601,7 +619,9 @@ class _RecallRows:
             len(value) <= SHARED_NOTE_CACHE_CHARS
             for row in rows for value in row if isinstance(value, (str, bytes))
         ):
-            self.shared = scopes, version, notes
+            while len(self.shared) >= 4 or sum(map(len, self.shared.values())) + len(notes) > SHARED_NOTE_CACHE_ROWS:
+                self.shared.popitem(last=False)
+            self.shared[scopes] = notes
         return notes
 
 

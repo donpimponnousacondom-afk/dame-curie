@@ -98,7 +98,7 @@ def test_oversized_notes_stay_searchable_without_occupying_caches(
         assert {hit["id"] for hit in result} == {"9", "10"}
     assert rag._shared_metadata.cache_info().currsize == 1
     assert context_budget._shared_terms.cache_info().currsize == 0
-    assert memory._recall_rows.shared is None
+    assert not memory._recall_rows.shared
 
 
 def test_shared_snapshot_tracks_kind_changes_and_replacements(
@@ -148,7 +148,7 @@ def test_shared_snapshot_respects_size_and_schema_changes(
     for text in ("Green cabin", "Red cabin"):
         asyncio.run(memory.add_shared_context({"content": text}))
     assert len(asyncio.run(search(query="cabin"))) == 2
-    assert memory._recall_rows.shared is None
+    assert not memory._recall_rows.shared
     db = memory._db
     db.execute("DELETE FROM vectors WHERE content='Green cabin'")
     assert len(asyncio.run(search(query="cabin"))) == 1
@@ -234,3 +234,32 @@ def test_expiry_and_permissions_are_live_and_returned_data_is_independent(
     stamp = expiry + timedelta(seconds=1)
     assert not asyncio.run(search(query="sailing", user_id="77"))
     assert not asyncio.run(search(query="sailing", user_id="1", is_admin=True))
+
+
+def test_alternating_speakers_reuse_only_their_own_scopes(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two active speakers can alternate without decoding the same room on every turn."""
+    for person in ("1", "2", "3"):
+        asyncio.run(
+            memory.add_shared_context(
+                {"content": f"Cabin {person}", "scope": f"user:{person}"}
+            )
+        )
+    decode = Mock(wraps=rag._decode_shared_note)
+    monkeypatch.setattr(rag, "_decode_shared_note", decode)
+    monkeypatch.setattr(rag, "SHARED_NOTE_CACHE_ROWS", 2)
+    for person in ("1", "2", "1", "2"):
+        rows = asyncio.run(
+            memory.get_relevant_shared_context(user_id=person, query="cabin")
+        )
+        assert [row["content"] for row in rows] == [f"Cabin {person}"]
+    assert decode.call_count == 2
+    memory._db.execute("CREATE TABLE unrelated (id INTEGER)")
+    for person in ("3", "3", "2", "2", "1"):
+        rows = asyncio.run(
+            memory.get_relevant_shared_context(user_id=person, query="cabin")
+        )
+        assert [row["content"] for row in rows] == [f"Cabin {person}"]
+    assert decode.call_count == 5
+    assert sum(map(len, memory._recall_rows.shared.values())) == 2
