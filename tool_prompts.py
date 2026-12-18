@@ -73,9 +73,8 @@ TOOL_PROTOCOL = (
     "someone mentions a problem.\n"
     "For requested tasks, use the matching tools and finish the work. Never describe an action instead of doing it. "
     "Verify the result. Ask only when you need an answer to proceed.\n"
-    "For chat memories, use the conversation and earlier notes first. "
-    "A public web result cannot establish what someone said here. "
-    "Use the available chat tools for missing details. Answer from what you find. "
+    "Use chat history for what people said here. Public web results cannot establish that. "
+    "Once the original post answers the question, stop searching. "
     "Skip tool names, scan counts and IDs unless asked.\n"
     "For quick lookups, call the tool without a progress message unless asked. "
     "Send the finished answer with send_message. It ends the turn. Use it to ask a question if you must wait for input. "
@@ -243,15 +242,21 @@ def tool_system_prompt(
             "\n\nCall only tools listed above. For an absent tool, call more_tools(group=...) first. "
             "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
+    if {"search_transcript", "search_messages", "search_notes", "manage_note"}.intersection(names):
+        header += (
+            "\nQuote only the speaker's own words from their original post. "
+            "Your earlier replies (you/) and summaries cannot establish someone else's wording. "
+            "If you only have the gist, paraphrase it."
+        )
     if "search_transcript" in names:
         header += (
-            "\nUse search_transcript for older chat. Search by author name or ID, phrase or date. "
-            "Open the exchange around a hit with around_id. For exact wording, find the speaker's post first."
-            " Quote only words you can see in the original message. If you only have a summary, paraphrase it."
+            "\nFor earlier exchanges and quotes missing here, start with search_transcript. "
+            "Set author to the speaker's name or ID. Add a phrase or date if needed. "
+            "Use around_id for the full saved post and nearby replies."
         )
     if "search_messages" in names:
         header += (
-            "\nUse search_messages for exact Discord posts. For another room's latest posts, "
+            "\nUse search_messages for live Discord history or gaps in stored chat. For another room's latest posts, "
             "pass its channel_id without guessing a phrase. A room mention gives its ID. "
             "Use author_id to filter the speaker. A query only matches text. "
             "Trust current tool schemas and results over past claims about capabilities."
@@ -269,7 +274,7 @@ def tool_system_prompt(
             "\nUse manage_note for a lasting fact an admin asks you to save or correct. "
             "A saved global note can surface in other conversations. "
             "For a change, search first and check the exact match. Keep the latest wording. "
-            "Your previous answers do not prove a claim. "
+            "Your own replies cannot confirm a fact. "
             "Confirm a successful change briefly. Do not recite IDs unless asked."
         )
     if "spawn_background" in names:

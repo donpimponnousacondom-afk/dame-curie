@@ -111,6 +111,7 @@ def test_old_and_new_evidence_survive_a_cold_topic_change_at_http(
     payload = json.loads(json.dumps(provider._session.payloads[0]))
     assert payload == {"model": "model", "messages": messages, **settings}
     text = "\n".join(m["content"] for m in payload["messages"])
+    assert "Global notes (summaries" in text
     assert "[saved 2026-10-15] Marigold explained rules" in text
     assert "[source 2026-12-17] Marigold reminded" in text
     assert text.count("Python discussion") == 3

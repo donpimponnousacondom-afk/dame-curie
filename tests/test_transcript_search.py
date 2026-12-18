@@ -86,6 +86,22 @@ def test_readable_server_rooms_only(archive: Archive) -> None:
         channel.history.assert_not_called()
 
 
+def test_self_paraphrases_stay_distinct_from_a_speakers_own_words(archive: Archive) -> None:
+    """A later reply can give different wording from the speaker's own message."""
+    tool, request = archive
+    retain(archive, 91, "I'll take the green mug.", author="Lily", author_is_bot=True)
+    retain(archive, 92, "Lily asked for a green mug.", author="Lily", author_id="1", author_is_bot=True)
+    retain(archive, 93, "What mug?", author="Lily", author_id="93")
+    page = asyncio.run(tool.execute(request, query="mug"))
+    assert "you/Lily (1): Lily asked for a green mug." in page
+    assert "Lily (31) [bot]: I'll take the green mug." in page
+    assert "Lily (93): What mug?" in page
+    own = asyncio.run(tool.execute(request, author="1"))
+    assert "you/Lily (1):" in own and "Lily (31)" not in own
+    speaker = asyncio.run(tool.execute(request, author="31"))
+    assert "the green mug." in speaker and "a green mug." not in speaker
+
+
 def test_voice_channel_text_includes_the_current_room(archive: Archive) -> None:
     """The current room need not appear in the text channel directory."""
     tool, request = archive

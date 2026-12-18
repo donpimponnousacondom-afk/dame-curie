@@ -66,6 +66,19 @@ def test_open_a_room_without_guessing_a_word() -> None:
     assert other.history.call_args.kwargs["before"].id == 721
 
 
+def test_live_rooms_label_self_and_other_bots_by_id() -> None:
+    """Names alone cannot distinguish a speaker from a bot repeating the line."""
+    own = message("a green mug", message_id=100, author_id=1)
+    original = message("the green mug", message_id=99, author_id=332)
+    own.author.display_name = original.author.display_name = "Lily"
+    own.author.bot = original.author.bot = True
+    tool, request = setup(room(48, own, original))
+    for filters in ({"channel_id": "48"}, {"query": "mug"}):
+        page = asyncio.run(tool.execute(request, **filters))
+        assert "you/Lily (1): a green mug" in page
+        assert "Lily (332) [bot]: the green mug" in page
+
+
 def test_filter_another_room_by_speaker_and_phrase() -> None:
     """A query in one room never widens even when another room contains a matching word."""
     old = message("x" * 540 + " the ferry is late", message_id=101, author_id=321)

@@ -12,7 +12,13 @@ from typing import Any
 
 import discord
 
-from discord_history import MAX_EXCERPT, _discord_id, _history_error, _history_target
+from discord_history import (
+    MAX_EXCERPT,
+    _discord_id,
+    _history_error,
+    _history_target,
+    _speaker_label,
+)
 from error_reporting import capture_incident, describe_failure
 from note_recall import note_time
 from tools import Tool
@@ -213,14 +219,14 @@ def _snippet(text: str, phrase: str) -> str:
 
 
 def _render(
-    db: sqlite3.Connection, search: Search, page: list[Hit], rooms: dict[str, str]
+    db: sqlite3.Connection, search: Search, page: list[Hit], rooms: dict[str, str], own_id: int
 ) -> str:
     """Read only the selected revisions so a concurrent edit cannot change the evidence."""
     links = {hit.id: hit for hit in page}
     lines = []
     for hit in page:
         row = db.execute(
-            "SELECT author, content FROM vectors WHERE id=? AND guild_id=? "
+            "SELECT author, content, kind FROM vectors WHERE id=? AND guild_id=? "
             "AND channel_id=? AND author_id=? AND updated_at=?",
             (hit.id, search.guild, hit.room, hit.author, hit.revision),
         ).fetchone()
@@ -233,9 +239,10 @@ def _render(
             link = f" reply_to={hit.parent}"
         text = _stored_chat_text({"timestamp": hit.time, "content": row[1]})
         body = text if hit.id == search.around else _snippet(text, search.phrase)
+        speaker = _speaker_label(row[0], hit.author, row[2] == "bot_output", own_id)
         lines.append(
             f"[{hit.time.isoformat(timespec='seconds')} {rooms[hit.room]} ({hit.room}) "
-            f"message_id={hit.id}{link}] {row[0]} ({hit.author}) {body}"
+            f"message_id={hit.id}{link}] {speaker}: {body}"
         )
     return "\n".join(lines)
 
@@ -246,7 +253,7 @@ class SearchTranscriptTool(Tool):
     def get_description(self) -> str:
         """Separate retained evidence from recent live posts and global summaries."""
         return (
-            "Search retained Discord chat by literal phrase, speaker or local date. "
+            "Find earlier Discord messages and quotes. Use author for the speaker, query for literal text. "
             "Omit channel_id for readable server rooms and active threads, or this DM. "
             "Use around_id with optional channel_id and limit for the full saved post, its replies and nearby messages. "
             "Retention is incomplete. A miss cannot establish absence."
@@ -392,4 +399,4 @@ class SearchTranscriptTool(Tool):
                 heading += (
                     f" Continue with the same filters and offset={offset + limit}."
                 )
-        return heading + "\n" + _render(self.bot.memory._db, search, page, rooms)
+        return heading + "\n" + _render(self.bot.memory._db, search, page, rooms, self.bot.user.id)

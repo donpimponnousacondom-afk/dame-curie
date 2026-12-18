@@ -747,10 +747,13 @@ def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot)
     request = Message()
     tools = work_bot._build_openai_tools(message=request)
     system = work_bot._tool_system_prompt(message=request)
-    assert "Use search_transcript for older chat" in system
-    assert "Quote only words you can see in the original message." in system
-    assert "If you only have a summary, paraphrase it." in system
-    assert "Use search_messages for exact Discord posts" in system
+    assert "start with search_transcript" in system
+    assert "Set author to the speaker's name or ID" in system
+    assert "Quote only the speaker's own words" in system
+    assert "Your earlier replies" in system
+    assert "Use search_messages for live Discord" in system
+    assert "Use search_messages for exact Discord posts" not in system
+    assert "manage_note" not in system
     assert "search_notes" in system
     messages = [
         {"role": "system", "content": system},
