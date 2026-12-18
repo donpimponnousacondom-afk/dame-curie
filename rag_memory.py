@@ -2784,10 +2784,11 @@ class RAGMemoryManager:
             }
             try:
                 meta = json.loads(row["metadata"] or "{}")
+                if not isinstance(meta, dict):
+                    raise ValueError("metadata must be an object")
                 entry.update(meta)
-            except Exception as e:
-                # Corrupt metadata JSON: the row is still usable without it.
-                logger.debug("Bad metadata JSON on row %s: %s", row["id"], e)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"shared fact {row['id']} metadata: {type(exc).__name__}: {exc}") from exc
             result.append(entry)
 
         # Filter DM-to-admin-only
@@ -2817,8 +2818,8 @@ class RAGMemoryManager:
                         exp = exp.replace(tzinfo=timezone.utc)
                     if exp < now:
                         continue
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"shared fact {entry['id']} expiry: {exc}") from exc
             filtered.append(entry)
         if query is not None:
             filtered = rank_shared_facts(filtered, query, references or set())

@@ -2,7 +2,7 @@
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from bot import DameCurieBot
 from rag_memory import RAGMemoryManager
@@ -163,8 +163,6 @@ def test_message_dedup(tmp_path):
 
 def test_each_send_keeps_its_own_discord_delivery_ids(tmp_path: Path) -> None:
     """Confirm that returned Discord IDs survive dispatch and a memory reload."""
-    from unittest.mock import AsyncMock
-
     from bot_tools import SendMessageTool
     from test_prompt_cache import _bot, _message
 
@@ -218,6 +216,60 @@ def test_repeated_tool_calls_keep_their_own_timestamps(tmp_path: Path) -> None:
         assert rows[0]["message_id"] != rows[-1]["message_id"]
 
     asyncio.run(run())
+
+
+def test_chat_uses_subject_tags_and_dates_without_reciting_rank(tmp_path: Path) -> None:
+    """A rare conversational word cannot outrank the topic of an older note."""
+    from test_prompt_tiers import _bot, _message
+
+    async def run() -> None:
+        """Check the selected note on a live query and on a short follow-up."""
+        manager = RAGMemoryManager(str(tmp_path))
+        await manager.add_shared_context({
+            "content": "The blue flag belongs to Hazel.", "scope": "guild:22",
+            "importance": 5, "tags": ["hazel"], "timestamp": "2024-01-01T10:00:00+00:00",
+        })
+        await manager.add_shared_context({
+            "content": "Do you remember what we agreed about the motor?", "scope": "guild:22", "importance": 9,
+        })
+        manager.get_channel_memory = AsyncMock(return_value=[
+            {"message_id": "71", "author": "alice", "author_id": "456", "content": "I just spoke to Hazel."},
+        ])
+        bot = _bot(manager, {
+            "cross_context_enabled": True, "cross_context_max_items": 1, "entity_memory_enabled": False,
+        })
+        bot._is_admin = lambda uid: False
+        msg = _message()
+        msg.guild = SimpleNamespace(id=22)
+        for question in ("What do you remember about Hazel?", "What do you remember about her?"):
+            result = await DameCurieBot._build_messages(bot, msg, question)
+            prompt = "\n".join(str(m["content"]) for m in result)
+            assert "The blue flag belongs to Hazel." in prompt and "the motor" not in prompt
+            assert "i5]" not in prompt and "d ago]" in prompt
+        manager._db.close()
+
+    asyncio.run(run())
+
+
+def test_bad_shared_metadata_cannot_silently_change_the_answer(tmp_path: Path) -> None:
+    """A failed scope check must reach the prompt and must not expose the unverified note."""
+    from test_prompt_tiers import _bot, _message
+
+    manager = RAGMemoryManager(str(tmp_path))
+    row_id = asyncio.run(manager.add_shared_context({
+        "content": "Hazel held the rope.", "scope": "guild:22", "importance": 5,
+    }))
+    manager._db.execute("UPDATE vectors SET metadata='{' WHERE id=?", (row_id,))
+    bot = _bot(manager, {"cross_context_enabled": True, "entity_memory_enabled": False})
+    bot._is_admin = lambda uid: False
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened with Hazel?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert "Hazel held the rope." not in prompt
+    assert "cross-context facts could not be loaded" in prompt
+    assert row_id in prompt and "JSONDecodeError" in prompt
+    manager._db.close()
 
 
 def test_chat_ranks_eligible_facts_before_the_item_limit(tmp_path: Path) -> None:

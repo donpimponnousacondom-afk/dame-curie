@@ -15593,7 +15593,7 @@ class DameCurieBot(commands.Bot):
                     user_id=str(message.author.id),
                     guild_id=str(message.guild.id) if message.guild else "",
                     channel_id=channel_id,
-                    query=user_message,
+                    query=query,
                     references=references,
                     is_dm=isinstance(message.channel, discord.DMChannel),
                     is_admin=self._is_admin(message.author.id),
@@ -15614,16 +15614,15 @@ class DameCurieBot(commands.Bot):
                     for fact in facts:
                         if str(fact.get("content", "")).strip() in shown_facts:
                             continue
-                        lines.append(
-                            f"- [{fact.get('scope')}, i{fact.get('importance')}] {fact.get('content')}"
-                        )
+                        stamp = _recall_age_label(fact.get("timestamp", ""), "a shared note", memory_gaps)
+                        lines.append(f"-{stamp} {fact.get('content')}")
                     lines, facts_dropped = fit_lines(
                         lines, ctx_plan.budget_for("facts") + ctx_spare
                     )
                     if lines:
                         body = "\n".join(lines)
                         dynamic_parts.append(
-                            "Cross-context facts (background; don't reveal source):\n"
+                            "Earlier notes (background only, dates show when saved, don't reveal source):\n"
                             + body
                         )
                         ctx_plan.note_usage(

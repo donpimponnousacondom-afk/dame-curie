@@ -116,6 +116,8 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
 def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> list[dict]:
     """Rank eligible notes by Discord references and distinctive words before taking the item limit."""
     terms = {word for word in query.casefold().translate(WORD_BREAKS).split() if len(word) >= 4}
+    aliases = {" ".join(name.translate(WORD_BREAKS).split()) for name in references}
+    phrases = {f" {name} " for name in aliases if " " in name}
     frequencies: Counter[str] = Counter()
     candidates = []
     seen = set()
@@ -124,23 +126,27 @@ def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> li
         if not content or content in seen:
             continue
         seen.add(content)
-        document = content + " " + " ".join(fact.get("tags") or [])
-        words = set(document.casefold().translate(WORD_BREAKS).split())
+        tags = " ".join(fact.get("tags") or []).casefold().translate(WORD_BREAKS).split()
+        document = content.casefold().translate(WORD_BREAKS).split() + tags
+        words = set(document)
         matches = terms & words
         frequencies.update(matches)
-        direct = references & words
+        direct = len(aliases & words)
+        if phrases:
+            text = " " + " ".join(document) + " "
+            direct += sum(phrase in text for phrase in phrases)
         personal = fact["scope"].startswith(("user:", "dm:", "channel:"))
         if direct or matches or personal:
-            candidates.append((fact, direct, matches, personal))
+            candidates.append((fact, direct, len(matches.intersection(tags)), matches, personal))
 
     # A rare name carries more evidence than a word in many notes.
     # The input order resolves ties by importance and then by date.
     ranked = []
     background = []
-    for fact, direct, matches, personal in candidates:
-        score = sum(1 / frequencies[word] for word in sorted(matches))
-        if direct or score:
-            ranked.append(((len(direct), score), fact))
+    for fact, direct, topics, matches, personal in candidates:
+        if direct or matches:
+            score = sum(math.log((len(seen) + 1) / (frequencies[word] + 1)) for word in sorted(matches))
+            ranked.append(((direct, topics, score), fact))
         elif personal and not background:
             background.append(fact)
     ranked.sort(key=lambda pair: pair[0], reverse=True)
