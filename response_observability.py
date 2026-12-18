@@ -202,7 +202,9 @@ def prepare_delivery(
             str(getattr(bot, "bot_name", "Dame Curie")),
             code_block=code_block,
         )
-    limit = min(limit, 2000 - len(footer) - 1) if footer else limit
+    # _split_response can add 8 characters when it closes and opens her own code fence.
+    repair = 0 if code_block else 8
+    limit = min(limit, 2000 - len(footer) - 1 - repair) if footer else limit
     if code_block:
         text = escape_fences(text)
         limit = min(limit, 2000) - len(HARNESS_OPEN) - 4
@@ -264,8 +266,10 @@ async def send_harness(bot, channel, text: str, *, suffix: str = "", after: str 
         bot, text, None, getattr(bot, "_split_response", None), code_block=True
     )
     chunks = [chunk + suffix for chunk in chunks]
-    if after:
+    if after and len(chunks[-1]) + 1 + len(after) <= 2000:
         chunks[-1] += f"\n{after}"
+    elif after:
+        chunks.append(after)
     later = {k: v for k, v in kwargs.items() if k == "allowed_mentions"}
     sent = None
     for index, chunk in enumerate(chunks):

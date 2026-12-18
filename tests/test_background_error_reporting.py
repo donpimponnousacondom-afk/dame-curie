@@ -361,7 +361,8 @@ def test_job_terminal_dispatch_exception_is_not_done(tmp_path, private_store):
 def test_job_listing_omits_private_failure_state(tmp_path):
     bot, job, message, thread = background(tmp_path, [])
     bot.bg_jobs.mark(job.id, status="error", progress="private failure diagnostics", result="private partial work")
-    listing = bot.bg_jobs.list_text()
+    listing, users = bot.bg_jobs.list_text()
+    assert users == ["111"]
     assert "[error]" in listing and job.id in listing
     assert "private" not in listing
     assert job.progress == "private failure diagnostics"
@@ -555,4 +556,4 @@ def test_job_time_budget_note_is_harness_text_not_her_result(tmp_path, monkeypat
     assert block.startswith(f"<@111>\n{HARNESS_OPEN}job {job.id} done (")
     assert block.endswith(note)
     assert note not in rest
-    assert harness_block("Finished.") in thread.sent
+    assert harness_block(f"Finished. {note}") in thread.sent

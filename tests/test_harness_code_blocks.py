@@ -19,6 +19,8 @@ from response_observability import (
     FOOTER_MARKER,
     HARNESS_OPEN,
     harness_block,
+    prepare_delivery,
+    render_footer,
     send_harness,
     strip_footer,
 )
@@ -97,6 +99,41 @@ def test_the_suffix_ends_each_chunk_and_after_ends_the_last_outside_the_block():
     assert all(content.endswith("\n```\nMARK") for content in contents[:-1])
     assert contents[-1].endswith("\n```\nMARK\nhttps://link")
     assert all(len(content) <= 2000 for content in contents)
+
+
+def test_command_mentions_follow_the_block_so_they_stay_clickable():
+    bot = SimpleNamespace(
+        _is_admin=lambda uid: True,
+        _admins={"100000000000000001", "100000000000000002"},
+        command_prefix="!",
+        _control={},
+    )
+    channel = Channel()
+    channel.id = 5
+    message = SimpleNamespace(
+        channel=channel, author=SimpleNamespace(id=1), guild=None, content="!admin"
+    )
+    asyncio.run(DameCurieBot._handle_command(bot, message))
+    assert channel.sent[0][0] == (
+        harness_block("Admins:") + "\n<@100000000000000001>, <@100000000000000002>"
+    )
+
+
+def test_a_footer_leaves_room_for_her_reopened_code_fence():
+    template = "x" * 280
+    bot = SimpleNamespace(
+        _control={"footer_enabled": True, "footer_format": template},
+        bot_name="Dame Curie",
+    )
+    footer = render_footer(template, None, "Dame Curie")
+    # Without the reserve, the second chunk fills the old limit, then gets "```\n" and the footer.
+    old_limit = 2000 - len(footer) - 1
+    text = "```py\n" + "a" * 100 + "\n" + "b" * (old_limit - 4) + "\n```"
+    _, wire = prepare_delivery(
+        bot, text, None, DameCurieBot._split_response, unmeasured=True
+    )
+    assert len(wire) > 1
+    assert all(len(chunk) <= 2000 for chunk in wire)
 
 
 def test_harness_block_stays_inside_its_limit():
@@ -179,6 +216,10 @@ REVIEWED_SENDS = Counter(
         ("autonomy.py", "SyntheticMessage.reply"): 2,
         ("bot.py", "DameCurieBot._post_progress_update"): 1,
         ("bot.py", "DameCurieBot._send_with_slowmode"): 6,
+        # Calls of the plain wrappers with her reply, her text next to tool calls, or her voice reply.
+        ("bot.py", "DameCurieBot._handle_message_inner"): 5,
+        ("bot.py", "DameCurieBot._play_vc_response"): 3,
+        ("bot.py", "DameCurieBot._handle_vc_utterance"): 1,
         ("bot_tools.py", "CreatePollTool.execute"): 1,
         ("bot_tools.py", "EditMessageTool.execute"): 1,
         ("bot_tools.py", "ImageGeneratorTool._deliver_generated_image"): 1,
@@ -197,14 +238,14 @@ REVIEWED_SENDS = Counter(
         ("jobs.py", "_post_thread"): 1,
         ("jobs.py", "run_background_job"): 1,
         ("operator_commands.py", "send_private_error_report"): 2,
-        ("plugins/checkers/tools.py", "CheckersMoveTool.execute"): 1,
-        ("plugins/checkers/tools.py", "CheckersResignTool.execute"): 1,
-        ("plugins/checkers/tools.py", "CheckersStartTool.execute"): 1,
-        ("plugins/checkers/tools.py", "CheckersStateTool.execute"): 1,
         ("response_observability.py", "send_command_response"): 1,
         ("response_observability.py", "send_harness"): 1,
         ("tool_progress.py", "ToolProgress._flush"): 1,
         ("tool_progress.py", "ToolProgress._post_reply"): 2,
+        # edit(**kwargs) on a channel, a role or a server, not on a message.
+        ("bot_tools.py", "EditChannelTool.execute"): 1,
+        ("bot_tools.py", "ManageRoleTool.execute"): 1,
+        ("bot_tools.py", "EditServerTool.execute"): 1,
         # The tears text, the only plain harness text that root allows.
         ("operator_commands.py", "send_public_error"): 1,
         # The smoke test input. Its bot mention must ping, so root decides its format.
@@ -213,21 +254,29 @@ REVIEWED_SENDS = Counter(
 )
 
 
+# Wrappers that post plain text. A call of one of them is a plain send too.
+PLAIN_WRAPPERS = {"send_measured", "_send_with_slowmode", "_post_progress_update"}
+SEND_NAMES = {"send", "reply", "send_message"}
+
+
 def _is_send(node) -> bool:
-    """A direct send, reply, content edit or HTTP send, or a getattr of one of them."""
+    """A direct send, reply, content edit, HTTP send, plain wrapper call, or a getattr of a send."""
     if not isinstance(node, ast.Call):
         return False
     func = node.func
-    if isinstance(func, ast.Attribute):
-        if func.attr in {"send", "reply", "send_message"}:
-            return True
-        return func.attr == "edit" and any(k.arg == "content" for k in node.keywords)
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    if name in PLAIN_WRAPPERS or (
+        isinstance(func, ast.Attribute) and name in SEND_NAMES
+    ):
+        return True
+    if isinstance(func, ast.Attribute) and name == "edit":
+        # A keyword of None is **kwargs, which can hold content.
+        return any(k.arg in {"content", None} for k in node.keywords)
     return (
-        isinstance(func, ast.Name)
-        and func.id == "getattr"
+        name == "getattr"
         and len(node.args) >= 2
         and isinstance(node.args[1], ast.Constant)
-        and node.args[1].value in {"send", "reply", "edit"}
+        and node.args[1].value in SEND_NAMES | {"edit"}
     )
 
 

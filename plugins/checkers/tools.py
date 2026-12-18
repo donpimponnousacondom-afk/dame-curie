@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 import discord
 
-from response_observability import harness_block
+from response_observability import send_harness
 from tools import Tool
 from .checkers_game import CheckersGame
 
@@ -98,8 +98,9 @@ class CheckersStartTool(Tool):
         png_bytes = game.render_board_png()
         file = discord.File(io.BytesIO(png_bytes), filename="checkers_board.png")
         # Root, 18 December 2026: game status is harness text, so it goes in a code block.
-        await message.channel.send(
-            harness_block(
+        await send_harness(
+            self.bot, message.channel,
+            (
                 f"🔴 Checkers match started! {game.red_player} (Red) vs "
                 f"{game.black_player} (Black).\n"
                 f"{opening + ' ' if opening else ''}"
@@ -175,7 +176,7 @@ class CheckersMoveTool(Tool):
             status_text += f"\n🏆 {game.winner.capitalize()} wins the match!"
             remove_game(channel_id)
 
-        await message.channel.send(harness_block(status_text), file=file)
+        await send_harness(self.bot, message.channel, status_text, file=file)
         return f"Move executed. {msg}{ai_msg}"
 
 
@@ -202,8 +203,9 @@ class CheckersStateTool(Tool):
 
         png_bytes = game.render_board_png()
         file = discord.File(io.BytesIO(png_bytes), filename="checkers_board.png")
-        await message.channel.send(
-            harness_block(
+        await send_harness(
+            self.bot, message.channel,
+            (
                 f"Checkers Game State:\n"
                 f"• Red: {game.red_player}\n"
                 f"• Black: {game.black_player}\n"
@@ -245,5 +247,5 @@ class CheckersResignTool(Tool):
             return "Error: only the player who started this match can resign."
         user_name = getattr(message.author, "display_name", "Player")
         remove_game(channel_id)
-        await message.channel.send(harness_block(f"🏳️ {user_name} has resigned the Checkers match. Game over."))
+        await send_harness(self.bot, message.channel, f"🏳️ {user_name} has resigned the Checkers match. Game over.")
         return f"{user_name} resigned the game."

@@ -543,19 +543,23 @@ class BackgroundJobManager:
     def get(self, job_id: str) -> BackgroundJob | None:
         return self._jobs.get(str(job_id or "").strip().lower())
 
-    def list_text(self, limit: int = 10, *, guild_id: Any = None) -> str:
+    def list_text(self, limit: int = 10, *, guild_id: Any = None) -> tuple[str, list[str]]:
+        """Return the job lines and the requester IDs, in order of first appearance.
+
+        The caller puts the requester mentions after the harness block, so they stay clickable.
+        """
         if not self._jobs:
-            return "no background jobs yet."
+            return "no background jobs yet.", []
         gid = str(guild_id or "").strip()
         jobs = [j for j in self._jobs.values() if not gid or j.guild_id == gid]
         if not jobs:
-            return "no background jobs in this server yet."
+            return "no background jobs in this server yet.", []
         ordered = sorted(jobs, key=lambda j: j.created_at, reverse=True)[: max(1, limit)]
         lines = []
         for job in ordered:
             age = time.strftime("%H:%M", time.localtime(job.created_at)) if job.created_at else "??:??"
-            lines.append(f"`{job.id}` [{job.status}] <@{job.user_id}> {_short(job.goal, 60)} ({age}; {job.requested_route})")
-        return "\n".join(lines)
+            lines.append(f"{job.id} [{job.status}] user {job.user_id} {_short(job.goal, 60)} ({age}; {job.requested_route})")
+        return "\n".join(lines), list(dict.fromkeys(str(job.user_id) for job in ordered))
 
     def cleanup_runtime(self, job_id: str) -> None:
         jid = str(job_id)
@@ -1278,4 +1282,5 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             "The job thread" if thread is not None and thread is not channel else "The channel",
         )
         return
-    await _post_thread(thread, "Finished.", context=job_context, reply=body[:1500])
+    finished = f"Finished. {harness_note}" if harness_note and not body else "Finished."
+    await _post_thread(thread, finished, context=job_context, reply=body[:1500])

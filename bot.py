@@ -36,6 +36,7 @@ from response_observability import (
     footer_template_error,
     format_debug,
     format_runtime_provider,
+    harness_block,
     latest_delivered_footer,
     notice_send,
     prepare_delivery,
@@ -958,21 +959,23 @@ def _sanitize_visible_reply(text: str) -> str:
 
 
 def _format_incomplete_response(error: ProviderIncompleteResponseError) -> str:
-    """Render bounded terminal text without exposing reasoning or executing calls."""
+    """Render bounded terminal text without exposing reasoning or executing calls.
+
+    Root, 18 December 2026: the explanation is harness text in a block. Her partial text follows it, plain.
+    """
     if error.classification == "output_token_limit":
         partial = _sanitize_visible_reply(error.partial_content)
         if partial:
-            return (
+            return harness_block(
                 "INCOMPLETE RESPONSE: The provider stopped at the output-token limit. "
                 "No tool calls from this response were executed."
                 + (" The visible partial text was also truncated." if error.partial_content_truncated else "")
-                + f"\n\n{partial}"
-            )
-        return (
+            ) + f"\n{partial}"
+        return harness_block(
             "The provider stopped at the output-token limit before producing a usable answer. "
             "No tool calls from this response were executed."
         )
-    return (
+    return harness_block(
         "The provider returned reasoning without a usable answer. "
         "No tool calls from this response were executed."
     )
@@ -5573,7 +5576,8 @@ class DameCurieBot(commands.Bot):
                             )
             elif cmd == "jobs":
                 _gid = str(message.guild.id) if message.guild else ""
-                await send_harness(self, message.channel, self.bg_jobs.list_text(limit=10, guild_id=_gid))
+                _text, _users = self.bg_jobs.list_text(limit=10, guild_id=_gid)
+                await send_harness(self, message.channel, _text, after=" ".join(f"<@{uid}>" for uid in _users))
             elif cmd == "job":
                 _job_args = (args or "").strip().split(maxsplit=1)
                 if len(_job_args) == 2 and _job_args[0].lower() == "cancel":
@@ -6003,8 +6007,9 @@ class DameCurieBot(commands.Bot):
                     return
                 if args is None:
                     admins = ", ".join(f"<@{uid}>" for uid in sorted(self._admins))
-                    await send_harness(self, message.channel,
-                        f"Admins: {admins}" if admins else "No admins configured."
+                    # Root, 18 December 2026: mentions stay clickable, so they follow the block.
+                    await send_harness(
+                        self, message.channel, "Admins:" if admins else "No admins configured.", after=admins
                     )
                 elif args.lower() == "clear":
                     self._admins = set(OWNER_IDS)
@@ -6021,11 +6026,11 @@ class DameCurieBot(commands.Bot):
                     if uid in self._admins:
                         self._admins.discard(uid)
                         self._save_admins()
-                        await send_harness(self, message.channel, f"Removed <@{uid}> from admins.")
+                        await send_harness(self, message.channel, "Removed from admins:", after=f"<@{uid}>")
                     else:
                         self._admins.add(uid)
                         self._save_admins()
-                        await send_harness(self, message.channel, f"Added <@{uid}> to admins.")
+                        await send_harness(self, message.channel, "Added to admins:", after=f"<@{uid}>")
             elif cmd in ("guide", "guided", "guided-goal", "guided_goal"):
                 goal = (args or "").strip() or "your project"
                 tool = self.tools.get("guide")
@@ -6103,13 +6108,10 @@ class DameCurieBot(commands.Bot):
                 if not self._is_admin(message.author.id):
                     return
                 if args is None:
-                    await send_harness(self, message.channel,
-                        "Shell whitelisted users: "
-                        + (
-                            ", ".join(f"<@{uid}>" for uid in self._shell_whitelist)
-                            if self._shell_whitelist
-                            else "none"
-                        )
+                    await send_harness(
+                        self, message.channel,
+                        "Shell whitelisted users:" + ("" if self._shell_whitelist else " none"),
+                        after=", ".join(f"<@{uid}>" for uid in self._shell_whitelist),
                     )
                 elif args.lower() == "clear":
                     self._shell_whitelist.clear()
@@ -6127,15 +6129,11 @@ class DameCurieBot(commands.Bot):
                     if uid in self._shell_whitelist:
                         self._shell_whitelist.discard(uid)
                         self._save_shell_whitelist()
-                        await send_harness(self, message.channel,
-                            f"Removed <@{uid}> from shell whitelist."
-                        )
+                        await send_harness(self, message.channel, "Removed from shell whitelist:", after=f"<@{uid}>")
                     else:
                         self._shell_whitelist.add(uid)
                         self._save_shell_whitelist()
-                        await send_harness(self, message.channel,
-                            f"Added <@{uid}> to shell whitelist."
-                        )
+                        await send_harness(self, message.channel, "Added to shell whitelist:", after=f"<@{uid}>")
             elif cmd in ("plugin", "plugins"):
                 author_id = str(message.author.id)
                 is_admin = self._is_admin(message.author.id)
@@ -6350,9 +6348,11 @@ class DameCurieBot(commands.Bot):
                     f"`{self.command_prefix}solo` here to lock me to this channel."
                 )
             else:
-                await send_harness(self, message.channel,
-                    f"Locked to <#{current}>. Everywhere else in this server is "
-                    f"silent and autonomy is off. `{self.command_prefix}solo off` to unlock."
+                await send_harness(
+                    self, message.channel,
+                    "Locked to the channel below. Everywhere else in this server is "
+                    f"silent and autonomy is off. `{self.command_prefix}solo off` to unlock.",
+                    after=f"<#{current}>",
                 )
             return
 
@@ -6387,11 +6387,13 @@ class DameCurieBot(commands.Bot):
                 return
 
         await self._save_solo(gid, target)
-        where = "this channel" if target == str(message.channel.id) else f"<#{target}>"
-        await send_harness(self, message.channel,
-            f"Locked to {where}. Every other channel in **{message.guild.name}** "
+        here = target == str(message.channel.id)
+        await send_harness(
+            self, message.channel,
+            f"Locked to {'this channel' if here else 'the channel below'}. Every other channel in {message.guild.name} "
             "is silent for me now, and I won't start anything on my own here. "
-            f"`{self.command_prefix}solo off` undoes it."
+            f"`{self.command_prefix}solo off` undoes it.",
+            after="" if here else f"<#{target}>",
         )
 
     async def _update_control(self, change: Callable[[dict], None]) -> None:
