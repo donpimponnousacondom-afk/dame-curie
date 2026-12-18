@@ -53,6 +53,10 @@ Discord `list_channels` finds readable text channels and active threads by name 
 
 A phrase alone checks up to 100 posts here and 50 in each other readable server text channel. Each search reads at most three rooms at once. The newest matches show the source channel, author, message ID and matching passage. Footers can match. The counts exclude the current request. The bot checks its own history permissions and the blacklist. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
+Use `search_transcript` to find retained Discord posts by speaker, literal text or local date. A server search includes the current chat, readable text rooms and active threads. A DM search stays in that DM. A channel ID selects one room. It can resolve an archived thread. The search checks room access and source eligibility. It asks Discord to confirm access to selected private threads and uncached targets. It excludes tool rows, the current request and identified smoke messages.
+
+The worker scans a read-only database connection without an embedding request. The main loop rechecks access and the selected revisions before display. Each page contains up to 15 excerpts. The offset counts matches in the current snapshot. New posts or edits can move the page boundary. An `around_id` lookup opens the complete retained post. It favors the parent and direct replies over nearby messages. It shows the selected exchange in time order. The stored text can include media labels and resolved mentions. Missing posts can be outside retention.
+
 The model decides when to call web search. Its search instructions use the current catalog. The harness no longer searches the web before the first model call because of words in a message. The separate YouTube link handler stays active, including explicit YouTube results links. Configured search memory can still save results from a tool call.
 
 Adding a long-term fact does not delete older facts. The archive has no row limit on insert. A creation time index supports small reads for the recent fact list and the background planner. Prompt limits, duplicate detection and explicit edits and deletions still apply.
@@ -61,7 +65,7 @@ Adding a long-term fact does not delete older facts. The archive has no row limi
 
 `search_notes` reads active global notes by phrase. Administrators also get a note ID when `manage_note` is available. The bot can save, replace or retire one note at an administrator's request. Each change records the permission actor, message ID and time. A replacement gets a new ID or reuses identical active wording. The old version and its evidence stay in the archive. A retired ID cannot change the active note. Older sources cannot restore the same retired wording through compaction.
 
-A global note is separate from the room recap, the profile and Discord history. Search results describe the archive when the tool ran. An earlier result can be out of date.
+A global note is separate from the room recap, the profile and Discord history. The current turn gets the full tool result. Future prompts keep receipts for older memory and history lookups. They preserve errors and omit stale copies of the results.
 
 ### Conversation summaries
 
@@ -71,7 +75,7 @@ Between full passes, the scheduler checks changed rooms and retries about every 
 
 Each channel has separate batches. Root kept all existing server sources, including restricted channels, private threads and voice transcripts. DMs, blacklisted sources, recorded smoke turns and tool records do not supply input. Discord authorship identifies bot posts. A phrase in the message cannot change that identity.
 
-A bot reply needs a chain back to a human message in this channel. The extractor resolves Discord reply IDs against retained posts, even outside the time window. Delivery also records the input ID for each confirmed answer chunk, including a progress edit. This does not create a Discord reply. A parent outside the batch supplies only a short preview.
+A bot reply needs a chain back to a human message in this channel. The extractor resolves Discord reply IDs against retained posts, even outside the time window. Delivery also records the input ID for each confirmed answer chunk, including a progress edit. DM links support transcript lookup inside that DM only. This does not create a Discord reply. A parent outside the batch supplies only a short preview.
 
 The scheduler takes one batch per room in turn. Each batch contains up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. With at least two slots, the scheduler reserves one for chat. A single slot cannot interrupt a running call. A note must cite numbered lines and quote at least six characters from one cited post. A fact needs a quote from another speaker, who can be another bot. If the fact cites a reply from Dame Curie, the entry stays in the archive as a revision. The context report gives the count. Older notes citing only her replies keep their text and show their origin. The check confirms the citation. It cannot prove the interpretation.
 

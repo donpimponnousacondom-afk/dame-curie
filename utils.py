@@ -933,6 +933,15 @@ def _coerce_utc_datetime(value) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _stored_chat_text(row: dict) -> str:
+    """Avoid a second timestamp when history already labels the same Discord message."""
+    content = str(row.get("content") or "")
+    created = _coerce_utc_datetime(row.get("timestamp"))
+    if created is None:
+        return content
+    return content.removeprefix(created.astimezone().strftime("[%Y-%m-%d %H:%M:%S %Z] "))
+
+
 def _discord_display_name(obj: Any) -> str:
     """Get display name from a Discord user/member object."""
     return str(

@@ -105,6 +105,8 @@ class ManageNoteTool(Tool):
         """Return the committed ID. Give the exact reason when the archive cannot change."""
         if not tool_authorized(self.bot, message, "manage_note"):
             return "Error: only an administrator can change global notes"
+        if kwargs:
+            return f"Error: unknown global note arguments {', '.join(sorted(kwargs))}. No note changed."
         control = self.bot._control
         if not control.get("long_term_memory_enabled", True) or (
             _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
@@ -157,6 +159,8 @@ class SearchNotesTool(Tool):
         )
         if not control.get("long_term_memory_enabled", True) or cap <= 0:
             return "Long-term note lookup is off."
+        if kwargs:
+            return f"Error: unknown global note filters {', '.join(sorted(kwargs))}. Use query, before and offset."
         if not isinstance(query, str) or not query.strip():
             return "Error: supply a nonempty name or phrase in query."
         if not isinstance(before, str) or type(offset) is not int or offset < 0:
@@ -172,8 +176,8 @@ class SearchNotesTool(Tool):
         hits = self.bot.memory.find_global_notes(query.strip(), before=before)
         matches = "match" if len(hits) == 1 else "matches"
         lines = [
-            f"Saved global notes only. {len(hits)} literal {matches}. Source dates refer to cited posts. "
-            "A save date alone cannot establish when something happened. A miss does not rule out an event."
+            f"Global summaries. {len(hits)} literal {matches}. Source dates refer to posts. "
+            "Save dates can be later. A miss does not rule out an event."
         ]
         editable = tool_authorized(
             self.bot, message, "manage_note"

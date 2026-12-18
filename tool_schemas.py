@@ -53,7 +53,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 # parameter schemas only - descriptions are attached from tool.get_description()
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "manage_note", "lookup_user", "web_search",
+        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "search_transcript", "manage_note", "lookup_user", "web_search",
         "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
@@ -220,6 +220,20 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "content": _str("For save or replace only. One complete current fact, up to 320 characters."),
         },
         ["action"],
+        additional=False,
+    ),
+    "search_transcript": _obj(
+        {
+            "query": _str("Literal words in retained message text, case insensitive."),
+            "author": _str("Exact Discord ID or part of the stored display name."),
+            "channel_id": _str("Optional channel or thread ID in this server. Omit for all readable rooms or this DM."),
+            "after": _str("First local date to include, YYYY-MM-DD."),
+            "before": _str("First local date to exclude, YYYY-MM-DD."),
+            "around_id": _str("Open this message with parent, replies and neighbors. Combine only with channel_id and limit."),
+            "limit": _int("Number of posts, 1 to 15. Default 5."),
+            "offset": _int("Continue the same search from this match. Default 0."),
+        },
+        additional=False,
     ),
     "search_notes": _obj(
         {
@@ -228,6 +242,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "offset": _int("Optional offset for the next page of the same search. Default 0."),
         },
         ["query"],
+        additional=False,
     ),
     "list_channels": _obj(
         {
@@ -703,6 +718,7 @@ RESULT_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_plugin",
         "context_status",
         "search_notes",
+        "search_transcript",
         "manage_note",
         "search_messages",
         "list_channels",

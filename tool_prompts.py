@@ -74,8 +74,9 @@ TOOL_PROTOCOL = (
     "For requested tasks, use the matching tools and finish the work. Never describe an action instead of doing it. "
     "Verify the result. Ask only when you need an answer to proceed.\n"
     "For chat memories, use the conversation and earlier notes first. "
-    "A public web result cannot establish what someone said here. To check what someone wrote, "
-    "use search_messages with their author_id when available. A name in a query only matches message text.\n"
+    "A public web result cannot establish what someone said here. "
+    "Use the available chat tools for missing details. Answer from what you find. "
+    "Skip tool names, scan counts and IDs unless asked.\n"
     "For quick lookups, call the tool without a progress message unless asked. "
     "Send the finished answer with send_message. It ends the turn. Use it to ask a question if you must wait for input. "
     "Keep an ordinary reply together. Send separate messages when requested. "
@@ -242,10 +243,17 @@ def tool_system_prompt(
             "\n\nCall only tools listed above. For an absent tool, call more_tools(group=...) first. "
             "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
+    if "search_transcript" in names:
+        header += (
+            "\nUse search_transcript for older chat. Search by author name or ID, phrase or date. "
+            "Open the exchange around a hit with around_id. For exact wording, find the speaker's post first."
+            " Quote only words you can see in the original message. If you only have a summary, paraphrase it."
+        )
     if "search_messages" in names:
         header += (
             "\nUse search_messages for exact Discord posts. For another room's latest posts, "
             "pass its channel_id without guessing a phrase. A room mention gives its ID. "
+            "Use author_id to filter the speaker. A query only matches text. "
             "Trust current tool schemas and results over past claims about capabilities."
         )
         if "list_channels" in names:
@@ -254,15 +262,14 @@ def tool_system_prompt(
         header += "\nUse context_status to check request size, compaction, failures and recap sources in this room."
     if "search_notes" in names:
         header += (
-            "\nIf a detail about someone or an older conversation is missing, try search_notes with the name or a short phrase. "
-            "It searches saved summaries."
+            "\nUse search_notes for saved global summaries about a person or subject. Search by name or a short phrase."
         )
     if "manage_note" in names:
         header += (
             "\nUse manage_note for a lasting fact an admin asks you to save or correct. "
             "A saved global note can surface in other conversations. "
             "For a change, search first and check the exact match. Keep the latest wording. "
-            "Your previous answers do not prove a claim. Use current tools for capabilities. "
+            "Your previous answers do not prove a claim. "
             "Confirm a successful change briefly. Do not recite IDs unless asked."
         )
     if "spawn_background" in names:

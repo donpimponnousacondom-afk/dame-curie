@@ -38,6 +38,21 @@ def change(bot: SimpleNamespace, **fields: object) -> str:
     return asyncio.run(tool.execute(_message(), **fields))
 
 
+def test_unknown_scope_does_not_save_or_return_a_global_note(
+    admin: SimpleNamespace,
+) -> None:
+    """An unsupported filter must not appear to restrict a global operation."""
+    result = change(admin, action="save", content="Clover", channel_id="99")
+    assert result.startswith("Error") and "channel_id" in result
+    assert not admin.memory.find_global_notes("Clover")
+    lookup = asyncio.run(
+        SearchNotesTool(admin).execute(_message(), query="Oregano", author_id="99")
+    )
+    assert (
+        lookup.startswith("Error") and "author_id" in lookup and "Oregano" not in lookup
+    )
+
+
 def test_search_edit_retire_and_restart(admin: SimpleNamespace, tmp_path: Path) -> None:
     """Keep earlier evidence but serve only the current wording to future chats."""
     search = SearchNotesTool(admin)

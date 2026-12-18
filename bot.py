@@ -409,6 +409,7 @@ from job_routing import JobProvider, create_job_provider, parse_background_reque
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool  # noqa: E402 - load after the voice patch
+from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
 from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool  # noqa: E402 - load after the voice patch
 from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
@@ -454,6 +455,7 @@ from utils import (  # fd-safe, single source of truth  # noqa: E402
     _coerce_utc_datetime,
     _safe_int,
     _spawn_background,
+    _stored_chat_text,
     format_reactions_annotation,
     is_gif_page_url,
     iter_message_payloads,
@@ -648,15 +650,6 @@ async def _await_task_done(task: asyncio.Task) -> None:
         # channel lock), never why. The prior task's own handler already
         # reported any real failure.
         logger.debug("Awaited prior task finished with %s", type(e).__name__)
-
-
-def _stored_chat_text(row: dict) -> str:
-    """Avoid a second timestamp when history already labels the same Discord message."""
-    content = str(row.get("content") or "")
-    created = _coerce_utc_datetime(row.get("timestamp"))
-    if created is None:
-        return content
-    return content.removeprefix(created.astimezone().strftime("[%Y-%m-%d %H:%M:%S %Z] "))
 
 
 def _format_context_timestamp(
@@ -2226,6 +2219,7 @@ class DameCurieBot(commands.Bot):
         self.tools["leave_server"] = LeaveServerTool(self)
         self.tools["context_status"] = ContextStatusTool(self)
         self.tools["search_notes"] = SearchNotesTool(self)
+        self.tools["search_transcript"] = SearchTranscriptTool(self)
         self.tools["manage_note"] = ManageNoteTool(self)
         self.tools["search_messages"] = SearchMessagesTool(self)
         self.tools["list_channels"] = ListChannelsTool(self)
