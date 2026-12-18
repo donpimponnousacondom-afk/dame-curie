@@ -53,6 +53,108 @@ def _post(mid: int, channel: int = 8) -> SimpleNamespace:
     return message
 
 
+@pytest.mark.parametrize("event", ["edit", "delete", "raw"])
+def test_watcher_covers_changes_during_inbound_processing(room: DameCurieBot, event: str) -> None:
+    """The first await for a reply parent must not let an old fact escape."""
+    from test_message_updates import _message
+
+    original = _message(11, "I chose Oregano for my boat.")
+    newer = _message(11, "I chose Parsley for my boat.")
+    room._connection = SimpleNamespace(user=SimpleNamespace(id=1))
+    room._load_control = Mock()
+    room._control.update(store_memory=event != "delete", process_images=False)
+    room.add_message_to_memory = AsyncMock()
+    room.rem_log = None
+    room.command_prefix = "!"
+    room._cooldowns = {}
+    room._stop_until = {}
+    room._active_requests = {}
+    room._active_request_user = {}
+    room._get_channel_lock = Mock(return_value=asyncio.Lock())
+    room._channel_lock_timeout = Mock(return_value=1)
+    room._recent_users = {}
+    room._extract_context_media = AsyncMock(return_value=[])
+    room.get_channel = Mock(return_value=original.channel)
+    original.channel.fetch_message = AsyncMock(return_value=newer)
+
+    async def resolve(message: SimpleNamespace) -> None:
+        """Simulate an edit or delete before the initial history write can finish."""
+        if event == "edit":
+            await room._refresh_edited_message(newer)
+        elif event == "delete":
+            await room.on_raw_message_delete(SimpleNamespace(channel_id=22, message_id=11))
+        else:
+            await room.on_raw_message_edit(SimpleNamespace(
+                channel_id=22, message_id=11, cached_message=None, data={"content": newer.content}
+            ))
+        assert not room._context_tasks
+
+    async def run() -> None:
+        """Let the background worker start only after the foreground has made its decision."""
+        room._ensure_reply_chain_resolved = resolve
+        await room._on_message_impl(original)
+        await asyncio.gather(*room._context_tasks)
+
+    asyncio.run(run())
+    if event == "delete":
+        room.ai_provider.generate_response.assert_not_awaited()
+    else:
+        room.ai_provider.generate_response.assert_awaited_once()
+        user = room.ai_provider.generate_response.await_args.args[0][-1]["content"]
+        assert newer.content in user and original.content not in user
+        room.add_message_to_memory.assert_awaited_once()
+        assert newer.content in room.add_message_to_memory.await_args.args[1]["content"]
+    original.channel.fetch_message.assert_not_awaited()
+    assert not room._deferred_context
+
+
+def test_foreground_slot_delay_keeps_the_waiting_post(room: DameCurieBot) -> None:
+    """A foreground reply can start while a check waits for capacity."""
+    async def acquire(timeout: float, *, key: str) -> None:
+        """Exhaust the slot timeout without sending a model request."""
+        room._replying_channels.add("8")
+        raise TimeoutError
+
+    async def run() -> None:
+        """Only the wait for capacity repeats, after the room goes idle."""
+        room._acquire_ai_slot.side_effect = acquire
+        room._maybe_schedule_context_extraction(_post(11))
+        await asyncio.gather(*room._context_tasks)
+        assert list(room._deferred_context["8"]) == ["11"]
+        room._acquire_ai_slot.side_effect = None
+        room._replying_channels.clear()
+        room._flush_deferred_context_extraction("8")
+        await asyncio.gather(*room._context_tasks)
+
+    asyncio.run(run())
+    _, report = room._failure_notices.pending("8")
+    assert report and "message 11" in report and "slot" in report
+    room.ai_provider.generate_response.assert_awaited_once()
+    room._release_ai_slot.assert_awaited_once()
+    assert not room._deferred_context
+
+
+def test_waiting_room_gets_a_turn_before_a_busy_room_drains(
+    room: DameCurieBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A steady stream in the first room cannot own the last worker."""
+    monkeypatch.setattr("bot._MAX_CONTEXT_WORKERS", 1)
+    room._extract_shared_context_fact = AsyncMock(return_value=True)
+
+    async def run() -> None:
+        """Serve the oldest post in one room, then yield to the other room."""
+        for mid, channel in ((11, 8), (12, 8), (13, 9)):
+            room._maybe_schedule_context_extraction(_post(mid, channel))
+        for _ in range(3):
+            await asyncio.gather(*room._context_tasks)
+            # Even a completed task schedules its done callback for the next turn.
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert [call.args[0].id for call in room._extract_shared_context_fact.await_args_list] == [11, 13, 12]
+    assert not room._deferred_context
+
+
 def test_busy_room_keeps_each_admitted_post_and_its_score(room: DameCurieBot) -> None:
     """A later extraction must not change the admission decision for an earlier post."""
     room._control["cross_context_extract_threshold"] = 0.25
@@ -163,11 +265,45 @@ def test_slow_room_does_not_block_another_room_or_drop_a_waiter(
     assert not room._context_tasks and not room._deferred_context
 
 
+def test_one_room_cannot_take_all_the_waiting_slots(
+    room: DameCurieBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reserve one first post for another worker even when chat blocks both rooms."""
+    monkeypatch.setattr("bot._MAX_PENDING_EXTRACTIONS", 3)
+    monkeypatch.setattr("bot._MAX_CONTEXT_WORKERS", 2)
+    room._replying_channels.update({"8", "9"})
+    for mid in (11, 12, 13):
+        room._maybe_schedule_context_extraction(_post(mid))
+    room._maybe_schedule_context_extraction(_post(14, 9))
+    assert list(room._deferred_context["9"]) == ["14"]
+    assert list(room._deferred_context["8"]) == ["11", "12"]
+    assert "message 13" in room._failure_notices.pending("8")[1]
+    assert room._failure_notices.pending("9") == (0, None)
+
+
+def test_failed_worker_names_the_affected_message(room: DameCurieBot) -> None:
+    """An unexpected crash on the second post must name that post."""
+    room._extract_shared_context_fact = AsyncMock(side_effect=[True, KeyError("missing field")])
+
+    async def run() -> None:
+        """Observe the uncaught error after the callback records its cause."""
+        room._maybe_schedule_context_extraction(_post(11))
+        room._maybe_schedule_context_extraction(_post(12))
+        with pytest.raises(KeyError, match="missing field"):
+            await asyncio.gather(*room._context_tasks)
+
+    asyncio.run(run())
+    _, report = room._failure_notices.pending("8")
+    assert report and "message 12" in report and "missing field" in report
+    assert not room._deferred_context
+
+
 def test_overflow_reports_the_exact_post_to_its_room(
     room: DameCurieBot, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Reject overflow visibly and keep all admitted messages."""
     monkeypatch.setattr("bot._MAX_PENDING_EXTRACTIONS", 2)
+    monkeypatch.setattr("bot._MAX_CONTEXT_WORKERS", 1)
     room._replying_channels.add("8")
     for mid in (11, 12, 11, 13):
         room._maybe_schedule_context_extraction(_post(mid))
@@ -223,7 +359,7 @@ def test_failed_post_does_not_consume_the_next_one(room: DameCurieBot) -> None:
 
     asyncio.run(run())
     _, report = room._failure_notices.pending("8")
-    assert report and "JSONDecodeError" in report
+    assert report and "JSONDecodeError" in report and "message 11" in report
     room.memory.add_shared_context.assert_awaited_once()
     assert room.memory.add_shared_context.await_args.args[0]["source_message_id"] == "12"
     assert room._release_ai_slot.await_count == 2

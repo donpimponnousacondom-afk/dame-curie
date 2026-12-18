@@ -77,7 +77,7 @@ Shared recall reuses parsed metadata and terms by value. Text and tags over 1,02
 
 The watcher selects individual messages for a background check. It uses the auxiliary profile, with the configured main profile as the default. The separate conversation summarizer uses the main profile. A receipt for one process does not confirm a write by the other.
 
-Each room keeps its admitted posts in order. A waiting foreground reply takes priority. An edit replaces the queued text and invalidates a request for the previous version. A deletion withdraws the pending check. The queue includes active work and holds up to 256 posts across 20 workers. An overflow reports the affected post in the log and the next prompt. Pending checks are in memory and stop on restart. The prompt and `context_status` show the room's pending count.
+Each room keeps its admitted posts in order. A waiting foreground reply takes priority. An edit replaces the queued text and invalidates a request for the previous version. A deletion withdraws the pending check. The queue includes active work and holds up to 256 posts across 20 workers. Each unused worker reserves one slot for a new room. Waiting rooms get a turn before a worker resumes a backlog. An overflow reports the affected post in the log and the next prompt. Pending checks are in memory and stop on restart. The prompt and `context_status` show the room's pending count.
 
 A profile copy uses the embedding from the copy and the current shared note for its text, visibility and expiry. Deleting the shared note also removes that copy from recall. Profile facts already in the prompt do not consume shared note slots again. Graph hints identify chat extraction or site indexing. They are separate from notes.
 

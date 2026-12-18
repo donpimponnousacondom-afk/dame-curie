@@ -121,6 +121,15 @@ class _ChannelState:
     pump: asyncio.Task | None = None
 
 
+@dataclass(slots=True)
+class WatcherPost:
+    """Hold an admitted revision until the incoming message has finished routing."""
+
+    message: Any
+    score: float
+    ready: bool
+
+
 class ReplyQueue:
     """Serialize reply generation per channel without dropping messages.
 
