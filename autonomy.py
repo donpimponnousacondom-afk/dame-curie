@@ -599,6 +599,7 @@ CTX_BUDGET_CHANNEL_MEMORY = 4000
 CTX_BUDGET_RECENT_ACTIONS = 1200
 CTX_BUDGET_DM_HISTORY = 12000
 CTX_BUDGET_LTM = 800
+RECENT_LTM_LIMIT = 40
 CTX_BUDGET_SHARED = 600
 CTX_BUDGET_CHANNELS_MAP = 1600  # bumped from 800 - enriched with topic/recency
 CTX_BUDGET_INBOX = 500
@@ -2340,17 +2341,13 @@ class AutonomyEngine:
         # 8. Long-term memory (includes fresh facts from the hourly Intel/news gatherer)
         try:
             memory = cast(Any, getattr(self.bot, "memory", None))
-            # get_long_term_memory() does a sync stat()+read_text via mtime reload;
-            # run it off the event loop so a slow disk doesn't stall the tick.
             ltm = (
-                await asyncio.to_thread(memory.get_long_term_memory)
+                await asyncio.to_thread(memory.get_long_term_memory, limit=RECENT_LTM_LIMIT)
                 if memory
                 else []
             )
             if ltm:
-                # Recent last (Intel appends new dated facts at the end)
-                recent = ltm[-40:] if len(ltm) > 40 else ltm
-                ltm_text = "\n".join(str(m) for m in reversed(recent))
+                ltm_text = "\n".join(str(m) for m in reversed(ltm))
                 sections.append(
                     _truncate(
                         f"=== LONG-TERM MEMORY (includes recent AI/tech intel facts; newest first) ===\n{ltm_text}",

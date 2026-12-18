@@ -32,8 +32,9 @@ class _Memory:
     def get_server_prompt(self, server_id):
         return None
 
-    def get_long_term_memory(self):
-        return list(self.ltm)
+    def get_long_term_memory(self, *, limit: int) -> list[dict]:
+        """Return the same recent slice as the database."""
+        return self.ltm[-limit:] if limit else []
 
     async def get_user_profile(self, user_id, query="", top_k=8, budget=None):
         self.profile_calls.append(

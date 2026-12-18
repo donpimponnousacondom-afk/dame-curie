@@ -53,9 +53,9 @@ Discord `search_messages` accepts a literal phrase in the message text, an `auth
 
 A phrase alone can also check up to 50 posts in each of eight other server channels. In this channel, the excerpt shows the matching passage. In other channels it keeps the original prefix preview. It skips channels on the blacklist and channels where the bot cannot read history. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
-The model decides when to call web search. The harness no longer searches the web before the first model call because of words in a message. The separate YouTube link handler stays active. Configured search memory can still save results from a tool call.
+The model decides when to call web search. Its search instructions use the current catalog. The harness no longer searches the web before the first model call because of words in a message. The separate YouTube link handler stays active, including explicit YouTube results links. Configured search memory can still save results from a tool call.
 
-Adding a long-term fact does not delete older facts. The archive has no row limit on insert. Prompt limits, duplicate detection and explicit edits and deletions still apply.
+Adding a long-term fact does not delete older facts. The archive has no row limit on insert. A creation time index supports small reads for the recent fact list and the background planner. Prompt limits, duplicate detection and explicit edits and deletions still apply.
 
 The tool directory maps eligible built-in names to groups. `more_tools` reports the available members. The admin tool `update_server_prompt` uses the current server or DM if the caller omits `server_id`. It requires `text`. An explicit empty string clears the prompt.
 

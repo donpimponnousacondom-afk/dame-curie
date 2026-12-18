@@ -1051,6 +1051,9 @@ class RAGMemoryManager:
 
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_kind ON vectors(kind)")
         self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ltm_created ON vectors(kind, created_at) WHERE kind='ltm'"
+        )
+        self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_channel ON vectors(channel_id)"
         )
         self._db.execute(
@@ -2044,19 +2047,14 @@ class RAGMemoryManager:
         except Exception:
             return {"entries": 0, "oldest": None, "newest_used": None, "total_hits": 0}
 
-    def get_long_term_memory(self) -> list[dict]:
-        """Return all LTM entries (sync, for backwards compat)."""
+    def get_long_term_memory(self, *, limit: int | None = None) -> list[dict]:
+        """Return the newest facts in creation order. Omit the limit to read the archive."""
         rows = self._db.execute(
-            "SELECT id, content, timestamp FROM vectors WHERE kind='ltm' ORDER BY created_at ASC"
+            "SELECT id, content, timestamp FROM vectors WHERE kind='ltm' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (-1 if limit is None else limit,),
         ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "content": row["content"],
-                "timestamp": row["timestamp"],
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in reversed(rows)]
 
     async def add_long_term_memory(self, content: str) -> str:
         """Store one durable fact. Returns the row id, new or existing."""

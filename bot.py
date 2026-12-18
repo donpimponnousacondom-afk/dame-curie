@@ -12016,7 +12016,7 @@ class DameCurieBot(commands.Bot):
             if turn_context.get("seen_version", 0) != seen_version_before:
                 # The first pre-tool pass may have inspected the old text or
                 # parent while an edit arrived. Refresh those results too so
-                # an old YouTube/search answer is not injected into the new
+                # an old YouTube answer is not injected into the new
                 # prompt.
                 pre_tool_results, pre_tool_images, pre_tool_failures = await _run_pre_tools()
             turn_context["message"] = message
@@ -15202,7 +15202,7 @@ class DameCurieBot(commands.Bot):
                         rag_recent = rank_warm_matches(rag_recent, user_message)
                 elif ltm_cap:
                     # In non-semantic mode only, show recent facts.
-                    recent_ltm = self.memory.get_long_term_memory()[-ltm_cap:]
+                    recent_ltm = self.memory.get_long_term_memory(limit=ltm_cap)
                     rag_context = [
                         row for row in reversed(recent_ltm)
                         if str(row["content"]).strip() not in shown_facts

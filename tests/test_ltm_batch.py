@@ -33,6 +33,25 @@ def test_adding_a_fact_keeps_prior_manual_and_automatic_facts(tmp_path: Path) ->
     mgr._db.close()
 
 
+def test_read_only_the_newest_facts_in_creation_order(tmp_path: Path) -> None:
+    """A prompt reads its own slice, including deterministic ties, without changing the archive."""
+    mgr = RAGMemoryManager(str(tmp_path))
+    mgr._db.executemany(
+        "INSERT INTO vectors (id,kind,content,timestamp,created_at) VALUES (?,?,?,?,?)",
+        [
+            ("m0", "ltm", "forgotten", "2026-10-12", 1),
+            ("m1", "ltm", "older", "2026-10-12", 2),
+            ("m2", "ltm", "latest", "2026-10-12", 2),
+            ("m3", "message", "unrelated", "2026-10-12", 3),
+        ],
+    )
+    assert mgr.get_long_term_memory(limit=0) == []
+    assert [r["id"] for r in mgr.get_long_term_memory(limit=1)] == ["m2"]
+    assert [r["id"] for r in mgr.get_long_term_memory(limit=2)] == ["m1", "m2"]
+    assert len(mgr.get_long_term_memory()) == 3
+    mgr._db.close()
+
+
 def test_apply_ltm_batch_edits(tmp_path):
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))
