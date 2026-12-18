@@ -513,6 +513,7 @@ class ContextSnapshot:
     shortened: tuple[bool, ...]
     eligible: int | None
     compaction: str
+    transcript_limit: int
     echoes: int = 0
 
     def report(
@@ -523,6 +524,7 @@ class ContextSnapshot:
         tools = sum(is_tool for is_tool, _ in rows)
         chat = len(rows) - tools
         previews = sum(self.shortened[-chat:]) if chat else 0
+        transcript_tokens = token_count(history.removesuffix(history.recap)) if history and rows else 0
         recap = len(history.included) if history else 0
         recap_info = f"{recap}/{self.eligible} eligible points" if self.eligible is not None else "not loaded"
         lookups = [item for item in details.parts if isinstance(item, Lookup)] if details else []
@@ -533,7 +535,8 @@ class ContextSnapshot:
         report = ContextReport(
             f"Local context. Posts {chat}/{self.available} ({previews} shortened), tool notes {tools}/{self.tools - self.echoes}. "
             f"{deliveries}"
-            f"{token_count(history or '')} transcript tokens including recap. Recap {recap_info}, {token_count(history.recap) if history else 0} tokens. "
+            f"{transcript_tokens}/{self.transcript_limit} transcript tokens. "
+            f"Recap {recap_info}, {token_count(history.recap) if history else 0} tokens. "
             f"Lookups {fit}: {lookup_info}. {self.compaction}"
         )
         report.snapshot = self

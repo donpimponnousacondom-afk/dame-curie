@@ -414,7 +414,7 @@ from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E4
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool, _history_error, transcript_disabled_reason  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
-from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool, note_limits, watcher_status  # noqa: E402 - load after the voice patch
+from memory_tools import RECAP_LIMITS, ContextStatusTool, ManageNoteTool, SearchNotesTool, note_limits, watcher_status  # noqa: E402 - load after the voice patch
 from note_recall import SHARED_SCOPE_LABELS, NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
@@ -15242,6 +15242,7 @@ class DameCurieBot(commands.Bot):
             schema_tokens(planned_tools),
         )
         history = None
+        transcript_limit = memory_tokens(self._control)
         whole_posts: set[str] = set()
         if chat_indices or tool_indices:
             # Move the preview boundary by whole blocks for a stable prefix.
@@ -15340,7 +15341,7 @@ class DameCurieBot(commands.Bot):
                 history_rows.append((False, line))
             # Fit before recall. Rows that leave the transcript can still win a lookup slot.
             history = Transcript.render(history_rows, history_block)
-            history_limit = memory_tokens(self._control)
+            history_limit = transcript_limit
             if token_count(history) > ctx_plan.total and ctx_plan.budget_for("recent"):
                 history_limit = min(history_limit, ctx_plan.budget_for("recent"))
             history = history.fit(history_limit)
@@ -15868,9 +15869,11 @@ class DameCurieBot(commands.Bot):
         # [static system + transcript] and only this small tail changes every
         # turn. It also lands closer to the live message, which is the
         # stronger position for the time/user line and the jailbreak block.
+        if count and message.guild and long_term and ltm_cap:
+            compaction = f"{RECAP_LIMITS} {compaction}"
         snapshot = ContextSnapshot(
             available_chat, available_tools, tuple(shortened), eligible_points,
-            f"{compaction} {watcher_status(self, channel_id)}", echoes
+            f"{compaction} {watcher_status(self, channel_id)}", transcript_limit, echoes
         )
         details = TurnDetails.render(dynamic_parts, (0, 0, 0, 0))
         messages.append({"role": "system", "content": snapshot.report(history, details)})

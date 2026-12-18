@@ -119,6 +119,7 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
         memory,
         {
             "memory_history_messages": 40,
+            "memory_context_tokens": 49_152,
             "long_term_memory_enabled": True,
             "tools_enabled": True,
             "native_tool_calls": True,
@@ -142,7 +143,10 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     )
     assert "Fact watcher is off" in report
     assert "Posts 40/45 (1 shortened), tool notes 1/1" in report
-    assert "Recap 1/1" in report and f"{token_count(history)} transcript tokens" in report
+    transcript = history.removesuffix(history.recap)
+    assert f"{token_count(transcript)}/49152 transcript tokens" in report
+    assert f"Recap 1/1 eligible points, {token_count(history.recap)} tokens" in report
+    assert "32 points and 4096 prompt tokens" in report
     assert "1 long-term note" in report and "Last batch processed 7" in report
     assert all("request duplicated" not in m["content"] for m in messages)
     assert history.index("</previous_conversation>") < history.index("<channel_recap>")
@@ -171,7 +175,10 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     assert "give it alone, even if it repeats an earlier answer" in text
     assert "If they are tired or frustrated, keep it plain" in text
     assert "Posts 40/45 (1 shortened), tool notes 0/1" in text
-    assert "Recap 0/1" in text and "ticket office" not in text
+    assert "Recap 0/1 eligible points, 0 tokens" in text and "ticket office" not in text
+    fitted_history = next(m["content"] for m in final if isinstance(m["content"], Transcript))
+    assert f"{token_count(fitted_history)}/49152 transcript tokens" in text
+    assert "32 points and 4096 prompt tokens" in text
     assert "Recap 1/1" in report and "ticket office" in history
     schema_size = schema_tokens(schemas)
     prompt_size = sum(map(message_tokens, final)) + schema_size
@@ -230,6 +237,7 @@ def test_context_reports_inactive_tiers(setting: str, value: int, reason: str) -
     msg.guild = SimpleNamespace(id=22)
     messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Hi"))
     assert any(reason in m["content"] for m in messages)
+    assert all("32 points and 4096 prompt tokens" not in m["content"] for m in messages)
     memory.compaction_status.assert_not_called()
 
 
@@ -927,3 +935,22 @@ def test_recap_can_stand_alone_when_no_post_fits() -> None:
     assert "Recap 1/1" in text and "[open]" in text
     assert "The original message." not in text
     assert "Posts 0/1" in text
+    assert "0/1 transcript tokens" in text
+
+
+def test_room_reports_limits_without_an_eligible_recap() -> None:
+    """She can check all five ceilings without spending a tool round on context_status."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "17", "author": "Ash", "content": "Ready?"}
+    ])
+    memory.get_channel_recap.return_value = []
+    bot = _bot(memory, {"memory_context_tokens": 2705, "long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Any plans?"))
+    text = "\n".join(m["content"] for m in messages)
+    assert "/098304 base" in text and "032768 extra for tool rounds" in text
+    assert "/2705 transcript tokens" in text
+    assert "Recap 0/0 eligible points, 0 tokens" in text
+    assert "32 points and 4096 prompt tokens" in text
