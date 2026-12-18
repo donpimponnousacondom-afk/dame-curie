@@ -71,6 +71,7 @@ def _bot(memory, control=None):
         _failure_notices=FailureNotices(),
         _control=base,
         _drugged_until={},
+        ai_provider=SimpleNamespace(model="synthetic-model"),
         _guild_emojis={},
         _recent_users={},
         _conversation_watch={},

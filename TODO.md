@@ -2,11 +2,10 @@
 
 ## Discord identity
 
-Root, 18 December 2026: she uses root's browser token and the identity of a Chrome 152 browser on Linux that root tested on this machine. Discord accepted that login. User agent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36`. The bot stays stopped until then.
+Root, 18 December 2026: she uses root's browser token and the identity of a Chrome 152 browser on Linux that root tested on this machine. Discord accepted that login. User agent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36`.
 
 - [x] #73: `DISCORD_CLIENT_PLATFORM` and `DISCORD_CLIENT_CHROME_VERSION` select the identity and the TLS fingerprint. A missing setting stops startup with its name.
-- [ ] Before the deploy: back up `bot.env`, then add `DISCORD_CLIENT_PLATFORM=Linux` and `DISCORD_CLIENT_CHROME_VERSION=152`.
-- [ ] Root changes the account password and puts the new token in `bot.env`. Then deploy and try one login.
+- [x] 18 December 2026: `bot.env` has the two settings and root's new token. Deploy `87c8be0` logged in with the Chrome 152 Linux user agent and `chrome152`.
 - [ ] If Discord revokes the token again, stop the bot and wait for new upstream fingerprints (upstream issue 951).
 
 ## GPT Image 2.6 is parked

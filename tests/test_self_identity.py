@@ -47,6 +47,7 @@ def _bot(memory=None):
             "vc_wake_words": ["curie"],
         },
         _drugged_until={},
+        ai_provider=SimpleNamespace(model="synthetic-model"),
         _guild_emojis={},
         _recent_users={},
         _conversation_watch={},
@@ -169,3 +170,22 @@ def test_vc_addressed_mode_wakes_on_server_nick():
     assert "Sparky" in prompt
     # Stored wake-word list is not mutated.
     assert bot._control["vc_wake_words"] == ["curie"]
+
+
+def test_build_messages_names_the_model_that_answers_each_turn():
+    bot = _bot()
+    message = _message(guild=_guild(nick=None, display_name="Curie"))
+
+    async def run():
+        return await DameCurieBot._build_messages(bot, message, "which model are you?")
+
+    first = asyncio.run(run())
+    # A provider reload replaces the main provider between turns.
+    bot.ai_provider = SimpleNamespace(model="glm/next-model")
+    second = asyncio.run(run())
+
+    assert "Your model for this reply: synthetic-model" in _volatile(first)
+    assert first[0] == second[0]
+    assert "synthetic-model" not in first[0]["content"]
+    assert "Your model for this reply: glm/next-model" in _volatile(second)
+    assert "synthetic-model" not in _volatile(second)
