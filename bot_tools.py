@@ -1712,7 +1712,7 @@ class EditMessageTool(Tool):
             metrics = kwargs.pop("_response_metrics", None)
             content = strip_footer(content, self_authored=True)
             platform = str(getattr(message, "tool_platform", "discord") or "discord")
-            _, chunks = prepare_delivery(self.bot, content, metrics, SendMessageTool._chunks, platform=platform, limit=2000)
+            _, chunks = prepare_delivery(self.bot, content, metrics, SendMessageTool._chunks, platform=platform, limit=2000, fence_repair=False)
             edited = await msg.edit(content=chunks[0] if len(chunks) == 1 else content)
             record_delivery(self.bot, message.channel, edited, metrics, platform=platform, replace=True)
             return f"Message {message_id} edited successfully"
@@ -4770,7 +4770,7 @@ class SendMessageTool(Tool):
                 text, stickers = self.bot._extract_stickers_from_text(text, guild)
 
             platform = str(getattr(message, "tool_platform", "discord") or "discord")
-            clean_chunks, chunks = prepare_delivery(self.bot, text, _response_metrics, self._chunks, platform=platform)
+            clean_chunks, chunks = prepare_delivery(self.bot, text, _response_metrics, self._chunks, platform=platform, fence_repair=False)
             if not chunks and stickers:
                 clean_chunks, chunks = [""], [""]
             target = None

@@ -3914,7 +3914,8 @@ class DameCurieBot(commands.Bot):
             ):
                 continue
             s_name = sticker.name.strip()
-            # Match explicit [STICKER (name here)], [sticker: name], [sticker_name], or whole word
+            # Match explicit [STICKER (name here)], [sticker: name] or [sticker_name].
+            # Root, 18 December 2026: a plain word equal to a sticker name is her text, not a sticker.
             patterns = [
                 re.compile(
                     rf"\[STICKER\s*\(\s*{re.escape(s_name)}\s*\)\]", re.IGNORECASE
@@ -3922,13 +3923,10 @@ class DameCurieBot(commands.Bot):
                 re.compile(rf"\[STICKER\s*:\s*{re.escape(s_name)}\]", re.IGNORECASE),
                 re.compile(rf"\[STICKER\s+{re.escape(s_name)}\]", re.IGNORECASE),
                 re.compile(rf"\[{re.escape(s_name)}\]", re.IGNORECASE),
-                re.compile(rf"\b{re.escape(s_name)}\b", re.IGNORECASE)
-                if len(s_name) >= 3
-                else None,
             ]
             matched = False
             for pat in patterns:
-                if pat and pat.search(cleaned_text):
+                if pat.search(cleaned_text):
                     cleaned_text = pat.sub("", cleaned_text).strip()
                     matched = True
                     break

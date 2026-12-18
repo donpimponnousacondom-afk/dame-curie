@@ -185,6 +185,7 @@ def prepare_delivery(
     limit: int = 1900,
     unmeasured: bool = False,
     code_block: bool = False,
+    fence_repair: bool = True,
 ) -> tuple[list[str], list[str]]:
     control = getattr(bot, "_control", {}) or {}
     footer = ""
@@ -203,7 +204,8 @@ def prepare_delivery(
             code_block=code_block,
         )
     # _split_response can add 8 characters when it closes and opens her own code fence.
-    repair = 0 if code_block else 8
+    # A splitter that does not repair fences passes fence_repair=False.
+    repair = 8 if fence_repair and not code_block else 0
     limit = min(limit, 2000 - len(footer) - 1 - repair) if footer else limit
     if code_block:
         text = escape_fences(text)

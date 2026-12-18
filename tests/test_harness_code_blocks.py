@@ -226,7 +226,7 @@ REVIEWED_SENDS = Counter(
         ("bot_tools.py", "SendFileTool._send_blob"): 2,
         ("bot_tools.py", "SendMediaTool.execute"): 1,
         ("bot_tools.py", "SendMemeTool.execute"): 1,
-        ("bot_tools.py", "SendMessageTool.execute"): 4,
+        ("bot_tools.py", "SendMessageTool.execute"): 5,
         ("bot_tools.py", "ShellTool._send_container_file"): 1,
         ("bot_tools.py", "TtsTool.execute.send_discord_voice_message"): 1,
         ("bot_tools.py", "_chess_post_board"): 1,
@@ -276,7 +276,7 @@ def _is_send(node) -> bool:
         name == "getattr"
         and len(node.args) >= 2
         and isinstance(node.args[1], ast.Constant)
-        and node.args[1].value in SEND_NAMES | {"edit"}
+        and node.args[1].value in SEND_NAMES | PLAIN_WRAPPERS | {"edit"}
     )
 
 
@@ -302,3 +302,51 @@ def test_every_discord_send_is_reviewed_for_the_harness_block():
     for path in paths:
         found += _sends(path)
     assert found == REVIEWED_SENDS
+
+
+def test_the_scanner_finds_indirect_sends():
+    for source in (
+        'getattr(bot, "_send_with_slowmode", None)',
+        'getattr(channel, "send", None)',
+        "message.edit(**changes)",
+        "send_measured(bot, channel, text, None)",
+        "state.http.send_message(1, params=params)",
+    ):
+        assert _is_send(ast.parse(source).body[0].value), source
+    assert not _is_send(ast.parse("role.edit(name='x')").body[0].value)
+
+
+def test_after_that_does_not_fit_is_its_own_message():
+    bot = SimpleNamespace(_control={}, _split_response=DameCurieBot._split_response)
+    channel = Channel()
+    after = " ".join(f"<@{10**18 + index}>" for index in range(80))
+    asyncio.run(send_harness(bot, channel, "x" * 1500, after=after))
+    assert [content for content, _ in channel.sent] == [
+        harness_block("x" * 1500),
+        after,
+    ]
+
+
+def test_a_splitter_without_fence_repair_keeps_the_full_limit():
+    template = "x" * 20
+    bot = SimpleNamespace(
+        _control={"footer_enabled": True, "footer_format": template},
+        bot_name="Dame Curie",
+    )
+    footer = render_footer(template, None, "Dame Curie")
+    text = "y" * (2000 - len(footer) - 1)
+    _, wire = prepare_delivery(
+        bot, text, None, None, unmeasured=True, limit=2000, fence_repair=False
+    )
+    assert wire == [f"{text}\n{footer}"]
+
+
+def test_a_word_equal_to_a_sticker_name_stays_her_text():
+    sticker = SimpleNamespace(name="Dame", format=SimpleNamespace(name="png"))
+    guild = SimpleNamespace(stickers=[sticker])
+    text = harness_block("note") + "\nDame Curie says hi"
+    assert DameCurieBot._extract_stickers_from_text(None, text, guild) == (text, [])
+    tagged = DameCurieBot._extract_stickers_from_text(
+        None, "hi [STICKER (Dame)]", guild
+    )
+    assert tagged == ("hi", [sticker])
