@@ -317,7 +317,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     close_shared_session,
 )
 from captcha_solver import CaptchaSolveError, build_solver  # noqa: E402
-from config import Config, ENV_FILE, INHERITED_ENVIRONMENT  # noqa: E402
+from config import CHROME_PLATFORMS, ENV_FILE, INHERITED_ENVIRONMENT, Config, chrome_tls_target  # noqa: E402
 from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
@@ -1470,6 +1470,15 @@ def _short_turn_settings_error(control: dict) -> str | None:
             f"it is {repr(max_chars)[:40]}"
         )
     return None
+
+
+class ChromeHeaders(discord.HeadersContext):
+    """Chrome identity whose TLS fingerprint has the same Chrome version as its user agent."""
+
+    @property
+    def impersonate(self) -> str:
+        """Return the curl_cffi fingerprint of the configured Chrome version."""
+        return chrome_tls_target(self.platform, self.browser_major_version)
 
 
 class DameCurieBot(commands.Bot):
@@ -7612,6 +7621,62 @@ class DameCurieBot(commands.Bot):
         if getattr(exception, "should_serve_invisible", False):
             parts.append("invisible=1")
         return " | ".join(parts)
+
+    async def headers_context(self) -> discord.HeadersContext:
+        """Build the Chrome identity that bot.env selects.
+
+        discord.py-self calls it once, before the first request to Discord.
+        """
+        platform = self.config.DISCORD_CLIENT_PLATFORM
+        version = int(self.config.DISCORD_CLIENT_CHROME_VERSION)
+        api_platform, os_name = CHROME_PLATFORMS[platform]
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            try:
+                data = await discord.HeadersContext.fetch_api_properties(
+                    session,
+                    "web",
+                    browser="chrome",
+                    platform=api_platform,
+                    proxy=self.http.proxy,
+                    proxy_auth=self.http.proxy_auth,
+                )
+            except discord.HTTPException as e:
+                # The library turns an HTTP 401 inside its login into "improper token".
+                # Discord has not seen the login here, so the cause keeps its own type.
+                raise RuntimeError(f"Info API for the Discord identity failed: HTTP {e.status} {e.text}") from e
+            except (aiohttp.ClientError, TimeoutError) as e:
+                raise RuntimeError(f"Info API for the Discord identity failed: {describe_failure(e)}") from e
+        api = data["properties"]
+        if (api["os"], api["browser"]) != (os_name, "Chrome"):
+            raise RuntimeError(
+                f"Info API returned {api['os']} {api['browser']} properties for {os_name} Chrome."
+            )
+        if type(api.get("client_build_number")) is not int:
+            raise RuntimeError(f"Info API returned no client build number: {api.get('client_build_number')!r}.")
+        # The info API gives the current build number and Chrome version.
+        # She keeps the build number and shows the configured version.
+        properties = {
+            **api,
+            "browser_user_agent": discord.HeadersContext.format_chromium_user_agent(version, platform),
+            "browser_version": f"{version}.0.0.0",
+        }
+        # The library accepts null gateway properties as none.
+        extra = data["extra_gateway_properties"]
+        if extra is None:
+            extra = {}
+        if type(extra) is not dict:
+            raise RuntimeError(f"Info API gateway properties are not an object: {extra!r}.")
+        # The library sends these after the super properties in IDENTIFY.
+        overrides = sorted(set(extra) & set(properties))
+        if overrides:
+            raise RuntimeError(f"Info API gateway properties override the identity: {', '.join(overrides)}.")
+        return ChromeHeaders(
+            platform=platform,
+            browser_type="chrome",
+            browser_major_version=version,
+            super_properties=properties,
+            extra_gateway_properties=extra,
+        )
 
     async def _handle_captcha(self, exception, _client):
         """Global captcha handler. discord.py-self calls it as handler(exception, client)."""

@@ -2,8 +2,9 @@
 
 Design note - optional features
 -------------------------------
-Dame Curie only *requires* two things: a Discord token and an OpenAI-compatible
-model endpoint. Everything else (voice, YouTube, web search, TTS,
+Dame Curie only *requires* three things: a Discord token, the Chrome identity
+(``DISCORD_CLIENT_PLATFORM`` and ``DISCORD_CLIENT_CHROME_VERSION``) and an
+OpenAI-compatible model endpoint. Everything else (voice, YouTube, web search, TTS,
 video frames, RAG embeddings) is optional and gated behind an ``ENABLE_*``
 switch.
 
@@ -28,6 +29,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import ClassVar
 
+from curl_cffi.requests.impersonate import BrowserType
 from dotenv.main import load_dotenv
 
 from provider_settings import parse_provider_settings
@@ -132,6 +134,34 @@ def _first_env(*names: str, default: str = "") -> str:
         if value is not None and value.strip():
             return value.strip()
     return default
+
+
+# Chrome identity platforms: the info API platform and the "os" super property.
+CHROME_PLATFORMS = {
+    "Windows": ("windows", "Windows"),
+    "macOS": ("mac", "Mac OS X"),
+    "Linux": ("linux", "Linux"),
+}
+
+
+def chrome_tls_target(platform: str, version: int) -> str:
+    """Return the curl_cffi fingerprint name of Chrome `version` on `platform`."""
+    return f"chrome{version}_macos" if platform == "macOS" else f"chrome{version}"
+
+
+def chrome_identity_error(platform: str, version: str) -> str:
+    """Return why the configured Chrome identity cannot start, or "" when it can."""
+    if platform not in CHROME_PLATFORMS:
+        return f"DISCORD_CLIENT_PLATFORM must be Windows, macOS or Linux, not {platform!r}."
+    if not version.isdecimal():
+        return f"DISCORD_CLIENT_CHROME_VERSION must be a Chrome major version, not {version!r}."
+    target = chrome_tls_target(platform, int(version))
+    if target not in {browser.value for browser in BrowserType}:
+        return (
+            f"curl_cffi has no TLS fingerprint {target} for "
+            f"DISCORD_CLIENT_PLATFORM={platform} and DISCORD_CLIENT_CHROME_VERSION={version}."
+        )
+    return ""
 
 
 IMAGE_FEATURE_NAMES = frozenset({"gif", "svg", "markup"})
@@ -245,6 +275,9 @@ def _feature_env(
 
 class Config:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+    # The Chrome identity that she shows to Discord. No default: root selects it.
+    DISCORD_CLIENT_PLATFORM = os.getenv("DISCORD_CLIENT_PLATFORM", "").strip()
+    DISCORD_CLIENT_CHROME_VERSION = os.getenv("DISCORD_CLIENT_CHROME_VERSION", "").strip()
 
     locals().update(parse_provider_settings(os.environ, require_primary=False))
 
@@ -495,7 +528,7 @@ class Config:
 
     @classmethod
     def validate(cls):
-        # Discord token and explicit remote endpoint/model are required.
+        # Discord token, Chrome identity and explicit remote endpoint/model are required.
         # Other features default or degrade to "feature off", which is the
         # point of the ENABLE_*=auto design.
         if not cls.DISCORD_TOKEN:
@@ -503,6 +536,9 @@ class Config:
                 "DISCORD_TOKEN is required. Run ./setup.sh, or set it in .env, "
                 "then start the bot again."
             )
+        identity_error = chrome_identity_error(cls.DISCORD_CLIENT_PLATFORM, cls.DISCORD_CLIENT_CHROME_VERSION)
+        if identity_error:
+            raise ValueError(identity_error)
         if not cls.OPENAI_BASE_URL:
             raise ValueError(
                 "OPENAI_BASE_URL is required - set your remote OpenAI-compatible "

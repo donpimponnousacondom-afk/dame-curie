@@ -284,6 +284,7 @@ configure_env() {
   printf '  This is a self-bot user token. In a browser, open Discord, DevTools, Network, select a discord.com/api request, and copy the authorization header. You can also inspect Application/Local Storage. This may violate Discord ToS.\n'
   token=$(prompt_secret "Discord token (blank to skip)" "${DISCORD_TOKEN:-}")
   if [ -n "$token" ]; then set_env_value DISCORD_TOKEN "$token"; ok "Discord token saved"; else warn "DISCORD_TOKEN left blank; the bot cannot start until you edit .env."; fi
+  warn "Set DISCORD_CLIENT_PLATFORM and DISCORD_CLIENT_CHROME_VERSION in .env; the bot cannot start without them."
 
   printf '\n%sStep 2/4: LLM provider%s\n' "$BOLD" "$RESET"
   base_default="${OPENAI_BASE_URL:-}"

@@ -73,6 +73,8 @@ def test_missing_or_invalid_image_configuration_errors_before_http(image_tool, m
 def isolated_config(monkeypatch, tmp_path):
     monkeypatch.setenv("DAME_CURIE_ENV_FILE", str(tmp_path / "missing.env"))
     monkeypatch.setenv("DISCORD_TOKEN", "synthetic-token")
+    monkeypatch.setenv("DISCORD_CLIENT_PLATFORM", "Linux")
+    monkeypatch.setenv("DISCORD_CLIENT_CHROME_VERSION", "152")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://chat.example.invalid/v1")
     monkeypatch.setenv("OPENAI_MODEL", "synthetic-chat-model")
     monkeypatch.setenv("OPENAI_EXTRA_BODY", "{}")
