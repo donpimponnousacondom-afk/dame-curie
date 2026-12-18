@@ -1292,18 +1292,18 @@ def test_status_distinguishes_waiting_active_and_committed_work(tmp_path: Path) 
     manager._summary_input_allowed = lambda g, c, u, mid: mid != "103"
     before = manager.compaction_status("20", "10", details=True)
     assert "2 eligible posts await a receipt" in before
-    assert "Processing" not in before
+    assert "queued or running" not in before
 
     async def delayed(transcript: str, max_facts: int) -> str:
         """Observe the report between slot admission and source verification."""
-        assert "Processing 2 posts" in manager.compaction_status("20", "10")
-        assert "Processing" not in manager.compaction_status("20", "11")
+        assert "Batch of 2 posts queued or running" in manager.compaction_status("20", "10")
+        assert "queued or running" not in manager.compaction_status("20", "11")
         return EMPTY
 
     manager._ltm_summarizer_fn = delayed
     asyncio.run(manager.summarize_recent_to_ltm(on_error=pytest.fail))
     after = manager.compaction_status("20", "10", details=True)
-    assert "Processing" not in after and "0 eligible posts await a receipt" in after
+    assert "queued or running" not in after and "0 eligible posts await a receipt" in after
     assert "2 retained posts" in after
     asyncio.run(populate(manager, start=201))
     manager._ltm_summarizer_fn = AsyncMock(side_effect=RuntimeError("busy"))

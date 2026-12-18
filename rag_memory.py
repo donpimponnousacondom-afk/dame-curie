@@ -837,6 +837,7 @@ class RAGMemoryManager:
         self._summary_activity: dict[tuple[str, str], Activity] = {}
         self._summary_links_changed: dict[tuple[str, str], float] = {}
         self._summary_active: tuple[str, str, int] | None = None
+        self.summary_scan_error = ""
         self._summary_input_allowed: SourceAllowed | None = None
         self._ltm_summarizer_fn: Callable[..., Awaitable[str]] | None = None
         from prompt_storage import get_prompt_store
@@ -3126,8 +3127,10 @@ class RAGMemoryManager:
             (guild, channel, guild, channel, guild, channel, channel, guild),
         ).fetchone()
         text = f"Compaction here has receipts for {covered} retained posts."
+        if self.summary_scan_error:
+            text += f" Background compaction scan failed: {self.summary_scan_error}."
         if self._summary_active and self._summary_active[:2] == (guild, channel):
-            text += f" Processing {self._summary_active[2]} posts now. That batch has not committed."
+            text += f" Batch of {self._summary_active[2]} posts queued or running. That batch has not committed."
         if details:
             cutoff = self._summary_cutoff(_utcnow(), hours=24, background=True)
             pending = pending_posts(self._db, guild, channel, cutoff, self._summary_input_allowed)

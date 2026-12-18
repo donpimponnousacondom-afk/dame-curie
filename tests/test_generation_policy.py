@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,6 +198,34 @@ def test_summary_payload_at_the_http_boundary(
     assert payload == {"model": "model", "messages": [system, transcript], **settings}
     bot._release_ai_slot.assert_awaited_once()
     bot.memory._db.close()
+
+
+def test_summary_scan_failure_waits_and_stays_visible_until_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A broken scan must not run every 30 seconds or look like a quiet room."""
+    from rag_memory import RAGMemoryManager
+
+    manager = RAGMemoryManager(str(tmp_path))
+    shared_bot.memory = manager
+    run = AsyncMock(side_effect=[sqlite3.OperationalError("storage unavailable"), 0])
+    monkeypatch.setattr(manager, "summarize_recent_to_ltm", run)
+    reports = []
+
+    async def read_status(delay: int) -> None:
+        """Read the report at each scheduler pause."""
+        reports.append((delay, manager.compaction_status("20", "10")))
+        if len(reports) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", read_status)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(shared_bot._conversation_summary_loop())
+    assert [delay for delay, _ in reports] == [90, 600, 30]
+    assert "storage unavailable" in reports[1][1] and "storage unavailable" in caplog.text
+    assert "storage unavailable" not in reports[2][1]
+    assert [call.kwargs["min_posts"] for call in run.await_args_list] == [1, 1]
+    manager._db.close()
 
 
 def test_background_summary_error_reaches_the_channel(

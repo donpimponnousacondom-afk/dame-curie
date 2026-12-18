@@ -328,7 +328,8 @@ from provider_reload import (
 )
 from provider_settings import PROVIDER_FIELDS
 from conversation_memory import (
-    BATCH_POSTS, MAX_RECAP_CHARS, SUMMARY_IDLE_SECONDS, SUMMARY_POLL_SECONDS, SummaryError, summary_prompt,
+    BATCH_POSTS, MAX_RECAP_CHARS, SUMMARY_IDLE_SECONDS, SUMMARY_POLL_SECONDS, SUMMARY_SCAN_RETRY_SECONDS,
+    SummaryError, summary_prompt,
 )
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
@@ -9169,10 +9170,14 @@ class DameCurieBot(commands.Bot):
                     min_posts=1 if last_flush != today else BATCH_POSTS, on_error=report
                 )
             except sqlite3.Error as exc:
-                logger.error("Reading conversations for summary failed: %s", describe_failure(exc))
+                self.memory.summary_scan_error = describe_failure(exc)
+                logger.error("Reading conversations for summary failed: %s", self.memory.summary_scan_error)
+                delay = SUMMARY_SCAN_RETRY_SECONDS
             else:
+                self.memory.summary_scan_error = ""
                 last_flush = today
-            await asyncio.sleep(SUMMARY_POLL_SECONDS)
+                delay = SUMMARY_POLL_SECONDS
+            await asyncio.sleep(delay)
 
     async def _memory_cleanup_loop(self):
         # Do not stampede local Ollama on boot. Pending-row migration used
