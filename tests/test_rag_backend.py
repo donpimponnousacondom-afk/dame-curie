@@ -238,6 +238,138 @@ def test_queued_requests_recheck_breaker_after_semaphore(memory, monkeypatch):
     assert len(transport.calls) == 1
 
 
+@pytest.mark.parametrize("fault", ["read", "write", "count", "queued"])
+def test_cache_failure_is_visible_without_an_extra_request(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch,
+    fault: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A broken cache cannot look like a miss or an endpoint failure."""
+    text = "A preference for late trains."
+    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
+    failures: list[str] = []
+
+    async def run() -> None:
+        """Break each storage operation independently of the provider."""
+        if fault == "queued":
+            async with memory._embed_semaphore:
+                task = asyncio.create_task(memory._embed(text))
+                await asyncio.sleep(0)
+                memory._db.execute("DROP TABLE embed_cache")
+            assert await task is None
+            return
+        if fault == "read":
+            memory._db.execute("DROP TABLE embed_cache")
+        else:
+            if fault == "count":
+                assert await memory._embed(text) is not None
+            action = "UPDATE" if fault == "count" else "INSERT"
+            memory._db.execute(
+                f"CREATE TRIGGER stop_cache BEFORE {action} ON embed_cache "
+                "BEGIN SELECT RAISE(FAIL, 'cache unavailable'); END"
+            )
+        assert await memory._embed(text) is None
+
+    with rag.EMBED_FAILURES.set(failures):
+        asyncio.run(run())
+    cause = "no such table: embed_cache" if fault in {"read", "queued"} else "cache unavailable"
+    assert failures and cause in failures[0] and cause in caplog.text
+    assert len(transport.calls) == (0 if fault in {"read", "queued"} else 1)
+    assert not memory._embed_endpoint_paused()
+
+
+@pytest.mark.parametrize("dimensions", [None, 8])
+def test_shared_fact_and_entity_copy_reuse_one_embedding(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch, dimensions: int | None
+) -> None:
+    """Keep both rows and send one configured request when both writes miss the cache."""
+    text = "A synthetic fact about the speaker."
+    memory.embed_request_dimensions = dimensions
+    monkeypatch.setattr(rag, "MAX_BACKGROUND_EMBED_TASKS", 2)
+    transport = install_transport(
+        monkeypatch, Reply({"embeddings": [vector()]}), Reply({"embeddings": [vector()]})
+    )
+
+    async def write_pair() -> tuple[str, str]:
+        """Hold the background lane until both writes have checked the empty cache."""
+        async with memory._embed_semaphore:
+            shared = await memory.add_shared_context(
+                {"scope": "user:7", "content": text}
+            )
+            entity, created = await memory.add_entity_fact("7", text)
+            assert created
+            await asyncio.sleep(0)
+        assert await asyncio.gather(*memory._embed_tasks) == [True, True]
+        return shared, entity
+
+    shared, entity = asyncio.run(write_pair())
+    expected: dict[str, str | int] = {"model": "test-model-a", "input": text}
+    if dimensions is not None:
+        expected["dimensions"] = dimensions
+    assert [options["json"] for _, options in transport.calls] == [expected]
+    rows = memory._db.execute(
+        "SELECT id, kind, embedding, embedding_backend FROM vectors"
+    )
+    blob = np.array(vector(), dtype=np.float32).tobytes()
+    assert {tuple(row) for row in rows} == {
+        (shared, "shared_context", blob, memory.embedding_backend),
+        (entity, "entity", blob, memory.embedding_backend),
+    }
+
+
+def test_queued_cache_hit_rejects_an_edited_copy(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache hit must still check the copy against its own snapshot."""
+    text = "A fact with a pending edit."
+    insert(memory, "one", text, "shared_context")
+    insert(memory, "copy", text, "entity")
+    transport = install_transport(
+        monkeypatch, Reply({"embeddings": [vector()]}), Reply({"embeddings": [vector()]})
+    )
+
+    async def edit_copy() -> None:
+        """Change only the metadata after the copy has read its snapshot."""
+        failures: list[str] = []
+        async with memory._embed_semaphore:
+            first = asyncio.create_task(memory._embed_and_store("one", text))
+            with rag.EMBED_FAILURES.set(failures):
+                copy = asyncio.create_task(memory._embed_and_store("copy", text))
+            await asyncio.sleep(0)
+            memory._db.execute("UPDATE vectors SET metadata=NULL WHERE id='copy'")
+        assert await asyncio.gather(first, copy) == [True, False]
+        assert failures == ["the row changed or was deleted during the request"]
+
+    asyncio.run(edit_copy())
+    assert len(transport.calls) == 1
+    row = memory._db.execute("SELECT embedding FROM vectors WHERE id='copy'").fetchone()
+    assert row["embedding"] is None
+
+
+def test_queued_write_reuses_query_result_after_peer_cancellation(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the query lane free and each waiting write independently cancellable."""
+    text = "A query that matches a queued write."
+    transport = install_transport(
+        monkeypatch, Reply({"embeddings": [vector()]}), Reply({"embeddings": [vector()]})
+    )
+
+    async def cancel_one_write() -> None:
+        """Run the query while the surviving write still waits for the background lane."""
+        async with memory._embed_semaphore:
+            first = asyncio.create_task(memory._embed(text))
+            second = asyncio.create_task(memory._embed(text))
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert np.array_equal(await memory._embed_for_query(text), vector())
+        assert np.array_equal(await second, vector())
+
+    asyncio.run(cancel_one_write())
+    assert len(transport.calls) == 1
+
+
 def test_slow_query_embedding_is_logged_with_its_lane_wait(memory, monkeypatch, caplog):
     # A fake clock for rag_memory only: the event loop keeps the real one.
     clock = [100.0]

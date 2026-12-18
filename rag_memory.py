@@ -1259,6 +1259,9 @@ class RAGMemoryManager:
             "CREATE INDEX IF NOT EXISTS idx_ltm_created ON vectors(kind, created_at) WHERE kind='ltm'"
         )
         self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_revision_text ON vectors(kind, content) WHERE kind='ltm_revision'"
+        )
+        self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_room_posts ON vectors(guild_id,channel_id,kind,timestamp,id) "
             "WHERE kind IN ('message','bot_output')"
         )
@@ -1573,41 +1576,21 @@ class RAGMemoryManager:
             f"{self.embedding_backend}\0{text}".encode()
         ).hexdigest()
 
-        # ─── disk cache hit ─────────────────────────────────────────
         try:
-            cached = self._db.execute(
-                "SELECT embedding FROM embed_cache WHERE key=? AND dim=? AND backend=?",
-                (cache_key, self.embed_dim, self.embedding_backend),
-            ).fetchone()
-            if cached and cached["embedding"]:
-                if embedding_blob_valid(cached["embedding"], self.embed_dim):
-                    vec = _blob_to_embedding(cached["embedding"])
-                    # Bump last_used_at + hits so LRU keeps useful entries.
-                    with contextlib.suppress(Exception):
-                        self._db.execute(
-                            "UPDATE embed_cache SET last_used_at=?, hits=hits+1 "
-                            "WHERE key=? AND dim=?",
-                            (time.time(), cache_key, self.embed_dim),
-                        )
-                    return vec
-        except Exception as e:
-            # Cache read failure is not fatal - fall through and re-embed.
-            logger.debug("embed_cache lookup failed, re-embedding: %s", e)
+            cached = self._cached_embedding_by_key(cache_key)
+            if cached is not None:
+                return cached
+            # A cached vector stays available during an endpoint outage.
+            if self._embed_endpoint_paused():
+                self._embed_suppressed_failures += 1
+                _note_embed_failure(
+                    f"the embedding endpoint was paused after a failure ({self._embed_pause_reason})"
+                )
+                return None
 
-        # ─── endpoint breaker ───────────────────────────────────────
-        # Checked AFTER the cache lookup on purpose: a cached vector is still
-        # served while the embedder is down.
-        if time.monotonic() < self._embed_endpoint_down_until:
-            self._embed_suppressed_failures += 1
-            _note_embed_failure(
-                f"the embedding endpoint was paused after a failure ({self._embed_pause_reason})"
-            )
-            return None
-
-        # ─── embed (single-chunk fast path vs multi-chunk mean-pool) ───
-        try:
             chunk_vecs: list[np.ndarray] = []
             lane = self._embed_query_semaphore if query else self._embed_semaphore
+            queued_write = not query and lane.locked()
             queued_at = time.monotonic()
             # None while the request still waits for its lane.
             lane_wait: float | None = None
@@ -1618,6 +1601,11 @@ class RAGMemoryManager:
                     if not EMBEDDINGS_ENABLED:
                         _note_embed_failure("embeddings are off (ENABLE_RAG)")
                         return None
+                    if queued_write:
+                        # A shared fact can fill the cache while its entity copy waits.
+                        vec = self._cached_embedding_by_key(cache_key)
+                        if vec is not None:
+                            return vec
                     if self._embed_endpoint_paused():
                         _note_embed_failure(
                             "the embedding endpoint was paused after a failure "
@@ -1690,34 +1678,33 @@ class RAGMemoryManager:
                     f"(text len={len(text)})"
                 )
 
-            # ─── persist to cache ─────────────────────
-            try:
-                self._db.execute(
-                    "INSERT OR REPLACE INTO embed_cache "
-                    "(key, dim, backend, embedding, created_at, last_used_at, hits) "
-                    "VALUES (?, ?, ?, ?, ?, ?, COALESCE("
-                    "  (SELECT hits FROM embed_cache WHERE key=? AND dim=?),"
-                    "  0) + 1)",
-                    (
-                        cache_key,
-                        self.embed_dim,
-                        self.embedding_backend,
-                        _embedding_to_blob(vec),
-                        time.time(),
-                        time.time(),
-                        cache_key,
-                        self.embed_dim,
-                    ),
-                )
-                self._maybe_prune_embed_cache()
-            except Exception as e:
-                # Non-fatal: the embedding is already computed and returned.
-                logger.debug("embed_cache write failed: %s", e)
-
+            self._db.execute(
+                "INSERT OR REPLACE INTO embed_cache "
+                "(key, dim, backend, embedding, created_at, last_used_at, hits) "
+                "VALUES (?, ?, ?, ?, ?, ?, COALESCE("
+                "  (SELECT hits FROM embed_cache WHERE key=? AND dim=?),"
+                "  0) + 1)",
+                (
+                    cache_key,
+                    self.embed_dim,
+                    self.embedding_backend,
+                    _embedding_to_blob(vec),
+                    time.time(),
+                    time.time(),
+                    cache_key,
+                    self.embed_dim,
+                ),
+            )
+            self._maybe_prune_embed_cache()
             self._embed_endpoint_recovered()
             return vec
         except (GeneratorExit, asyncio.CancelledError):
             raise
+        except sqlite3.Error as exc:
+            cause = f"embedding cache failed ({describe_failure(exc)})"
+            logger.error("%s", cause)
+            _note_embed_failure(cause)
+            return None
         except asyncio.TimeoutError:
             self._trip_embed_breaker("timeout")
             return None
@@ -1816,19 +1803,19 @@ class RAGMemoryManager:
         key = hashlib.sha256(
             f"{self.embedding_backend}\0{projected}".encode()
         ).hexdigest()
+        return self._cached_embedding_by_key(key)
+
+    def _cached_embedding_by_key(self, key: str) -> np.ndarray | None:
+        """Reuse the original cache key so queued writes project their input only once."""
         row = self._db.execute(
             "SELECT embedding FROM embed_cache WHERE key=? AND dim=? AND backend=?",
             (key, self.embed_dim, self.embedding_backend),
         ).fetchone()
         if row and row["embedding"] and embedding_blob_valid(row["embedding"], self.embed_dim):
-            # Count the hit, as _embed does, so the cache keeps used entries.
-            try:
-                self._db.execute(
-                    "UPDATE embed_cache SET last_used_at=?, hits=hits+1 WHERE key=? AND dim=?",
-                    (time.time(), key, self.embed_dim),
-                )
-            except sqlite3.Error as e:
-                logger.warning("embed_cache hit could not be counted: %s: %s", type(e).__name__, e)
+            self._db.execute(
+                "UPDATE embed_cache SET last_used_at=?, hits=hits+1 WHERE key=? AND dim=?",
+                (time.time(), key, self.embed_dim),
+            )
             return _blob_to_embedding(row["embedding"])
         return None
 
@@ -1888,34 +1875,25 @@ class RAGMemoryManager:
         self._query_embed_disabled_until = 0.0
         return vec
 
-    def _maybe_prune_embed_cache(self):
+    def _maybe_prune_embed_cache(self) -> None:
         """Cap the on-disk embed cache at 10k entries by LRU eviction.
 
         Rate-limited to once per 60s via `_last_embed_cache_prune` so
         heavy traffic doesn't slam SQLite with DELETE sweeps.
         """
-        try:
-            now = time.time()
-            if getattr(self, "_last_embed_cache_prune", 0.0) + 60 > now:
-                return
-            self._last_embed_cache_prune = now
+        now = time.time()
+        if getattr(self, "_last_embed_cache_prune", 0.0) + 60 > now:
+            return
 
-            cap = 10000
-            cur = self._db.execute("SELECT COUNT(*) as c FROM embed_cache").fetchone()
-            n = cur["c"] if cur else 0
-            if n <= cap:
-                return
-
-            excess = n - cap
+        cap = 10000
+        count = self._db.execute("SELECT COUNT(*) FROM embed_cache").fetchone()[0]
+        if count > cap:
             self._db.execute(
                 "DELETE FROM embed_cache WHERE key IN ("
-                "SELECT key FROM embed_cache ORDER BY last_used_at ASC "
-                "LIMIT ?)",
-                (excess,),
+                "SELECT key FROM embed_cache ORDER BY last_used_at ASC LIMIT ?)",
+                (count - cap,),
             )
-        except Exception as e:
-            # Prune failure only means the cache stays oversized for now.
-            logger.debug("embed_cache prune failed: %s", e)
+        self._last_embed_cache_prune = now
 
     async def _embed_and_store(self, row_id: str, text: str) -> bool:
         """Embed a stored text snapshot; an edit/delete during HTTP must win."""
@@ -3625,12 +3603,14 @@ class RAGMemoryManager:
                 mid = uuid.uuid4().hex
                 content_hash = "revision:" + mid if held else self._fact_hash(note.summary)
                 replacements = () if held else note.replaces
+                source_ids = [post.id for post in note.sources]
                 revised += len(replacements)
                 for previous in replacements:
                     changed = self._db.execute(
-                        "UPDATE vectors SET kind='ltm_revision', content_hash='revision:'||id "
+                        "UPDATE vectors SET kind='ltm_revision', content_hash='revision:'||id, "
+                        "metadata=json_set(metadata,'$.superseded_by',?,'$.correction_source_ids',json(?)) "
                         "WHERE id=? AND kind='ltm' AND json_extract(metadata,'$.source')='auto_summary'",
-                        (previous,),
+                        (mid, json.dumps(source_ids), previous),
                     )
                     if changed.rowcount != 1:
                         raise EvidenceError("a correction targets the same automatic fact twice")
@@ -3638,7 +3618,7 @@ class RAGMemoryManager:
                     "source": "auto_summary",
                     "source_guild_id": guild,
                     "source_channel_id": channel,
-                    "source_message_ids": [post.id for post in note.sources],
+                    "source_message_ids": source_ids,
                     "source_author_ids": [post.author_id for post in note.sources],
                     "source_timestamp": note.sources[-1].timestamp,
                     "supersedes": replacements,
@@ -3660,11 +3640,10 @@ class RAGMemoryManager:
                     ).fetchone()
                     if not existing:
                         raise EvidenceError("a correction conflicts with another stored fact")
-                    source_ids = json.dumps([post.id for post in note.sources])
                     self._db.executemany(
-                        "UPDATE vectors SET metadata=json_set(metadata, '$.superseded_by', ?, "
-                        "'$.correction_source_ids', json(?)) WHERE kind='ltm_revision' AND id=?",
-                        [(existing[0], source_ids, previous) for previous in replacements],
+                        "UPDATE vectors SET metadata=json_set(metadata, '$.superseded_by', ?) "
+                        "WHERE kind='ltm_revision' AND id=?",
+                        [(existing[0], previous) for previous in replacements],
                     )
                 if cursor.rowcount:
                     if held:
