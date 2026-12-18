@@ -5345,8 +5345,7 @@ class DameCurieBot(commands.Bot):
             if hasattr(vc, "stop_listening"):
                 with contextlib.suppress(Exception):
                     vc.stop_listening()
-            with contextlib.suppress(Exception):
-                await vc.disconnect(force=True)
+            await vc.disconnect(force=True)
         return left
 
     async def _answer_incoming_call(self, call, channel):
@@ -6625,6 +6624,9 @@ class DameCurieBot(commands.Bot):
         if self.voice_clients:
             # discord.py-self 2.2 refuses a second voice connection in any server.
             left = await self._disconnect_all_voice()
+            # The library disconnect swallows a cancel while it waits for Discord.
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
             logger.info(
                 "Left existing voice before joining %s: %s",
                 getattr(channel, "id", "?"),
@@ -7611,8 +7613,8 @@ class DameCurieBot(commands.Bot):
             parts.append("invisible=1")
         return " | ".join(parts)
 
-    async def _handle_captcha(self, exception):
-        """Global captcha handler wired into discord.py-self's HTTP layer."""
+    async def _handle_captcha(self, exception, _client):
+        """Global captcha handler. discord.py-self calls it as handler(exception, client)."""
         logger.warning("CAPTCHA challenge: %s", self._captcha_summary(exception))
         # 1) external solver (fast, unattended)
         if self._auto_captcha_solver is not None:

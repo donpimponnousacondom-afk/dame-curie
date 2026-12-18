@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import discord
+import pytest
 from discord.gateway import DiscordVoiceWebSocket
 from discord.voice_media import VoiceStream
 
@@ -115,3 +116,58 @@ def test_video_event_with_stream_objects_reaches_the_listener():
     assert [(s.rid, s.ssrc, s.rtx_ssrc, s.max_framerate) for s in streams.streams] == [
         ("100", 41, 42, 30)
     ]
+
+
+def test_a_failed_disconnect_stops_the_join_with_its_cause(monkeypatch):
+    monkeypatch.setattr(
+        bot_module, "voice_recv", SimpleNamespace(VoiceRecvClient=object)
+    )
+    old = SimpleNamespace(
+        channel=SimpleNamespace(id=11),
+        stop_listening=Mock(),
+        disconnect=AsyncMock(side_effect=RuntimeError("voice server gone")),
+    )
+    bot = _voice_bot([old])
+    channel = SimpleNamespace(id=22, connect=AsyncMock())
+
+    with pytest.raises(RuntimeError, match="voice server gone"):
+        asyncio.run(DameCurieBot._vc_connect_channel(bot, channel))
+
+    channel.connect.assert_not_awaited()
+
+
+def test_a_cancel_during_the_disconnect_wait_stops_the_join(monkeypatch):
+    monkeypatch.setattr(
+        bot_module, "voice_recv", SimpleNamespace(VoiceRecvClient=object)
+    )
+    voice_clients = []
+    waiting = asyncio.Event()
+
+    async def disconnect_that_swallows_a_cancel(force):
+        # Like discord.py-self VoiceConnectionState.disconnect(wait=True).
+        waiting.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            pass
+        voice_clients.remove(old)
+
+    old = SimpleNamespace(
+        channel=SimpleNamespace(id=11),
+        stop_listening=Mock(),
+        disconnect=disconnect_that_swallows_a_cancel,
+    )
+    voice_clients.append(old)
+    bot = _voice_bot(voice_clients)
+    channel = SimpleNamespace(id=22, connect=AsyncMock())
+
+    async def run():
+        join = asyncio.create_task(DameCurieBot._vc_connect_channel(bot, channel))
+        await waiting.wait()
+        join.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await join
+
+    asyncio.run(run())
+
+    channel.connect.assert_not_awaited()
