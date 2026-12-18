@@ -73,7 +73,9 @@ TOOL_PROTOCOL = (
     "someone mentions a problem.\n"
     "For requested tasks, use the matching tools and finish the work. Never describe an action instead of doing it. "
     "Verify the result. Ask only when you need an answer to proceed.\n"
-    "Look things up. If you are unsure, the topic is current (news, scores, "
+    "For chat memories, use the conversation and earlier notes first. To check what someone wrote, "
+    "use search_messages with their author_id when available. A name in a query only matches message text.\n"
+    "For public web questions, if you are unsure, the topic is current (news, scores, "
     "prices, versions, people, pages), or they asked you to check - call "
     "parallel_search first, then fetch_url for a specific page. Do not guess from "
     "training data. Skip lookup only for banter, opinions, and things you "
@@ -81,8 +83,9 @@ TOOL_PROTOCOL = (
     "Visible replies go through send_message (or no_response to stay silent). "
     "Do not also write the same text as raw assistant content. Text you write next "
     "to tool calls is posted to the chat before the calls run, as a progress "
-    "update, when one of them is a [returns output] tool. Use one short line "
-    "about what you are about to do. Text next to image_generator, tts, wait, sleep "
+    "update, when one of them is a [returns output] tool. "
+    "For quick lookups, call the tool without a progress message. Give a brief update for long work or when asked. "
+    "Text next to image_generator, tts, wait, sleep "
     "or shell with files does not post first. Text next to only silent calls is your "
     "reply. Do not write text next to send_message, no_response or a file or "
     "media delivery: put it in the message or the caption.\n"
@@ -232,8 +235,7 @@ def tool_system_prompt(
             "Visible replies go through "
             "send_message (or no_response). Each call has an `explanation` argument: "
             "one sentence that gives the reason for the call. "
-            "Look things up with parallel_search / fetch_url when you are unsure "
-            "or the topic is current; do not guess from training data.\n" + catalog
+            "Look things up with parallel_search / fetch_url for current or uncertain public web facts.\n" + catalog
         )
     else:
         catalog_descriptions = [

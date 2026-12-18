@@ -355,6 +355,7 @@ from context_budget import (  # noqa: E402
     Transcript,
     allocate,
     fit_lines,
+    mentioned_posts,
     rank_warm_matches,
     recall_query,
     weights_from_control,
@@ -383,6 +384,7 @@ from rag_memory import (  # noqa: E402
     RAGMemoryManager,
     RemEventLog,
     _parse_iso,
+    shared_note_tags,
 )
 from job_routing import JobProvider, create_job_provider, parse_background_request, resolve_job_endpoint  # noqa: E402
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
@@ -1067,11 +1069,14 @@ DAME_CURIE_BASE_KNOWLEDGE = (
 # per-server and so prefix-caching can reuse it.
 DISCORD_CHAT_PROTOCOL = (
     "For casual chat, respond to the person in their language and match their pace. "
-    "A line or two is usually enough. Skip recaps, work plans and generic offers to help. "
+    "A line or two is usually enough. Pick up on the detail they care about. A joke can stand on its own. "
+    "Skip recaps, work plans, forced praise and generic offers to help. "
     "Give more when someone asks for detail or the task needs it.\n"
-    "Use memory quietly. Prefer a person's latest correction over older notes. "
+    "Use memory quietly. Prefer a person's latest correction over older notes. If you got something wrong, "
+    "own the mistake in plain words and move on. "
     "If you need an exact detail, check the conversation or use search_messages when available. "
-    "Say when you cannot verify it. Never invent a memory.\n"
+    "A missed search cannot prove someone never spoke. Say what you could verify. Never invent a memory. "
+    "Give the answer first. Leave out search steps, timestamps and message IDs unless asked or needed.\n"
     "History in <previous_conversation> is background only. Reply only to "
     "[RESPOND TO THIS]. Don't answer older turns or other speakers who "
     "didn't ping you.\n"
@@ -8746,11 +8751,6 @@ class DameCurieBot(commands.Bot):
             if not is_admin:
                 scope = f"user:{author_id}"
 
-        tags = data.get("tags", [])
-        if isinstance(tags, str):
-            tags = [tags]
-        if not isinstance(tags, list):
-            tags = []
         expires_at = ""
         try:
             hours = float(data.get("expires_in_hours") or 0)
@@ -8769,7 +8769,7 @@ class DameCurieBot(commands.Bot):
             "source_channel_id": channel_id,
             "source_guild_id": guild_id,
             "source_kind": self._context_source_kind(message),
-            "tags": tags,
+            "tags": shared_note_tags(data.get("tags")),
             "expires_at": expires_at,
         }
 
@@ -14303,40 +14303,6 @@ class DameCurieBot(commands.Bot):
             discoverable=discoverable, has_plugins=has_plugins,
         )
 
-    @staticmethod
-    def _topic_tokens(text: str) -> set[str]:
-        stop = {
-            "the",
-            "and",
-            "for",
-            "you",
-            "that",
-            "this",
-            "with",
-            "what",
-            "when",
-            "where",
-            "why",
-            "how",
-            "are",
-            "was",
-            "were",
-            "from",
-            "have",
-            "has",
-            "had",
-            "not",
-            "but",
-            "just",
-            "like",
-            "about",
-        }
-        return {
-            t
-            for t in re.findall(r"[a-z0-9_]{4,}", str(text or "").lower())
-            if t not in stop
-        }
-
     _CASUAL_ONLY_RE = re.compile(
         r"^(?:lol+|lmao+|lmfao+|rofl+|wym|wyd|wsg|gm+|gn+|ok(?:ay)?|k+|yeah|"
         r"yep|nah|sup|hi+|hey+|yo+|thanks?|ty|np)[\s?!.]*$",
@@ -14499,20 +14465,6 @@ class DameCurieBot(commands.Bot):
         if t and not any(w in t.lower() for w in markers):
             t += f" {year}"
         return t
-
-    @classmethod
-    def _shared_fact_relevant(cls, latest: str, fact: dict) -> bool:
-        scope = str(fact.get("scope") or "")
-        if scope.startswith(("user:", "channel:", "dm:")):
-            return True
-        latest_tokens = cls._topic_tokens(latest)
-        # Short vague turns like "lol" should not drag in guild/global lore.
-        if len(latest_tokens) < 2:
-            return False
-        fact_text = (
-            str(fact.get("content") or "") + " " + " ".join(fact.get("tags") or [])
-        )
-        return bool(latest_tokens & cls._topic_tokens(fact_text))
 
     @staticmethod
     def _message_content_chars(message: dict) -> int:
@@ -15073,6 +15025,17 @@ class DameCurieBot(commands.Bot):
         parent_text = ""
         if parent is not None and not ignore_operator_message(self, parent):
             parent_text = clean_message_content(self, parent)
+        people = [
+            user for user in message.mentions or []
+            if str(user.id) not in {self_user_id, str(message.author.id)}
+        ]
+        mentioned_ids = {str(user.id) for user in people}
+        references = mentioned_ids | {
+            str(name).casefold()
+            for user in people
+            for name in (user.display_name, getattr(user, "name", None), getattr(user, "global_name", None))
+            if name
+        }
         query = recall_query(
             user_message, parent_text,
             [(str(r.get("author_id") or ""), _stored_chat_text(r)) for r in chat[-4:]],
@@ -15453,7 +15416,16 @@ class DameCurieBot(commands.Bot):
                     ]
                     if warm_recall:
                         rag_recent = rank_warm_matches(rag_recent, user_message)
-                    rag_recent = rag_recent[:5]
+                elif ltm_cap:
+                    # In non-semantic mode only, show recent facts.
+                    recent_ltm = self.memory.get_long_term_memory()[-ltm_cap:]
+                    rag_context = [
+                        row for row in reversed(recent_ltm)
+                        if str(row["content"]).strip() not in shown_facts
+                    ]
+                posts = mentioned_posts(memory, chat, mentioned_ids, live_id)
+                post_ids = {str(row["message_id"]) for row in posts}
+                rag_recent = (posts + [row for row in rag_recent if str(row.get("id")) not in post_ids])[:5]
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
                 # are semantically related to the current message. Only
@@ -15503,9 +15475,11 @@ class DameCurieBot(commands.Bot):
                         if rag_lines:
                             shown_facts.update(line.removeprefix("- ") for line in rag_lines)
                             body = "\n".join(rag_lines)
-                            dynamic_parts.append(
-                                "Relevant memories (background, don't recite):\n" + body
+                            title = (
+                                "Relevant memories (background, don't recite)"
+                                if semantic else "Long-term memory (background, newest first)"
                             )
+                            dynamic_parts.append(f"{title}:\n{body}")
                             ctx_plan.note_usage(
                                 "ltm",
                                 len(body),
@@ -15590,27 +15564,6 @@ class DameCurieBot(commands.Bot):
                                 items=len(web_lines),
                                 dropped=web_dropped,
                             )
-                elif not semantic and ltm_cap:
-                    # In non-semantic mode only, show recent facts.
-                    ltm = self.memory.get_long_term_memory()
-                    recent_ltm = ltm[-ltm_cap:] if len(ltm) > ltm_cap else ltm
-                    fallback_lines, fb_dropped = fit_lines(
-                        [str(e["content"]).strip() for e in reversed(recent_ltm)
-                         if str(e["content"]).strip() not in shown_facts],
-                        ctx_plan.budget_for("ltm") + ctx_spare,
-                    )
-                    if fallback_lines:
-                        shown_facts.update(fallback_lines)
-                        body = "\n".join(fallback_lines)
-                        dynamic_parts.append(
-                            "Long-term memory (background, newest first):\n" + body
-                        )
-                        ctx_plan.note_usage(
-                            "ltm",
-                            len(body),
-                            items=len(fallback_lines),
-                            dropped=fb_dropped,
-                        )
             except Exception as e:
                 cause = f"{type(e).__name__}: {e}"
                 logger.warning("Failed to load long-term memory: %s", cause)
@@ -15631,6 +15584,8 @@ class DameCurieBot(commands.Bot):
                     user_id=str(message.author.id),
                     guild_id=str(message.guild.id) if message.guild else "",
                     channel_id=channel_id,
+                    query=query,
+                    references=references,
                     is_dm=isinstance(message.channel, discord.DMChannel),
                     is_admin=self._is_admin(message.author.id),
                     max_items=max(
@@ -15646,22 +15601,24 @@ class DameCurieBot(commands.Bot):
                 )
                 _mark("shared_context")
                 if facts:
+                    scope_labels = {
+                        "user": "current speaker", "dm": "this DM", "channel": "this channel",
+                        "guild": "this server", "global": "general",
+                    }
                     lines = []
                     for fact in facts:
                         if str(fact.get("content", "")).strip() in shown_facts:
                             continue
-                        if not self._shared_fact_relevant(user_message, fact):
-                            continue
-                        lines.append(
-                            f"- [{fact.get('scope')}, i{fact.get('importance')}] {fact.get('content')}"
-                        )
+                        stamp = _recall_age_label(fact.get("timestamp", ""), "a shared note", memory_gaps)
+                        label = scope_labels[fact["scope"].partition(":")[0]]
+                        lines.append(f"- [{label}]{stamp} {fact.get('content')}")
                     lines, facts_dropped = fit_lines(
                         lines, ctx_plan.budget_for("facts") + ctx_spare
                     )
                     if lines:
                         body = "\n".join(lines)
                         dynamic_parts.append(
-                            "Cross-context facts (background; don't reveal source):\n"
+                            "Earlier notes (background only, dates show when saved, don't reveal source):\n"
                             + body
                         )
                         ctx_plan.note_usage(

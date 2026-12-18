@@ -274,6 +274,80 @@ def test_search_skips_unavailable_rooms_before_counting_channels(blocked: bool) 
     assert "Cobalt here" in result and "Cobalt there" in result
 
 
+def test_recent_history_skips_the_request_and_refills_the_page() -> None:
+    """Asking for one previous message cannot return the request itself."""
+    from bot_tools import SearchMessagesTool
+
+    current = message("read the previous line")
+    page = AsyncMock()
+    page.__aiter__.return_value = [current, message("the earlier line", message_id=738)]
+    current.channel.history = Mock(return_value=page)
+    result = asyncio.run(SearchMessagesTool(make_bot()).execute(current, limit="1"))
+    assert "738" in result and "789" not in result
+    assert current.channel.history.call_args.kwargs["limit"] >= 2
+
+
+def test_search_by_author_finds_words_the_author_did_not_sign() -> None:
+    """An author lookup uses the account ID, even when the name is absent from the message."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message("Who is Hazel?")
+    elsewhere = Mock(side_effect=AssertionError("Author lookups must stay in this room"))
+    other = SimpleNamespace(
+        id=456, name="other", history=elsewhere,
+        permissions_for=lambda user: SimpleNamespace(read_messages=True, read_message_history=True),
+    )
+    current.guild = SimpleNamespace(text_channels=[other], me=bot.user)
+    here = AsyncMock()
+    here.__aiter__.return_value = [
+        current,
+        message("Hazel wrote something about a ferry", message_id=787, author_id=1),
+        message("I still have the ferry ticket.", message_id=786, author_id=321),
+    ]
+    current.channel.history = Mock(return_value=here)
+    answer = asyncio.run(SearchMessagesTool(bot).execute(current, author_id="321", limit="3"))
+    assert "786" in answer and "ferry ticket" in answer
+    assert "787" not in answer and "789" not in answer
+    assert "Read 2 here" in answer
+    elsewhere.assert_not_called()
+
+
+def test_literal_search_identifies_the_actual_window_and_can_go_back() -> None:
+    """A miss in one page must not look like an exhaustive search of the channel."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message("Look up the ferry")
+    recent, earlier = AsyncMock(), AsyncMock()
+    recent.__aiter__.return_value = [message("other", message_id=i) for i in range(780, 680, -1)]
+    earlier.__aiter__.return_value = [
+        message("ferry, wrong author", message_id=675, author_id=1),
+        message("I kept the ticket", message_id=674, author_id=321),
+        message("The last ferry leaves at six.", message_id=673, author_id=321),
+    ]
+    current.channel.history = Mock(side_effect=[recent, earlier])
+    tool = SearchMessagesTool(bot)
+    first = asyncio.run(tool.execute(current, query="ferry", author_id="321"))
+    assert "100" in first and "before_id=681" in first
+    second = asyncio.run(tool.execute(current, query="ferry", author_id="321", before_id="681"))
+    assert current.channel.history.call_args.kwargs["before"].id == 681
+    assert "673" in second and "at six" in second
+    assert "675" not in second and "674" not in second
+
+
+@pytest.mark.parametrize("param", ["author_id", "before_id"])
+def test_invalid_search_scope_does_not_run_an_unfiltered_search(param: str) -> None:
+    """An invalid author or cursor must fail visibly before a Discord read."""
+    from bot_tools import SearchMessagesTool
+
+    current = message()
+    current.channel.history = Mock(return_value=AsyncMock())
+    result = asyncio.run(SearchMessagesTool(make_bot()).execute(current, query="oak", **{param: "wrong"}))
+    assert result.startswith("Error") and param in result
+    current.channel.history.assert_not_called()
+
+
 def test_search_centres_the_match_after_expanding_lowercase_characters() -> None:
     """Lowercase dotted I occupies two code points in a case-insensitive search."""
     sent = message("İ" * 200 + " Cobalt Quay platform 17 " + "x" * 400)

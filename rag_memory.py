@@ -34,6 +34,8 @@ from urllib.parse import urlsplit, urlunsplit
 import aiohttp
 import numpy as np
 
+from context_budget import rank_shared_facts
+
 logger = logging.getLogger(__name__)
 
 # The query vector for one turn: (query text, vector). The bot sets it for a
@@ -590,6 +592,16 @@ def _is_system_event_content(content: str, message_type: str | None = None) -> b
     if s.startswith("[embeds:") and s.endswith("]"):
         return True
     return bool(s.startswith("[Message deleted in"))
+
+
+def shared_note_tags(value: object) -> list[str]:
+    """Use the same tag representation for the watcher and for older saved notes."""
+    if value is None:
+        return []
+    tags = value if isinstance(value, list) else [value]
+    if not all(isinstance(item, (str, int, float)) for item in tags):
+        raise ValueError("tags must contain text or numbers")
+    return [str(item) for item in tags]
 
 
 def _detect_source(message: dict) -> str:
@@ -2746,14 +2758,14 @@ class RAGMemoryManager:
         is_admin: bool = False,
         max_items: int = 10,
         budget: int | None = None,
+        query: str | None = None,
+        references: set[str] | None = None,
         **kwargs,
     ) -> list[dict]:
         """Return shared context entries relevant to the current context.
 
-        Filters by scope (user/channel/guild/global) and returns the most
-        important entries. With RAG, this could also do semantic search
-        but we keep scope-based filtering for shared context since it's
-        already structured.
+        For chat, check visibility and expiry before ranking the eligible facts.
+        Other callers retain the original importance order.
         """
         scopes = ["global"]
         if guild_id:
@@ -2768,7 +2780,7 @@ class RAGMemoryManager:
         placeholders = ",".join("?" * len(scopes))
         rows = self._db.execute(
             f"SELECT id, content, scope, importance, timestamp, metadata FROM vectors WHERE kind='shared_context' AND scope IN ({placeholders}) ORDER BY importance DESC, created_at DESC LIMIT ?",
-            (*scopes, max_items * 2),
+            (*scopes, -1 if query is not None else max_items * 2),
         ).fetchall()
 
         result = []
@@ -2782,10 +2794,13 @@ class RAGMemoryManager:
             }
             try:
                 meta = json.loads(row["metadata"] or "{}")
+                if not isinstance(meta, dict):
+                    raise ValueError("metadata must be an object")
+                if "tags" in meta:
+                    meta["tags"] = shared_note_tags(meta["tags"])
                 entry.update(meta)
-            except Exception as e:
-                # Corrupt metadata JSON: the row is still usable without it.
-                logger.debug("Bad metadata JSON on row %s: %s", row["id"], e)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"shared fact {row['id']} metadata: {type(exc).__name__}: {exc}") from exc
             result.append(entry)
 
         # Filter DM-to-admin-only
@@ -2815,9 +2830,11 @@ class RAGMemoryManager:
                         exp = exp.replace(tzinfo=timezone.utc)
                     if exp < now:
                         continue
-                except (TypeError, ValueError):
-                    pass
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"shared fact {entry['id']} expiry: {exc}") from exc
             filtered.append(entry)
+        if query is not None:
+            filtered = rank_shared_facts(filtered, query, references or set())
         result = filtered[:max_items]
         if budget is not None:
             try:

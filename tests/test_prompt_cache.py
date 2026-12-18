@@ -178,6 +178,23 @@ def test_chat_guidance_keeps_the_operator_personality_and_reply_limit() -> None:
     assert "when someone asks for detail" in system
 
 
+def test_chat_lookup_guidance_separates_a_match_from_proof_of_absence() -> None:
+    """Keep the useful detail in chat and leave the method for questions about the search."""
+    from tool_prompts import tool_system_prompt
+
+    bot = _bot(FakeMemory())
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "who ran that game?"))
+    system = messages[0]["content"]
+    assert "A missed search" in system and "message IDs" in system
+    assert "own the mistake" in system
+    for native in (True, False):
+        names = ["send_message", "search_messages"]
+        prompt = tool_system_prompt(names, dict.fromkeys(names, "test"), native=native)
+        assert "For quick lookups, call the tool without a progress message" in prompt
+        assert "author_id" in prompt and "public web" in prompt
+        assert "Use one short line about what you are about to do" not in prompt
+
+
 def test_volatile_block_sits_after_the_transcript():
     old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
     memory = FakeMemory(
@@ -422,6 +439,32 @@ def test_large_chat_trims_at_stable_block_boundaries() -> None:
         assert f"bob: {39 + i}\n" in history
         memory.messages.append({"author": "bob", "content": "40\n" + "x" * 400})
     assert starts == ["bob: 20", "bob: 20"]
+
+
+def test_history_tool_exposes_author_and_cursor_at_the_http_boundary() -> None:
+    """The provider can ask for earlier messages by one author without knowing their words."""
+    from bot_tools import SearchMessagesTool
+
+    bot = _bot(FakeMemory())
+    bot._control.update(tools_enabled=True, native_tool_calls=True)
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+    bot.tools = {"search_messages": SearchMessagesTool(bot)}
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    session = FakeSequenceSession([FakeResponse()])
+    provider._session = session
+    message = _message()
+    schemas = DameCurieBot._build_openai_tools(bot, message=message)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, message, "Who kept the ferry ticket?"))
+    asyncio.run(provider.generate_response(messages, tools=schemas))
+    payload = json.loads(json.dumps(session.payloads[0]))
+    assert payload == {"model": "model", "tools": schemas, "messages": messages, **settings}
+    parameters = payload["tools"][0]["function"]["parameters"]
+    assert parameters["properties"]["author_id"]["type"] == "string"
+    assert parameters["properties"]["before_id"]["type"] == "string"
+    assert "query" not in parameters["required"]
 
 
 def test_first_request_accounts_for_schemas_at_the_http_boundary() -> None:

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import string
+from collections import Counter
 from dataclasses import dataclass, field
 
 # The ratio the bot's own budget math already assumes. English prose sits
@@ -38,6 +39,13 @@ WARM_OVERLAP_WEIGHT = 0.25
 DEFAULT_PASSIVE_FACTS = 5
 QUERY_MAX_CONTEXT = 320
 QUERY_LIVE_CUTOFF = 240
+WORD_BREAKS = str.maketrans(dict.fromkeys(string.punctuation + "“”‘’…¿¡", " "))
+# Keep the existing retrieval stop words that meet the four-character minimum.
+COMMON_TERMS = frozenset({
+    "that", "this", "with", "what", "when", "where", "were", "from",
+    "have", "just", "like", "about",
+})
+MENTION_POSTS = 2
 
 # Tier order is the order they are filled and, on a tie, the order in which
 # leftover characters are offered. Transcript first: losing the running
@@ -108,6 +116,64 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
         return row.get("score", row["similarity"]) + WARM_OVERLAP_WEIGHT * overlap
 
     return sorted(matches, key=score, reverse=True)
+
+
+def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> list[dict]:
+    """Rank eligible notes by Discord references and distinctive words before taking the item limit."""
+    terms = {word for word in query.casefold().translate(WORD_BREAKS).split() if len(word) >= 4} - COMMON_TERMS
+    aliases = {" ".join(name.translate(WORD_BREAKS).split()) for name in references}
+    phrases = {f" {name} " for name in aliases if " " in name}
+    frequencies: Counter[str] = Counter()
+    candidates = []
+    background = []
+    seen = set()
+    for fact in facts:
+        content = str(fact["content"]).strip()
+        if not content or content in seen:
+            continue
+        seen.add(content)
+        tags = " ".join(fact.get("tags") or []).casefold().translate(WORD_BREAKS).split()
+        document = content.casefold().translate(WORD_BREAKS).split() + tags
+        words = set(document)
+        matches = terms & words
+        frequencies.update(matches)
+        direct = len(aliases & words)
+        if phrases:
+            text = " " + " ".join(document) + " "
+            direct += sum(phrase in text for phrase in phrases)
+        if direct or matches:
+            candidates.append((fact, direct, len(matches.intersection(tags)), matches, len(words)))
+        elif fact["scope"].startswith(("user:", "dm:", "channel:")):
+            background.append(fact)
+
+    # A rare name carries more evidence than a word in many notes.
+    # Normalize for length so a long note has no advantage for incidental matches.
+    # The input order resolves ties by importance and then by date.
+    ranked = []
+    for fact, direct, topics, matches, length in candidates:
+        score = sum(math.log((len(seen) + 1) / (frequencies[word] + 1)) for word in sorted(matches))
+        ranked.append(((direct, topics, score / math.sqrt(length)), fact))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [fact for _, fact in ranked] + background
+
+
+def mentioned_posts(
+    memory: list[dict], chat: list[dict], mentioned_ids: set[str], live_id: str,
+) -> list[dict]:
+    """Find a missing speaker's last post in this room even when it does not contain their name."""
+    missing = mentioned_ids - {str(row.get("author_id")) for row in chat}
+    if not missing:
+        return []
+    # Discord IDs contain the creation time. An edit can reach storage out of order.
+    latest: dict[str, dict] = {}
+    for row in memory:
+        uid = str(row.get("author_id") or "")
+        if uid not in missing or row.get("is_tool"):
+            continue
+        mid = str(row.get("message_id") or "")
+        if mid != live_id and mid.isdecimal() and (uid not in latest or int(mid) > int(latest[uid]["message_id"])):
+            latest[uid] = row
+    return sorted(latest.values(), key=lambda post: int(post["message_id"]), reverse=True)[:MENTION_POSTS]
 
 
 class Transcript(str):
