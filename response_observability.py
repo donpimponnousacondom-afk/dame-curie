@@ -14,10 +14,12 @@ import platform
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
 from urllib.parse import urlsplit
 
+from error_reporting import describe_failure
 from provider_telemetry import CallMetrics
 from utils import FileLock, _atomic_json_write_sync
 
@@ -362,6 +364,7 @@ def record_delivery(
     *,
     platform: str = "discord",
     replace: bool = False,
+    reply_source: object | None = None,
 ) -> None:
     message_id = getattr(sent_message, "id", None)
     channel_id = getattr(channel, "id", None)
@@ -370,6 +373,19 @@ def record_delivery(
         ids = TOOL_MESSAGE_IDS.get()
         if ids is not None and message_id is not None and not replace and not NOTICE_SEND.get():
             ids.append(str(message_id))
+        # A progress edit and later chunks do not carry a Discord reply reference.
+        parent = getattr(reply_source, "id", None)
+        if (
+            parent and message_id and getattr(channel, "guild", None)
+            and getattr(bot, "_control", {}).get("store_memory", True)
+            and getattr(getattr(bot, "memory", None), "record_summary_link", None) is not None
+        ):
+            try:
+                bot.memory.record_summary_link(str(channel_id), str(message_id), str(parent))
+            except sqlite3.Error as exc:
+                cause = f"Saving the reply link for post {message_id} failed. {describe_failure(exc)}"
+                logger.error("%s", cause)
+                bot._failure_notices.record(str(channel_id), cause)
     registry = getattr(bot, "_delivery_measurements", None)
     if replace and registry is not None and platform == "discord":
         registry.records.pop((str(channel_id), str(message_id)), None)

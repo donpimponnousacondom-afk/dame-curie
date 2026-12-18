@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -24,6 +25,8 @@ def shared_bot():
     )
     bot.bot_name = "dame_curie"
     bot._control = {}
+    bot._provider_rounds_active = 0
+    bot._blacklist = set()
     bot.ai_provider = SimpleNamespace(
         available=True,
         temperature=0.6,
@@ -121,7 +124,8 @@ def test_ltm_summary_overrides_shared_main_policy(monkeypatch, shared_bot, night
     bot.config.REM_EVENT_BUFFER_MAX = 10
     bot.config.REM_RUN_HISTORY = 5
     bot._night_fallback_active.return_value = night_fallback
-    bot.ai_provider.generate_response.return_value = '{"facts": ["root prefers Python"]}'
+    answer = '{"facts":[{"summary":"root prefers Python","sources":[1],"quote":"prefer Python"}]}'
+    bot.ai_provider.generate_response.return_value = answer
     memory = SimpleNamespace()
     monkeypatch.setattr(bot_mod, "RAGMemoryManager", Mock(return_value=memory))
     monkeypatch.setattr(bot_mod, "RemEventLog", Mock(return_value=SimpleNamespace()))
@@ -129,14 +133,83 @@ def test_ltm_summary_overrides_shared_main_policy(monkeypatch, shared_bot, night
     monkeypatch.setattr(bot_mod, "InboxStore", Mock(return_value=SimpleNamespace()))
     bot._setup_memory()
 
-    facts = asyncio.run(bot.memory._ltm_summarizer_fn("root: I prefer Python"))
+    facts = asyncio.run(bot.memory._ltm_summarizer_fn('1 {"author":"root","text":"I prefer Python"}'))
 
-    assert facts == ["root prefers Python"]
+    assert facts == answer
+    bot._acquire_ai_slot.assert_awaited_once()
+    bot._release_ai_slot.assert_awaited_once()
     bot.ai_provider.generate_response.assert_awaited_once()
     kwargs = bot.ai_provider.generate_response.await_args.kwargs
     assert kwargs == {}
     assert bot.ai_provider.temperature == 0.6
     assert bot.ai_provider.disable_reasoning is False
+
+
+def test_summary_payload_at_the_http_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot
+) -> None:
+    """The real summary bridge keeps messages and the configured main model options only."""
+    from providers import OpenAICompatibleProvider
+    from test_providers import FakeResponse, FakeSequenceSession
+
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    response = FakeResponse()
+    response.json = AsyncMock(return_value={
+        "choices": [{"message": {"role": "assistant", "content": '{"facts":[]}'}}]
+    })
+    session = FakeSequenceSession([response])
+    provider._session = session
+    bot = shared_bot
+    bot.ai_provider = provider
+    bot.config.DATA_DIR = str(tmp_path)
+    bot.config.MEMORY_MESSAGE_LIMIT = 100
+    bot.config.REM_EVENT_BUFFER_MAX = 10
+    bot.config.REM_RUN_HISTORY = 5
+    monkeypatch.setattr(bot_mod, "RemEventLog", Mock())
+    monkeypatch.setattr(bot_mod, "RemStore", Mock())
+    monkeypatch.setattr(bot_mod, "InboxStore", Mock())
+    bot._setup_memory()
+    asyncio.run(bot.memory.add_to_channel_memory("10", {
+        "message_id": "11", "guild_id": "20", "author_id": "30",
+        "content": "The lake is beautiful today.",
+    }))
+    assert asyncio.run(bot.memory.summarize_recent_to_ltm()) == 0
+    payload, = session.payloads
+    system, transcript = payload["messages"]
+    assert system["role"] == "system" and "quote" in system["content"]
+    assert transcript["role"] == "user" and "The lake is beautiful today." in transcript["content"]
+    assert payload == {"model": "model", "messages": [system, transcript], **settings}
+    bot._release_ai_slot.assert_awaited_once()
+    bot.memory._db.close()
+
+
+def test_background_summary_error_reaches_the_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An invalid provider reply stops the pass and leaves a notice for that room."""
+    from error_reporting import FailureNotices
+    from rag_memory import RAGMemoryManager
+
+    bot = shared_bot
+    bot.memory = RAGMemoryManager(str(tmp_path))
+    bot._provider_rounds_active = 0
+    bot._failure_notices = FailureNotices()
+    asyncio.run(bot.memory.add_to_channel_memory("10", {
+        "message_id":"11", "guild_id":"20", "author_id":"30","content":"I like lanterns.",
+    }))
+    bot.memory._ltm_summarizer_fn = AsyncMock(return_value="this is not JSON")
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(bot._conversation_summary_loop())
+    _, notice = bot._failure_notices.pending("10")
+    assert notice and "JSONDecodeError" in notice and "Expecting value" in notice
+    assert "JSONDecodeError" in caplog.text
+    assert bot._failure_notices.pending("9")[1] is None
+    assert bot._provider_rounds_active == 0
+    assert not bot.memory.get_long_term_memory()
+    bot.memory._db.close()
 
 
 def test_rem_guard_forwards_aux_policy_on_shared_main(monkeypatch, aux_policy):
@@ -264,3 +337,53 @@ def test_a_quote_with_double_quotes_cannot_end_the_quote(shared_bot):
     loki_message = _discord_message('he said "stop" twice', LOKI)
     lines = bot._watcher_addressing(_discord_message("lol", ROOT, reply_to=loki_message))
     assert "That message said: \"he said 'stop' twice\"" in lines
+
+
+def test_summary_sources_respect_blacklist_and_test_receipts(
+    shared_bot: DameCurieBot, tmp_path: Path
+) -> None:
+    """Root kept server text and voice input. Exclude a closed room and linked smoke replies."""
+    from rag_memory import RAGMemoryManager
+
+    bot = shared_bot
+    bot._blacklist = {"15", "16", "17", "85"}
+    bot.get_channel = Mock(side_effect=lambda cid: SimpleNamespace(id=cid))
+    bot._in_blacklisted_place = Mock(side_effect=lambda place: place.id == 14)
+    bot._turn_observer = SimpleNamespace(test_message_ids={"109"})
+    memory = RAGMemoryManager(str(tmp_path))
+    memory._summary_input_allowed = bot._summary_input_allowed
+    for mid, label, channel in [
+        ("101", "normal", "10"), ("102", "role-limited", "11"),
+        ("103", "private thread", "12"), ("104", "voice transcript", "13"),
+        ("105", "closed category", "14"), ("106", "closed room", "15"),
+        ("107", "closed server", "20"), ("108", "closed user", "10"),
+        ("109", "test reply", "10"), ("110", "real reply", "10"),
+    ]:
+        asyncio.run(memory.add_to_channel_memory(channel, {
+            "message_id": mid, "guild_id": "16" if mid == "107" else "9",
+            "author_id": "85" if mid == "108" else "31", "content": label,
+            "author_is_bot": mid in ("109", "110"),
+            "reply_to_message_id": "101" if mid in ("109", "110") else "",
+        }))
+    callback = AsyncMock(return_value='{"facts":[]}')
+    memory._ltm_summarizer_fn = callback
+    asyncio.run(memory.summarize_recent_to_ltm())
+    texts = " ".join(call.args[0] for call in callback.await_args_list)
+    assert all(text in texts for text in ("normal", "role-limited", "private thread", "voice transcript", "real reply"))
+    assert "closed" not in texts and "test reply" not in texts
+    memory._db.close()
+
+
+def test_stored_reference_survives_an_unresolved_edit(shared_bot: DameCurieBot) -> None:
+    """An unresolved valid reply ID can connect two stored posts without a Discord fetch."""
+    message = SimpleNamespace(
+        id=500, author=SimpleNamespace(bot=True, id=31), channel=SimpleNamespace(id=10),
+        content="a reply", reference=SimpleNamespace(message_id=499, channel_id=10, resolved=None),
+    )
+    shared_bot._message_memory_content = Mock(return_value=message.content)
+    assert shared_bot._message_memory_item(message, edited=True)["reply_to_message_id"] == "499"
+    message.reference.channel_id = 11
+    assert "reply_to_message_id" not in shared_bot._message_memory_item(message)
+    message.reference.channel_id = 10
+    message.reference.type = SimpleNamespace(name="forward")
+    assert "reply_to_message_id" not in shared_bot._message_memory_item(message)

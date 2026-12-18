@@ -1211,3 +1211,23 @@ def test_stop_during_a_readback_keeps_the_completed_record(tmp_path):
         await bot._reply_queue.close()
 
     asyncio.run(scenario())
+
+
+def test_summary_can_identify_deliveries_after_restart(tmp_path: Path) -> None:
+    """An explicit reply to a real person in a test still belongs to the test."""
+    async def run() -> None:
+        """The normal ledger is enough to identify an earlier test."""
+        settings, bot, runtime = await _ready(tmp_path)
+        request = _submit(settings)
+        record = await _wait_for_record(settings, request.request_id)
+        assert record.delivered_ids and record.notice_id
+        expected = {record.notice_id, *record.delivered_ids}
+        assert runtime._observer.test_message_ids == expected
+        await runtime.stop()
+        replacement = SmokeRuntime(bot, settings)
+        await replacement.start()
+        assert replacement._observer.test_message_ids == expected
+        await replacement.stop()
+        await bot._reply_queue.close()
+
+    asyncio.run(run())

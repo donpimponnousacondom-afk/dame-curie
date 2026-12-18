@@ -4858,7 +4858,10 @@ class SendMessageTool(Tool):
                                 sent = await target_channel.send(chunk, **extra)
                         else:
                             sent = await target_channel.send(chunk, **extra)
-                        record_delivery(self.bot, target_channel, sent, _response_metrics, platform=platform)
+                        record_delivery(
+                            self.bot, target_channel, sent, _response_metrics, platform=platform,
+                            reply_source=reply_to_message if target_channel == message.channel else None,
+                        )
                         sent_any = True
                         sent_chunks.append(clean_chunks[i])
                     except Exception as exc:

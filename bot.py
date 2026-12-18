@@ -18,6 +18,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import sqlite3
 import time
 import traceback
 from collections import OrderedDict
@@ -325,6 +326,7 @@ from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
 from provider_settings import PROVIDER_FIELDS
+from conversation_memory import BATCH_POSTS, SummaryError, summary_prompt
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
     FAILURE_NOTICE_HEADER,
@@ -597,6 +599,20 @@ def _owner_audio_input_enabled(owner) -> bool:
         return parse_bool(control.get("process_audio"), False)
     cfg = getattr(owner, "config", None)
     return parse_bool(getattr(cfg, "ENABLE_AUDIO_INPUT", False), False)
+
+
+def _unresolved_reply_meta(message: object) -> dict[str, str]:
+    """Keep the original reply ID for a stored post even if Discord omitted the parent object."""
+    reference = getattr(message, "reference", None)
+    parent = getattr(reference, "message_id", None)
+    channel_id = getattr(getattr(message, "channel", None), "id", None)
+    if (
+        parent and getattr(reference, "resolved", None) is None
+        and getattr(reference, "channel_id", None) in (None, channel_id)
+        and not message_reference_is_forward(message)
+    ):
+        return {"reply_to_message_id": str(parent)}
+    return {}
 
 
 def _message_created_at_iso(message) -> str:
@@ -2115,61 +2131,40 @@ class DameCurieBot(commands.Bot):
             raise RuntimeError("Configured auxiliary provider is unavailable")
         return provider
 
+    def _summary_input_allowed(
+        self, guild: str, channel: str, author: str, message_id: str
+    ) -> bool:
+        """Apply the current blacklist and exclude recorded test deliveries, including explicit replies."""
+        observer = getattr(self, "_turn_observer", None)
+        if message_id in getattr(observer, "test_message_ids", ()):
+            return False
+        if not self._blacklist:
+            return True
+        if guild in self._blacklist or channel in self._blacklist:
+            return False
+        if author in self._blacklist and not self._is_admin(author):
+            return False
+        place = self.get_channel(int(channel)) if channel.isdecimal() else None
+        return place is None or not self._in_blacklisted_place(place)
+
     def _setup_memory(self):
         self.memory = RAGMemoryManager(
             data_dir=self.config.DATA_DIR, max_messages=self.config.MEMORY_MESSAGE_LIMIT
         )
 
-        # Wire the LTM auto-summarizer's LLM hook to the live ai_provider
-        # (OpenAI-compatible). The summarizer passes a transcript to the LLM
-        # and expects a list of durable facts back.
-        async def _ltm_summarizer_fn(transcript: str, max_facts: int = 20) -> list:
+        async def _ltm_summarizer_fn(transcript: str, max_facts: int = 20) -> str:
+            """Yield to foreground requests between batches. Keep the configured main profile."""
+            timeout = max(10, min(_safe_int(self._control.get("ai_timeout_seconds") or 3600, 3600), 7200))
+            await self._acquire_ai_slot(timeout=timeout, key="summary")
             try:
-                prompt = (
-                    "Extract durable facts from this transcript: preferences, "
-                    "identity, technical facts, ongoing tasks, project status. "
-                    "Skip greetings, reactions, ephemeral chatter. One fact per "
-                    "line, terse complete sentences. At most "
-                    f"{max_facts} facts. If nothing durable, return an empty list.\n\n"
-                    "TRANSCRIPT:\n" + transcript + "\n\n"
-                    'Return JSON: {"facts": ["fact 1", "fact 2", ...]}'
-                )
-                resp = await self._generate_response(
-                    [{"role": "user", "content": prompt}],
-                )
-                text = str(resp) if resp else ""
-                import json as _json
-                import re as _re
-
-                # Strip ```json ``` markdown fence if present.
-                fence_match = _re.search(
-                    r"```(?:json)?\s*(\{.*?\})\s*```",
-                    text,
-                    _re.DOTALL,
-                )
-                if fence_match:
-                    text = fence_match.group(1)
-                try:
-                    data = _json.loads(text)
-                    if isinstance(data, dict):
-                        return list(data.get("facts", []))
-                except Exception as e:
-                    logger.debug("Fact JSON parse failed, trying line split: %s", e)
-                # Sometimes the model returns raw lines, not JSON.
-                lines = [
-                    ln.strip().lstrip("-•* ").strip()
-                    for ln in (str(resp) if resp else "").splitlines()
-                    if ln.strip()
-                    and not ln.strip().startswith("{")
-                    and not ln.strip().startswith("}")
-                    and not ln.strip().startswith("```")
-                ]
-                return lines[:max_facts] if lines else []  # type: ignore[index]  # always len > 0
-            except Exception as e:
-                logger.warning(f"LTM summarizer LLM call failed: {e}")
-                return []
+                async with provider_round(self):
+                    response = await self._generate_response(summary_prompt(transcript, max_facts))
+                return str(response)
+            finally:
+                await self._release_ai_slot()
 
         self.memory._ltm_summarizer_fn = _ltm_summarizer_fn
+        self.memory._summary_input_allowed = self._summary_input_allowed
         self.rem_log = RemEventLog(
             data_dir=self.config.DATA_DIR, max_events=self.config.REM_EVENT_BUFFER_MAX
         )
@@ -4085,8 +4080,7 @@ class DameCurieBot(commands.Bot):
             ]
         reply_builder = getattr(self, "_reply_meta_from_message", None)
         reply_meta = reply_builder(message) if callable(reply_builder) else {}
-        if reply_meta:
-            item.update(reply_meta)
+        item.update(reply_meta or _unresolved_reply_meta(message))
         if edited:
             item["edited_at"] = datetime.now(timezone.utc).isoformat()
         return item
@@ -5111,8 +5105,7 @@ class DameCurieBot(commands.Bot):
                 if mention_rows:
                     memory_item["mentions"] = mention_rows
                 reply_meta = self._reply_meta_from_message(message)
-                if reply_meta:
-                    memory_item.update(reply_meta)
+                memory_item.update(reply_meta or _unresolved_reply_meta(message))
                 try:
                     await self.add_message_to_memory(channel_id, memory_item, message)
                     if self.rem_log:
@@ -5847,20 +5840,20 @@ class DameCurieBot(commands.Bot):
                         f"Usage: `{self.command_prefix}neg add <text>` · `{self.command_prefix}neg list` · `{self.command_prefix}neg del <id>`"
                     )
             elif cmd == "summarize":
-                # Manually trigger the LTM auto-summarizer over the
-                # last N hours of user messages.
                 hours = 24
                 if args:
                     with contextlib.suppress(ValueError):
                         hours = max(1, min(168, int(args.strip())))
-                await send_harness(self, message.channel, f"⏳ summarizing last {hours}h of messages…")
-                async with provider_round(self):
+                await send_harness(self, message.channel, f"Checking new conversations from the last {hours}h.")
+                try:
                     added = await self.memory.summarize_recent_to_ltm(hours=hours)
-                await send_harness(self, message.channel,
-                    f"✓ wrote {added} new LTM facts from the last {hours}h."
-                    if added
-                    else "nothing new worth remembering."
-                )
+                except (SummaryError, sqlite3.Error) as exc:
+                    cause = describe_failure(exc)
+                    logger.error("Manual conversation summary failed: %s", cause)
+                    self._failure_notices.record(str(message.channel.id), cause)
+                    await send_harness(self, message.channel, f"Conversation summary failed. {cause}")
+                    return
+                await send_harness(self, message.channel, f"Saved {added} new conversation notes.")
             elif cmd == "context":
                 await self._handle_context_command(message, args)
             elif cmd == "rem":
@@ -9130,6 +9123,28 @@ class DameCurieBot(commands.Bot):
         except Exception as e:
             logger.debug("site graph backfill skipped: %s", e)
 
+    async def _conversation_summary_loop(self) -> None:
+        """Flush small conversations at startup and after 04:00. Compact busy rooms every ten minutes."""
+        def report(exc: SummaryError) -> None:
+            """Send each failure to its own channel and leave the other rooms available."""
+            cause = describe_failure(exc)
+            logger.error("Conversation summary failed: %s", cause)
+            self._failure_notices.record(exc.channel_id, cause)
+
+        await asyncio.sleep(300)
+        last_flush = None
+        while True:
+            today = (datetime.now().astimezone() - timedelta(hours=4)).date()
+            try:
+                await self.memory.summarize_recent_to_ltm(
+                    min_posts=1 if last_flush != today else BATCH_POSTS, on_error=report
+                )
+            except sqlite3.Error as exc:
+                logger.error("Reading conversations for summary failed: %s", describe_failure(exc))
+            else:
+                last_flush = today
+            await asyncio.sleep(600)
+
     async def _memory_cleanup_loop(self):
         # Do not stampede local Ollama on boot. Pending-row migration used
         # to POST batches of 50 into /api/embed and stall the whole box.
@@ -9142,41 +9157,7 @@ class DameCurieBot(commands.Bot):
         } and hasattr(self.memory, "_embed_pending_all"):
             _spawn_background(self.memory._embed_pending_all())
 
-        # Bootstrap summary 5 minutes after boot - give the bot time
-        # to settle so we accumulate real chat first.
-        async def _boot_summarize():
-            try:
-                await asyncio.sleep(300)
-                async with provider_round(self):
-                    n = await self.memory.summarize_recent_to_ltm(hours=24)
-                if n:
-                    logger.info(f"Boot summarizer wrote {n} LTM facts")
-            except Exception as e:
-                logger.warning(f"Boot summarizer failed: {e}")
-
-        self._track_task(_spawn_background(_boot_summarize()))
-
-        # Daily LTM summarizer at 04:00 local. Computes seconds-until-
-        # next-04:00 on each loop start; if the start-of-day window is
-        # missed it fires on the next loop tick.
-        async def _daily_summarizer_loop():
-            while True:
-                try:
-                    now = datetime.now()
-                    target = now.replace(hour=4, minute=0, second=0, microsecond=0)
-                    if target <= now:
-                        target = target + timedelta(days=1)
-                    wait_s = (target - now).total_seconds()
-                    await asyncio.sleep(wait_s)
-                    async with provider_round(self):
-                        n = await self.memory.summarize_recent_to_ltm(hours=24)
-                    if n:
-                        logger.info(f"Daily LTM summarizer wrote {n} facts")
-                except Exception as e:
-                    logger.error(f"Daily summarizer error: {e}")
-                    await asyncio.sleep(3600)  # backoff on failure
-
-        self._track_task(_spawn_background(_daily_summarizer_loop()))
+        self._track_task(_spawn_background(self._conversation_summary_loop()))
 
         # Prune idle channel locks and per-channel state every 10 minutes,
         # then embed the rows that have no vector for the configured model.
@@ -12777,7 +12758,7 @@ class DameCurieBot(commands.Bot):
                     delivered_chunks.append(
                         (clean_chunks[0], str(sent_id) if sent_id is not None else None)
                     )
-                    record_delivery(self, message.channel, sent, response_metrics)
+                    record_delivery(self, message.channel, sent, response_metrics, reply_source=message)
 
                 transitioned = False
                 if chunks and chunks[0]:
@@ -12830,7 +12811,7 @@ class DameCurieBot(commands.Bot):
                                 (clean_chunks[i], str(sent_id) if sent_id is not None else None)
                             )
                             record_delivery(
-                                self, message.channel, sent, response_metrics
+                                self, message.channel, sent, response_metrics, reply_source=message
                             )
                 finally:
                     reply_delivered = bool(delivered_chunks)

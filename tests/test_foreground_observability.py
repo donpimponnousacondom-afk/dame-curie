@@ -1,9 +1,11 @@
 """Drive the real foreground handler with synthetic transport and context fixtures."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 import json
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -87,7 +89,7 @@ def foreground_bot():
         bot_name="Curie",
         user=SimpleNamespace(id=42),
         tools={},
-        memory=SimpleNamespace(),
+        memory=SimpleNamespace(record_summary_link=Mock()),
         _delivery_measurements=DeliveryMeasurements(),
         _replying_channels=set(),
         _active_requests={},
@@ -1217,3 +1219,55 @@ def test_a_failed_download_does_not_stop_the_linked_media_retry(foreground_bot, 
     bot._dispatch_tool_calls = AsyncMock(return_value=("Answer", [], []))
     asyncio.run(DameCurieBot._handle_message(bot, message))
     assert url not in bot._extract_linked_media.call_args.kwargs["skip_urls"]
+
+
+@pytest.mark.parametrize("route", ["normal", "progress", "send_message"])
+def test_summary_includes_every_confirmed_chunk(
+    tmp_path: Path, foreground_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """The gateway can store the reply after delivery without a Discord reference."""
+    from rag_memory import RAGMemoryManager
+
+    async def run() -> None:
+        """Exercise all three delivery paths against an isolated transcript."""
+        message = Message()
+        bot = foreground_bot
+        bot.memory = RAGMemoryManager(str(tmp_path))
+        await bot.memory.add_to_channel_memory("100", {
+            "message_id": "7", "guild_id": "9", "author_id": "7", "content": "Boat name?",
+        })
+        result = "Oregano. " + "x" * 2200 + " Final correction is Thyme."
+        if route == "send_message":
+            await SendMessageTool(bot).execute(message, content=result)
+        else:
+            if route == "progress":
+                bot._progress_enabled = lambda guild: True
+                progress = AsyncMock()
+
+                async def transition(text: str, *, on_delivered: Callable[[object], None]) -> bool:
+                    """Replace the existing Discord placeholder with the first chunk."""
+                    on_delivered(await message.channel.send(text))
+                    return True
+
+                progress.transition_to_final = AsyncMock(side_effect=transition)
+                monkeypatch.setattr("bot._make_tool_progress", lambda message: progress)
+            bot._generate_response = AsyncMock(return_value=ProviderResult(result))
+            configure_dispatch(bot)
+            await DameCurieBot._handle_message(bot, message)
+            if route == "progress":
+                progress.transition_to_final.assert_awaited_once()
+        assert len(message.channel.sent) == 2
+        for sent in message.channel.sent:
+            await bot.memory.add_to_channel_memory("100", {
+                "message_id": str(sent.id), "guild_id": "9", "author_id": "42",
+                "author_is_bot": True, "content": sent.content,
+            })
+        callback = AsyncMock(return_value='{"facts":[]}')
+        bot.memory._ltm_summarizer_fn = callback
+        await bot.memory.summarize_recent_to_ltm()
+        text = callback.await_args.args[0]
+        assert "Oregano" in text and "Thyme" in text
+        assert text.count('"reply_to":"7"') == 2
+        bot.memory._db.close()
+
+    asyncio.run(run())

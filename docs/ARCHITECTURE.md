@@ -57,6 +57,22 @@ The model decides when to call web search. Its search instructions use the curre
 
 Adding a long-term fact does not delete older facts. The archive has no row limit on insert. A creation time index supports small reads for the recent fact list and the background planner. Prompt limits, duplicate detection and explicit edits and deletions still apply.
 
+### Conversation summaries
+
+The first pass starts five minutes after startup. Its initial window covers the 24 hours before database startup. Later passes use the last full checkpoint to cover a restart. Automatic catch-up stops at 168 hours. A channel with at least 40 pending posts qualifies every ten minutes. The first pass after 04:00 local time also takes smaller groups. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.
+
+Each channel has separate batches. Root kept all existing server sources, including restricted channels, private threads and voice transcripts. DMs, blacklisted sources, recorded smoke turns and tool records do not supply input. Discord authorship identifies bot posts. A phrase in the message cannot change that identity.
+
+A bot reply needs a chain back to a human message in this channel. The extractor resolves Discord reply IDs against retained posts, even outside the time window. Delivery also records the input ID for each confirmed answer chunk, including a progress edit. This does not create a Discord reply. A parent outside the batch supplies only a short preview.
+
+The scheduler takes one batch per room in turn. Each batch contains up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. A note must cite numbered lines and quote at least six characters from one cited post. The check confirms the citation. It cannot prove the interpretation.
+
+A failure stops that room and reports its cause. Automatic processing waits one hour before it retries that room. Other rooms continue. An explicit command stops at the failure. Failed input stays pending while its source messages remain available in the window.
+
+The notes keep the existing global visibility. Metadata records the channel, server, source post IDs, speaker IDs and time of the last cited post. The extractor checks the quote in memory. An explicit edit to a note removes the old attribution.
+
+The database commits new notes and input digests together, including when there are no new facts. The digest covers the post and its original reply ID. Moving the window cannot change the digest. An edit to the source text retires the linked automatic note from recall and keeps its archived text. An operator replacement stays active. The database removes the receipt when the original leaves the transcript. The note can outlive that post. Earlier facts stay intact. The separate REM loop stays off.
+
 The tool directory maps eligible built-in names to groups. `more_tools` reports the available members. The admin tool `update_server_prompt` uses the current server or DM if the caller omits `server_id`. It requires `text`. An explicit empty string clears the prompt.
 
 Tool-tail history retains at most **96,000 characters / 42 messages**; the newest call/result group initially caps at **24,000 characters** and can shrink to **16,000**. Older results are compacted to **8,000 characters** first, and older groups are evicted after that. Each eviction writes an INFO log line. The tool tail of the current turn has its own allowance on top of the prompt budget, so a long tool turn does not lose its own history to the memory and catalog blocks, and plain chat prompts do not grow. Call/result pair IDs survive; payloads and reasoning are **not** guaranteed intact, including the just-executed native batch. Mandatory tool `explanation` remains required, with history elision; changing that policy is root's pending decision.
