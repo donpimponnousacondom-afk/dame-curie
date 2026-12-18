@@ -460,9 +460,9 @@ def _blob_to_embedding(blob: bytes) -> np.ndarray:
     return np.frombuffer(blob, dtype=np.float32)
 
 
-# Keep at most one moderate server's current vectors. The database still selects every candidate.
-_RECALL_CACHE_BYTES = 48 * 1024 * 1024
-_RECALL_CACHE_ROWS = 8192
+# At 1,536 dimensions, 32,768 float32 vectors use 192 MiB before row text and metadata.
+_RECALL_CACHE_BYTES = 256 * 1024 * 1024
+_RECALL_CACHE_ROWS = 32_768
 _RECALL_COLUMNS = (
     "rowid, id, kind, channel_id, guild_id, author, author_id, source, content, "
     "embedding, metadata, scope, importance, parent_id, downvotes, timestamp"
@@ -485,6 +485,13 @@ class _RecallRows:
         """Invalidate only the affected rows on this connection, including writes inside other triggers."""
         self.rows: OrderedDict[int, _RecallRow] = OrderedDict()
         self.size = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.invalidations = 0
+        self.capacity_bypasses = 0
+        self.transaction_bypasses = 0
+        self.bypassed_rows = 0
         self.version = -1
         self.shared: OrderedDict[tuple[str, ...], list[dict]] = OrderedDict()
         self.shared_version = -1
@@ -521,38 +528,52 @@ class _RecallRows:
             previous = self.rows.pop(position, None)
             if previous is not None:
                 self.size -= previous.cost
+                self.invalidations += 1
 
     def _remember(self, row: sqlite3.Row) -> _RecallRow:
         """Account for text and blobs. Cap entry count separately for the mapping overhead."""
         item = _RecallRow(row)
         item.cost = getsizeof(item) + getsizeof(row) + getsizeof(tuple(row)) + sum(map(getsizeof, row))
+        self.misses += 1
         if item.cost > _RECALL_CACHE_BYTES:
             return item
         while self.size + item.cost > _RECALL_CACHE_BYTES or len(self.rows) >= _RECALL_CACHE_ROWS:
             _, oldest = self.rows.popitem(last=False)
             self.size -= oldest.cost
+            self.evictions += 1
         self.rows[row["rowid"]] = item
         self.size += item.cost
         return item
+
+    def _read_direct(self, cursor: sqlite3.Cursor, *, transaction: bool = False) -> list[_RecallRow]:
+        """Count bypassed scans separately so they cannot inflate row misses."""
+        records = [_RecallRow(row) for row in cursor]
+        if transaction:
+            self.transaction_bypasses += 1
+        else:
+            self.capacity_bypasses += 1
+        self.bypassed_rows += len(records)
+        return records
 
     def read(self, db: sqlite3.Connection, where: str, params: list, dimension: int) -> list[_RecallRow]:
         """Resolve eligibility and missing rows in one snapshot. Never retain a caller's uncommitted data."""
         sql = f"SELECT {_RECALL_COLUMNS} FROM vectors WHERE "
         if db.in_transaction:
-            return [_RecallRow(row) for row in db.execute(sql + where, params)]
+            return self._read_direct(db.execute(sql + where, params), transaction=True)
         with db:
             db.execute("BEGIN")
             # The first read pins the snapshot before we check for writes from other connections.
             count = db.execute("SELECT COUNT(*) FROM vectors WHERE " + where, params).fetchone()[0]
             version = db.execute("PRAGMA data_version").fetchone()[0]
             if version != self.version:
+                self.invalidations += len(self.rows)
                 self.rows.clear()
                 self.size = 0
                 self.version = version
             # Keep large scans from evicting each other. Include measured text costs once the cache is warm.
             row_bytes = max(4 * dimension, self.size // max(1, len(self.rows)))
             if count > _RECALL_CACHE_ROWS or count * row_bytes > _RECALL_CACHE_BYTES:
-                return [_RecallRow(row) for row in db.execute(sql + where, params)]
+                return self._read_direct(db.execute(sql + where, params))
             if not self.rows:
                 return [self._remember(row) for row in db.execute(sql + where, params)]
             positions = db.execute("SELECT rowid, id FROM vectors WHERE " + where, params).fetchall()
@@ -567,12 +588,13 @@ class _RecallRows:
                 else:
                     self.rows.move_to_end(position)
                     found[position] = cached
+            self.hits += len(found)
             if missing:
                 # A bulk read is cheaper than thousands of key lookups on a cold search.
                 if not found:
                     batch = db.execute(sql + where, params)
                     if len(self.rows) + count > _RECALL_CACHE_ROWS or self.size + count * row_bytes > _RECALL_CACHE_BYTES:
-                        return [_RecallRow(row) for row in batch]
+                        return self._read_direct(batch)
                 else:
                     batch = db.execute(sql + "rowid IN (SELECT value FROM json_each(?))", (json.dumps(missing),))
                 for row in batch:
@@ -2391,6 +2413,18 @@ class RAGMemoryManager:
                 self._summary_links_changed.pop(key, None)
 
     # ─── long-term memory ─────────────────────────────────────────
+
+    def recall_cache_status(self) -> str:
+        """Report process totals from the live row cache without reading SQLite or listing any saved data."""
+        cache = self._recall_rows
+        return (
+            f"Vector cache in RAM holds {len(cache.rows)}/{_RECALL_CACHE_ROWS} rows, "
+            f"{cache.size} bytes ({cache.size / 1024**2:.2f}/{_RECALL_CACHE_BYTES // 1024**2} MiB). "
+            f"Process totals since startup. Row hits={cache.hits}, misses={cache.misses}, "
+            f"evictions={cache.evictions}, invalidations={cache.invalidations}. "
+            f"Scans bypassed for capacity={cache.capacity_bypasses}, inside transactions={cache.transaction_bypasses}, "
+            f"rows bypassed={cache.bypassed_rows}."
+        )
 
     def cache_stats(self) -> dict:
         """Return embed_cache stats for the dashboard."""

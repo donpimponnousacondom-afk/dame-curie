@@ -280,3 +280,58 @@ def test_broad_scan_does_not_evict_a_smaller_search(
         assert len(search(store, "message")) == 4
         assert search(store) == facts
         assert all(cache.rows.get(item.row["rowid"]) is item for item in kept)
+    assert (cache.capacity_bypasses, cache.bypassed_rows) == (2, 8)
+    assert (cache.hits, cache.misses, cache.evictions) == (4, 2, 0)
+
+
+def test_full_room_and_global_facts_stay_cached_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full room and a separate fact scan should both reuse their vectors on the next turn."""
+    monkeypatch.setattr(rag, "EMBED_DIM", 1536)
+    memory = rag.RAGMemoryManager(str(tmp_path))
+    vector = np.zeros(1536, dtype=np.float32)
+    vector[0] = 1
+    memory._embed_for_query = AsyncMock(return_value=vector)
+    with closing(memory._db) as db:
+        for kind, room, count in (("ltm", "", 3500), ("message", "12", 10000)):
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) "
+                "INSERT INTO vectors (id,kind,channel_id,content,embedding,embedding_backend,timestamp,created_at) "
+                "SELECT ?||i,?,?, 'synthetic row '||i,?,?,'',i FROM n",
+                (count, kind, kind, room, vector.tobytes(), memory.embedding_backend),
+            )
+        facts, chat = search(memory), search(memory, "message")
+        cache = memory._recall_rows
+        assert len(cache.rows) == 13500
+        assert 48 * 1024**2 < cache.size <= 256 * 1024**2
+        assert search(memory) == facts and search(memory, "message") == chat
+        assert (cache.hits, cache.misses) == (13500, 13500)
+        assert cache.evictions == cache.capacity_bypasses == 0
+
+
+def test_recall_counts_distinguish_edits_evictions_and_bypassed_scans(
+    store: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only capacity pressure counts as eviction. A direct scan never counts as a cache miss."""
+    cache = store._recall_rows
+    monkeypatch.setattr(rag, "_RECALL_CACHE_ROWS", 2)
+    db = store._db
+    search(store)
+    db.execute("UPDATE vectors SET content='edited' WHERE id='f1'")
+    search(store)
+    assert (cache.hits, cache.misses, cache.invalidations) == (1, 3, 1)
+    assert len(search(store, "message", channel_id="12")) == 1
+    assert (cache.capacity_bypasses, cache.bypassed_rows) == (1, 1)
+    db.execute("BEGIN")
+    assert len(search(store)) == 2
+    db.rollback()
+    assert (cache.transaction_bypasses, cache.bypassed_rows) == (1, 3)
+    assert (cache.hits, cache.misses, cache.evictions) == (1, 3, 0)
+    cache.read(db, "id IN ('f2', 'p1')", [], store.embed_dim)
+    assert (cache.hits, cache.misses, cache.evictions) == (2, 4, 1)
+    assert cache.size == sum(row.cost for row in cache.rows.values())
+    with closing(sqlite3.connect(store.db_path, isolation_level=None)) as other:
+        other.execute("UPDATE vectors SET content='another edit' WHERE id='f2'")
+    search(store)
+    assert (cache.invalidations, cache.evictions, cache.misses) == (3, 1, 6)
