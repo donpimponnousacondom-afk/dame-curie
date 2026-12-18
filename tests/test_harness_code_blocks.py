@@ -136,6 +136,21 @@ def test_a_footer_leaves_room_for_her_reopened_code_fence():
     assert all(len(chunk) <= 2000 for chunk in wire)
 
 
+def test_a_reply_without_a_fence_keeps_the_full_footer_limit():
+    template = "x" * 280
+    bot = SimpleNamespace(
+        _control={"footer_enabled": True, "footer_format": template},
+        bot_name="Dame Curie",
+    )
+    footer = render_footer(template, None, "Dame Curie")
+    mention = " <@1482143139828596916>"
+    text = "a" * (2000 - len(footer) - 1 - len(mention)) + mention
+    _, wire = prepare_delivery(
+        bot, text, None, DameCurieBot._split_response, unmeasured=True
+    )
+    assert wire == [f"{text}\n{footer}"]
+
+
 def test_harness_block_stays_inside_its_limit():
     block = harness_block("``" * 2000, 1990)
     assert len(block) == 1990
@@ -226,7 +241,7 @@ REVIEWED_SENDS = Counter(
         ("bot_tools.py", "SendFileTool._send_blob"): 2,
         ("bot_tools.py", "SendMediaTool.execute"): 1,
         ("bot_tools.py", "SendMemeTool.execute"): 1,
-        ("bot_tools.py", "SendMessageTool.execute"): 5,
+        ("bot_tools.py", "SendMessageTool.execute"): 4,
         ("bot_tools.py", "ShellTool._send_container_file"): 1,
         ("bot_tools.py", "TtsTool.execute.send_discord_voice_message"): 1,
         ("bot_tools.py", "_chess_post_board"): 1,
@@ -250,6 +265,8 @@ REVIEWED_SENDS = Counter(
         ("operator_commands.py", "send_public_error"): 1,
         # The smoke test input. Its bot mention must ping, so root decides its format.
         ("smoke_runtime.py", "SmokeRuntime._handle"): 1,
+        # The smoke observer forwards each send unchanged to the original http.send_message.
+        ("smoke_runtime.py", "SmokeRuntime._observe_sends.observed_send"): 1,
     }
 )
 
@@ -259,41 +276,79 @@ PLAIN_WRAPPERS = {"send_measured", "_send_with_slowmode", "_post_progress_update
 SEND_NAMES = {"send", "reply", "send_message"}
 
 
-def _is_send(node) -> bool:
-    """A direct send, reply, content edit, HTTP send, plain wrapper call, or a getattr of a send."""
+ALL_SEND_NAMES = SEND_NAMES | PLAIN_WRAPPERS | {"edit"}
+
+
+def _is_send_lookup(node) -> bool:
+    """A getattr of a send, or an attribute of a send that is not called."""
+    if isinstance(node, ast.Attribute):
+        return node.attr in ALL_SEND_NAMES
+    return (
+        isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value in ALL_SEND_NAMES
+    )
+
+
+def _aliases(function) -> set[str]:
+    """Names that a function assigns from a send lookup, for example send_fn = getattr(channel, "send")."""
+    names = set()
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Assign):
+            continue
+        value = node.value
+        values = [value.body, value.orelse] if isinstance(value, ast.IfExp) else [value]
+        if any(_is_send_lookup(v) for v in values):
+            names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    return names
+
+
+def _is_send(node, aliases=frozenset()) -> bool:
+    """A direct send, reply, content edit, HTTP send, plain wrapper call, or a call through a send alias."""
     if not isinstance(node, ast.Call):
         return False
     func = node.func
+    if _is_send_lookup(func) and isinstance(func, ast.Call):
+        return True
     name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    if isinstance(func, ast.Name) and name in aliases:
+        return True
     if name in PLAIN_WRAPPERS or (
         isinstance(func, ast.Attribute) and name in SEND_NAMES
     ):
         return True
-    if isinstance(func, ast.Attribute) and name == "edit":
-        # A keyword of None is **kwargs, which can hold content.
-        return any(k.arg in {"content", None} for k in node.keywords)
+    # A keyword of None is **kwargs, which can hold content.
     return (
-        name == "getattr"
-        and len(node.args) >= 2
-        and isinstance(node.args[1], ast.Constant)
-        and node.args[1].value in SEND_NAMES | PLAIN_WRAPPERS | {"edit"}
+        isinstance(func, ast.Attribute)
+        and name == "edit"
+        and any(k.arg in {"content", None} for k in node.keywords)
     )
 
 
-def _sends(path: Path) -> Counter:
+def _count_sends(tree, file: str) -> Counter:
     found = Counter()
 
-    def visit(node, name):
+    def visit(node, name, aliases):
         for child in ast.iter_child_nodes(node):
-            inner = name
+            inner, inner_aliases = name, aliases
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 inner = f"{name}.{child.name}" if name else child.name
-            if _is_send(child):
-                found[(path.relative_to(ROOT).as_posix(), inner)] += 1
-            visit(child, inner)
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                inner_aliases = aliases | _aliases(child)
+            if _is_send(child, inner_aliases):
+                found[(file, inner)] += 1
+            visit(child, inner, inner_aliases)
 
-    visit(ast.parse(path.read_text(encoding="utf-8")), "")
+    visit(tree, "", frozenset())
     return found
+
+
+def _sends(path: Path) -> Counter:
+    return _count_sends(
+        ast.parse(path.read_text(encoding="utf-8")), path.relative_to(ROOT).as_posix()
+    )
 
 
 def test_every_discord_send_is_reviewed_for_the_harness_block():
@@ -306,14 +361,28 @@ def test_every_discord_send_is_reviewed_for_the_harness_block():
 
 def test_the_scanner_finds_indirect_sends():
     for source in (
-        'getattr(bot, "_send_with_slowmode", None)',
-        'getattr(channel, "send", None)',
+        'getattr(channel, "send")("x")',
         "message.edit(**changes)",
         "send_measured(bot, channel, text, None)",
         "state.http.send_message(1, params=params)",
     ):
         assert _is_send(ast.parse(source).body[0].value), source
     assert not _is_send(ast.parse("role.edit(name='x')").body[0].value)
+
+
+def test_the_scanner_counts_each_call_through_a_saved_send():
+    source = """
+async def post(bot, channel, message):
+    send_fn = getattr(channel, "send", None)
+    slow = getattr(bot, "_send_with_slowmode", None) if bot else None
+    edit = message.edit
+    if callable(getattr(message, "reply", None)):
+        await send_fn("one")
+        await send_fn("two")
+        await slow(channel, "three")
+        await edit(content="four")
+"""
+    assert _count_sends(ast.parse(source), "x.py") == Counter({("x.py", "post"): 4})
 
 
 def test_after_that_does_not_fit_is_its_own_message():

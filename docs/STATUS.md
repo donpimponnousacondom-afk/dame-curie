@@ -137,9 +137,8 @@ How to revert one change:
   only from streamed responses. It is off while native calls are on.
 - **Word triggers that remain.** An inventory on 1 November 2026 found
   9 places that act on words in her output and 13 that act on words in
-  user input. Root decides each one. Examples:
-  - `_extract_stickers_from_text` sends a sticker when a sticker name is
-    a word in her reply.
+  user input. #75 removed the sticker word match, so 8 remain in her
+  output. Root decides each one. Examples:
   - `_needs_up_to_date_info` runs a web search before the model call on
     words in the user message.
   - `VISUAL_REFERENCE_RE` attaches earlier images on words such as

@@ -204,8 +204,8 @@ def prepare_delivery(
             code_block=code_block,
         )
     # _split_response can add 8 characters when it closes and opens her own code fence.
-    # A splitter that does not repair fences passes fence_repair=False.
-    repair = 8 if fence_repair and not code_block else 0
+    # Only text with a fence can get them. A splitter that does not repair fences passes fence_repair=False.
+    repair = 8 if fence_repair and not code_block and "```" in text else 0
     limit = min(limit, 2000 - len(footer) - 1 - repair) if footer else limit
     if code_block:
         text = escape_fences(text)
