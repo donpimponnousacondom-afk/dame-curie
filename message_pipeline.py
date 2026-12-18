@@ -144,11 +144,13 @@ class ReplyQueue:
         max_directed: int = 8,
         max_age: float = 300.0,
         on_drop: Callable[[str, _Pending, str], None] | None = None,
+        on_idle: Callable[[str], None] | None = None,
     ) -> None:
         self.max_directed = max(1, int(max_directed))
         self.max_age = max(10.0, float(max_age))
         self._channels: dict[str, _ChannelState] = {}
         self._on_drop = on_drop
+        self._on_idle = on_idle
         self._handler: Callable[[Any, str], Awaitable[Any]] | None = None
         self._task_factory: Callable[[Any], Any] = lambda task: task
         self._closing = False
@@ -341,6 +343,8 @@ class ReplyQueue:
             state.pump = None
             if not state.queue and state.running is None:
                 self._channels.pop(cid, None)
+                if self._on_idle is not None and not self._closing:
+                    self._on_idle(cid)
             elif state.queue:
                 # A submission landed while we were tearing down.
                 self._ensure_pump(cid, state)
