@@ -142,10 +142,15 @@ def footer_text(text: str) -> str:
     return body.rpartition("\n")[2].removesuffix(FOOTER_MARKER).removeprefix("-# ")
 
 
-def discord_message_excerpt(message, limit: int = 150) -> str:
+def discord_message_excerpt(message: object, limit: int = 150, *, query: str = "") -> str:
+    """Show the matching passage when search recovers a detail outside the preview."""
     text = str(getattr(message, "content", "") or "")
     body = strip_footer(text, self_authored=True).replace(FOOTER_MARKER, "")
-    excerpt = body[:limit] + ("..." if len(body) > limit else "")
+    offset = body.lower().find(query) if query else 0
+    start = max(0, min(len(body) - limit, offset - max(0, limit - len(query)) // 2))
+    excerpt = ("..." if start else "") + body[start : start + limit]
+    if len(body) > start + limit:
+        excerpt += "..."
     footer = footer_text(text)
     return excerpt + (f"\n[Message footer: {footer}]" if footer else "")
 

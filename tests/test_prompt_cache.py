@@ -80,6 +80,18 @@ def _message():
     )
 
 
+def test_memory_keeps_a_single_timestamp_and_preserves_a_quoted_time() -> None:
+    """Only the copy added by the Discord renderer duplicates the history stamp."""
+    now = datetime.now().astimezone()
+    stamp = now.strftime("[%Y-%m-%d %H:%M:%S %Z]")
+    text = f"{stamp} I quoted {stamp} once"
+    memory = FakeMemory([{"author": "sam", "content": text, "timestamp": now.isoformat()}])
+    messages = asyncio.run(DameCurieBot._build_messages(_bot(memory), _message(), "when?"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert f"sam: I quoted {stamp} once" in history and history.count(stamp) == 1
+    assert memory.messages[0]["content"] == text
+
+
 def test_history_timestamps_are_stable_across_calls():
     """A replayed transcript line must render the same bytes an hour later."""
     stamp = "2026-08-20T12:00:00+00:00"

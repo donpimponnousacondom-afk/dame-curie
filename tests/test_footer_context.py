@@ -210,3 +210,27 @@ def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
     assert observability.FOOTER_MARKER not in result
     assert sent.content == raw
     assert bot.memory.rows == []
+
+
+@pytest.mark.parametrize("other_channel", [False, True])
+def test_search_can_recover_a_detail_in_the_middle_of_an_old_post(other_channel: bool) -> None:
+    """Return the matching passage, even when the question repeats the search term."""
+    from bot_tools import SearchMessagesTool
+
+    bot = make_bot()
+    current = message("Where was Cobalt Quay?")
+    old = message("a" * 800 + " Cobalt Quay platform 17 " + "b" * 800, message_id=900)
+    if other_channel:
+        history = AsyncMock()
+        history.__aiter__.return_value = [old]
+        other = SimpleNamespace(
+            id=456, name="other", history=Mock(return_value=history),
+            permissions_for=lambda user: SimpleNamespace(read_messages=True),
+        )
+        current.guild = SimpleNamespace(text_channels=[other], me=bot.user)
+    here = AsyncMock()
+    here.__aiter__.return_value = [current] if other_channel else [current, old]
+    current.channel.history = Mock(return_value=here)
+    result = asyncio.run(SearchMessagesTool(bot).execute(current, query="COBALT QUAY", limit="1"))
+    assert "900" in result and "Cobalt Quay platform 17" in result
+    assert "Where was" not in result and len(result) < 225

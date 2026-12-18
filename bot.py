@@ -609,6 +609,15 @@ async def _await_task_done(task: asyncio.Task) -> None:
         logger.debug("Awaited prior task finished with %s", type(e).__name__)
 
 
+def _stored_chat_text(row: dict) -> str:
+    """Avoid a second timestamp when history already labels the same Discord message."""
+    content = str(row.get("content") or "")
+    created = _coerce_utc_datetime(row.get("timestamp"))
+    if created is None:
+        return content
+    return content.removeprefix(created.astimezone().strftime("[%Y-%m-%d %H:%M:%S %Z] "))
+
+
 def _format_context_timestamp(
     value, *, now: datetime | None = None, relative: bool = True
 ) -> str:
@@ -15066,7 +15075,8 @@ class DameCurieBot(commands.Bot):
         self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
         parent = self._reply_parent(message)
         query = recall_query(
-            user_message, str(getattr(parent, "content", "") or ""), chat,
+            user_message, str(getattr(parent, "content", "") or ""),
+            [(str(r.get("author_id") or ""), _stored_chat_text(r)) for r in chat[-4:]],
             str(message.author.id), self_user_id,
         )
 
@@ -15408,7 +15418,7 @@ class DameCurieBot(commands.Bot):
                             )
                             relation = _reply_relation_bit(r)
                             note = f" {{{relation}}}" if relation else ""
-                            body = DameCurieBot._trim_middle(str(r["content"]), 300)
+                            body = DameCurieBot._trim_middle(_stored_chat_text(r), 300)
                             rec_lines.append(f"- [{who}{where}{stamp}]{note} {body}")
                         # Same tier as the facts above - recalled chat and
                         # recalled facts are both "things looked up about this
@@ -15710,7 +15720,7 @@ class DameCurieBot(commands.Bot):
                 relation = (
                     " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
                 )
-                content_str = DameCurieBot._trim_middle(msg.get("content", ""), 2500 if index in fresh else 600)
+                content_str = DameCurieBot._trim_middle(_stored_chat_text(msg), 2500 if index in fresh else 600)
                 # User lines get a 'Name(id) {notes}:' prefix so the model
                 # knows who is speaking. Your own lines get your text, then
                 # the reply note in braces: in a busy channel it shows which

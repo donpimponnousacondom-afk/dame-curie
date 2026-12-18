@@ -2665,7 +2665,10 @@ class SearchMessagesTool(Tool):
     """Search for messages in the server"""
 
     def get_description(self):
-        return "Search messages in this server. Params: query (required), limit (optional, default 5)."
+        return (
+            "Find a literal phrase in recent Discord messages, including text outside shortened history previews. "
+            "Use a distinctive phrase. An empty query reads recent messages here. Default limit is 5."
+        )
 
     async def execute(
         self, message: Message, query: str | None = None, limit: str = "5", **kwargs
@@ -2694,9 +2697,11 @@ class SearchMessagesTool(Tool):
             # A failed history read must reach the caller as a search error.
             if chan and hasattr(chan, "history"):
                 async for msg in chan.history(limit=100):
+                    if msg.id == message.id:
+                        continue
                     content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
                     if clean_query in content.lower():
-                        snippet = discord_message_excerpt(msg)
+                        snippet = discord_message_excerpt(msg, query=clean_query)
                         results.append(
                             f"[#{getattr(chan, 'name', 'chat')} - {msg.id}] {msg.author.display_name}: {snippet}"
                         )
@@ -2718,7 +2723,7 @@ class SearchMessagesTool(Tool):
                     async for msg in c.history(limit=50):
                         content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
                         if clean_query in content.lower():
-                            snippet = discord_message_excerpt(msg)
+                            snippet = discord_message_excerpt(msg, query=clean_query)
                             results.append(
                                 f"[#{c.name} - {msg.id}] {msg.author.display_name}: {snippet}"
                             )

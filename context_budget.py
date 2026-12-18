@@ -67,7 +67,7 @@ DEFAULT_MINIMUMS: dict[str, int] = {
 
 
 def recall_query(
-    live: str, parent: str, chat: list[dict], author_id: str, bot_id: str,
+    live: str, parent: str, chat: list[tuple[str, str]], author_id: str, bot_id: str,
 ) -> str:
     """Give brief follow-ups a topic from the reply or the most recent exchange."""
     room = min(320, 480 - len(live) * 2)
@@ -77,11 +77,9 @@ def recall_query(
         return live + "\n" + parent[:room]
     # Do not borrow the topic of an unrelated speaker in a busy channel.
     reply = ""
-    for row in reversed(chat[-4:]):
-        speaker = str(row.get("author_id") or "")
+    for speaker, text in reversed(chat):
         if not speaker:
             break
-        text = str(row.get("content") or "")
         if speaker == author_id:
             previous = text[:room] if not reply else text[:room // 2] + "\n" + reply[:room // 2]
             return live + "\n" + previous
