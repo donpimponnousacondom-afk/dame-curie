@@ -215,7 +215,7 @@ def test_search_tool_matches_footer_and_returns_it_after_truncated_body(mode):
 
 @pytest.mark.parametrize("other_channel", [False, True])
 def test_search_can_recover_a_detail_in_the_middle_of_an_old_post(other_channel: bool) -> None:
-    """Return the passage here. Keep the existing prefix preview for a different channel."""
+    """Every result should show the matching passage, including a result from another room."""
     from bot_tools import SearchMessagesTool
 
     bot = make_bot()
@@ -236,16 +236,13 @@ def test_search_can_recover_a_detail_in_the_middle_of_an_old_post(other_channel:
     current.channel.history = Mock(return_value=here)
     result = asyncio.run(SearchMessagesTool(bot).execute(current, query="COBALT QUAY", limit="1"))
     assert "900" in result
-    if other_channel:
-        assert "a" * 150 in result and "platform 17" not in result
-    else:
-        assert "Cobalt Quay platform 17" in result
-    assert "Where was" not in result and len(result) < 225
+    assert "Cobalt Quay platform 17" in result
+    assert "Where was" not in result and len(result) < 620
 
 
 @pytest.mark.parametrize("blocked", [False, True])
 def test_search_skips_unavailable_rooms_before_counting_channels(blocked: bool) -> None:
-    """Skipped rooms cannot discard a local hit or consume the eight available slots."""
+    """Skip rooms without access and keep the local and other readable hits."""
     from bot_tools import SearchMessagesTool
 
     bot = make_bot()

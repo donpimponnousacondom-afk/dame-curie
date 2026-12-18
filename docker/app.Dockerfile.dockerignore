@@ -11,6 +11,7 @@
 !context_budget.py
 !control_defaults.py
 !conversation_memory.py
+!discord_history.py
 !discord_vc_compat.py
 !docker_runtime.py
 !doctor.py
