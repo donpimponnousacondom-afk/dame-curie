@@ -9,8 +9,9 @@ from discord import Message
 from context_budget import DEFAULT_PASSIVE_FACTS
 from conversation_memory import (
     BATCH_POSTS,
-    SUMMARY_INTERVAL_MINUTES,
-    SUMMARY_START_MINUTES,
+    SUMMARY_IDLE_SECONDS,
+    SUMMARY_MAX_WAIT_MINUTES,
+    SUMMARY_POLL_SECONDS,
 )
 from error_reporting import capture_incident, describe_failure
 from jobs import JOB_TURN
@@ -29,7 +30,7 @@ class ContextStatusTool(Tool):
     def get_description(self) -> str:
         """Tell the model which evidence the status can confirm."""
         return (
-            "Check request size and compaction in this room. Returns the last recorded batch, receipts, pending failure, "
+            "Check request size and compaction in this room. Returns the last recorded batch, receipts, eligible backlog, active work, pending failure, "
             "retry time and local recap source message IDs. Does not change memory."
         )
 
@@ -48,12 +49,14 @@ class ContextStatusTool(Tool):
         ):
             return "The long-term note limit is zero. Room recaps are off."
         guild, channel = str(message.guild.id), str(message.channel.id)
-        status = self.bot.memory.compaction_status(guild, channel)
+        status = self.bot.memory.compaction_status(guild, channel, details=True)
         points = self.bot.memory.get_channel_recap(guild, channel)
         lines = [
             status,
-            f"Checks start {SUMMARY_START_MINUTES} minutes after startup and repeat about every {SUMMARY_INTERVAL_MINUTES} minutes. "
-            f"Busy rooms need {BATCH_POSTS} new eligible posts. Startup and the daily pass also take smaller batches.",
+            f"Full checks start {SUMMARY_IDLE_SECONDS} seconds after startup and repeat daily after 04:00 local time. "
+            f"Between passes, changed rooms are checked about every {SUMMARY_POLL_SECONDS} seconds. "
+            f"A room qualifies after {SUMMARY_IDLE_SECONDS} seconds of silence, {BATCH_POSTS} eligible posts "
+            f"or {SUMMARY_MAX_WAIT_MINUTES} minutes of waiting. Retry delays still apply.",
             f"{len(points)} eligible recap points here. Times below refer to source posts. "
             "The current prompt can show fewer points. Each line shows up to three source IDs.",
         ]

@@ -1,4 +1,6 @@
 import asyncio
+import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -146,8 +148,9 @@ def test_ltm_summary_overrides_shared_main_policy(monkeypatch, shared_bot, night
     assert bot.ai_provider.disable_reasoning is False
 
 
+@pytest.mark.parametrize("idle", [False, True])
 def test_summary_payload_at_the_http_boundary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot, idle: bool
 ) -> None:
     """The real summary bridge keeps messages and the configured main model options only."""
     from providers import OpenAICompatibleProvider
@@ -173,11 +176,17 @@ def test_summary_payload_at_the_http_boundary(
     monkeypatch.setattr(bot_mod, "InboxStore", Mock())
     bot._setup_memory()
     bot.memory._summary_self_id = "99"
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
     asyncio.run(bot.memory.add_to_channel_memory("10", {
         "message_id": "11", "guild_id": "20", "author_id": "30",
         "content": "The lake is beautiful today.",
     }))
-    assert asyncio.run(bot.memory.summarize_recent_to_ltm()) == 0
+    if idle:
+        now += timedelta(seconds=90)
+        assert asyncio.run(bot.memory.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail)) == 0
+    else:
+        assert asyncio.run(bot.memory.summarize_recent_to_ltm()) == 0
     payload, = session.payloads
     system, transcript = payload["messages"]
     assert system["role"] == "system" and "quote" in system["content"]
@@ -189,6 +198,34 @@ def test_summary_payload_at_the_http_boundary(
     assert payload == {"model": "model", "messages": [system, transcript], **settings}
     bot._release_ai_slot.assert_awaited_once()
     bot.memory._db.close()
+
+
+def test_summary_scan_failure_waits_and_stays_visible_until_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A broken scan must not run every 30 seconds or look like a quiet room."""
+    from rag_memory import RAGMemoryManager
+
+    manager = RAGMemoryManager(str(tmp_path))
+    shared_bot.memory = manager
+    run = AsyncMock(side_effect=[sqlite3.OperationalError("storage unavailable"), 0])
+    monkeypatch.setattr(manager, "summarize_recent_to_ltm", run)
+    reports = []
+
+    async def read_status(delay: int) -> None:
+        """Read the report at each scheduler pause."""
+        reports.append((delay, manager.compaction_status("20", "10")))
+        if len(reports) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", read_status)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(shared_bot._conversation_summary_loop())
+    assert [delay for delay, _ in reports] == [90, 600, 30]
+    assert "storage unavailable" in reports[1][1] and "storage unavailable" in caplog.text
+    assert "storage unavailable" not in reports[2][1]
+    assert [call.kwargs["min_posts"] for call in run.await_args_list] == [1, 1]
+    manager._db.close()
 
 
 def test_background_summary_error_reaches_the_channel(
@@ -206,9 +243,11 @@ def test_background_summary_error_reaches_the_channel(
         "message_id":"11", "guild_id":"20", "author_id":"30","content":"I like lanterns.",
     }))
     bot.memory._ltm_summarizer_fn = AsyncMock(return_value="this is not JSON")
-    monkeypatch.setattr(bot_mod.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
+    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(bot._conversation_summary_loop())
+    assert [entry.args[0] for entry in sleep.await_args_list] == [90, 30]
     _, notice = bot._failure_notices.pending("10")
     assert notice and "JSONDecodeError" in notice and "Expecting value" in notice
     assert "JSONDecodeError" in caplog.text

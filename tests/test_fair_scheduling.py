@@ -134,3 +134,23 @@ def test_a_saturated_budget_queues_instead_of_piling_up():
     assert running["peak"] == 1
     # And the cheap budget really does run wide.
     assert budgets.stats()["default"]["limit"] == 16
+
+
+def test_summary_and_watcher_leave_a_slot_for_chat() -> None:
+    """With two slots, chat can start before either background task completes."""
+    slots = FairSemaphore(2)
+
+    async def run() -> None:
+        """Hold the summary open while the watcher and then a human ask for admission."""
+        summary = await slots.acquire(1, key="summary")
+        watcher = asyncio.create_task(slots.acquire(1, key="extract:10"))
+        await asyncio.sleep(0)
+        assert slots.waiting == 1
+        chat = await slots.acquire(1, key="10", priority="user")
+        assert slots.active == 2 and not watcher.done()
+        await slots.release(chat)
+        await slots.release(summary)
+        await slots.release(await watcher)
+        assert slots.active == slots.waiting == 0
+
+    asyncio.run(run())

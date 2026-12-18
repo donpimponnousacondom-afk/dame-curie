@@ -283,6 +283,57 @@ class ChatWindow:
         return indices[start:]
 
 
+@dataclass(frozen=True, slots=True)
+class RecapLine:
+    """Depth counts back from the newest post. Missing or shortened sources always need the recap."""
+
+    text: str
+    line: str
+    depth: int
+
+
+@dataclass(frozen=True, slots=True)
+class RecapPlan:
+    """Recheck source coverage when a larger tool catalog changes the transcript."""
+
+    newest_first: tuple[RecapLine, ...]
+    limit: int
+    original_posts: int
+    spent_block: bool = False
+
+    def apply(self, history: Transcript, budget: int) -> Transcript:
+        """Protect fresh chat. Spend one additional older block only if chat already overflowed."""
+        heading = "Earlier in this channel (partial recap, oldest first). Later messages take priority.\n"
+        chat = sum(not tool for tool, _ in history.rows)
+        reserve = 0
+        if not self.spent_block and chat < self.original_posts and chat - history.block >= Transcript.FRESH_MESSAGES:
+            reserve = sum(len(line) + 1 for _, line in history.rows[:history.block])
+        space = min(self.limit, budget - len(history) + reserve) - len(heading) - len(Transcript.RECENT_LABEL)
+        entries = []
+        seen: set[str] = set()
+        for point in self.newest_first:
+            if point.text in seen:
+                continue
+            seen.add(point.text)
+            if point.depth <= chat:
+                continue
+            if len(point.line) > space:
+                break
+            entries.append(point)
+            space -= len(point.line) + 1
+        if entries:
+            section = heading + "\n".join(point.line for point in reversed(entries))
+            base = history.fit(budget - len(section) - len(Transcript.RECENT_LABEL))
+            if len(base.rows) < len(history.rows):
+                # Trading a block can remove sources for additional points. Fit them in the same space.
+                spent = RecapPlan(self.newest_first, self.limit, self.original_posts, spent_block=True)
+                return spent.apply(base, budget)
+            history = Transcript.render(list(base.rows), history.block, section)
+            history.included = tuple(point.text for point in entries)
+        history.plan = self
+        return history
+
+
 class Transcript(str):
     """Keep row boundaries for later tool calls. The provider receives one string."""
 
@@ -295,6 +346,8 @@ class Transcript(str):
     rows: tuple[tuple[bool, str], ...]
     block: int
     recap: str
+    plan: RecapPlan | None
+    included: tuple[str, ...]
 
     @staticmethod
     def tool_note(row: dict, replies: set[str]) -> str | None:
@@ -335,6 +388,8 @@ class Transcript(str):
         history.rows = tuple(rows)
         history.block = block
         history.recap = recap
+        history.plan = None
+        history.included = ()
         return history
 
     def fit(self, budget: int) -> Transcript:
@@ -342,6 +397,9 @@ class Transcript(str):
         used = len(self)
         if used <= budget:
             return self
+        if self.plan:
+            base = Transcript.render(list(self.rows), self.block).fit(budget)
+            return self.plan.apply(base, budget)
         if self.recap:
             return Transcript.render(list(self.rows), self.block).fit(budget)
         kept = []
@@ -425,7 +483,6 @@ class ContextSnapshot:
     available: int
     tools: int
     shortened: tuple[bool, ...]
-    recap: int
     eligible: int | None
     compaction: str
     echoes: int = 0
@@ -438,7 +495,7 @@ class ContextSnapshot:
         tools = sum(is_tool for is_tool, _ in rows)
         chat = len(rows) - tools
         previews = sum(self.shortened[-chat:]) if chat else 0
-        recap = self.recap if history and history.recap else 0
+        recap = len(history.included) if history else 0
         recap_info = f"{recap}/{self.eligible} eligible points" if self.eligible is not None else "not loaded"
         lookups = [item for item in details.parts if isinstance(item, Lookup)] if details else []
         counts = ", ".join(f"{item.count} {item.label.removesuffix('s') if item.count == 1 else item.label}" for item in lookups)

@@ -328,7 +328,8 @@ from provider_reload import (
 )
 from provider_settings import PROVIDER_FIELDS
 from conversation_memory import (
-    BATCH_POSTS, MAX_RECAP_CHARS, SUMMARY_INTERVAL_MINUTES, SUMMARY_START_MINUTES, SummaryError, summary_prompt,
+    BATCH_POSTS, MAX_RECAP_CHARS, SUMMARY_IDLE_SECONDS, SUMMARY_POLL_SECONDS, SUMMARY_SCAN_RETRY_SECONDS,
+    SummaryError, summary_prompt,
 )
 from image_media import image_mime  # noqa: E402
 from error_reporting import (  # noqa: E402
@@ -364,6 +365,8 @@ from context_budget import (  # noqa: E402
     ContextReport,
     ContextSnapshot,
     Lookup,
+    RecapLine,
+    RecapPlan,
     Transcript,
     TurnDetails,
     allocate,
@@ -9151,14 +9154,14 @@ class DameCurieBot(commands.Bot):
             logger.debug("site graph backfill skipped: %s", e)
 
     async def _conversation_summary_loop(self) -> None:
-        """Flush small conversations at startup and after 04:00. Compact busy rooms every ten minutes."""
+        """Check room activity between full passes at startup and after 04:00 local time."""
         def report(exc: SummaryError) -> None:
             """Send each failure to its own channel and leave the other rooms available."""
             cause = describe_failure(exc)
             logger.error("Conversation summary failed: %s", cause)
             self._failure_notices.record(exc.channel_id, cause)
 
-        await asyncio.sleep(SUMMARY_START_MINUTES * 60)
+        await asyncio.sleep(SUMMARY_IDLE_SECONDS)
         last_flush = None
         while True:
             today = (datetime.now().astimezone() - timedelta(hours=4)).date()
@@ -9167,10 +9170,14 @@ class DameCurieBot(commands.Bot):
                     min_posts=1 if last_flush != today else BATCH_POSTS, on_error=report
                 )
             except sqlite3.Error as exc:
-                logger.error("Reading conversations for summary failed: %s", describe_failure(exc))
+                self.memory.summary_scan_error = describe_failure(exc)
+                logger.error("Reading conversations for summary failed: %s", self.memory.summary_scan_error)
+                delay = SUMMARY_SCAN_RETRY_SECONDS
             else:
+                self.memory.summary_scan_error = ""
                 last_flush = today
-            await asyncio.sleep(SUMMARY_INTERVAL_MINUTES * 60)
+                delay = SUMMARY_POLL_SECONDS
+            await asyncio.sleep(delay)
 
     async def _memory_cleanup_loop(self):
         # Do not stampede local Ollama on boot. Pending-row migration used
@@ -14942,7 +14949,6 @@ class DameCurieBot(commands.Bot):
         available_chat, available_tools = len(chat_indices), len(tool_indices)
         shortened = []
         echoes = 0
-        recap_shown = 0
         eligible_points = None
         fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
         ltm_cap = max(0, min(fact_limit, 100))
@@ -15333,26 +15339,28 @@ class DameCurieBot(commands.Bot):
                         logger.error("Reading the channel recap failed: %s", cause)
                         memory_gaps.append(f"the channel recap could not be read ({cause})")
                         points = []
-                    heading = "Earlier in this channel (partial recap, oldest first). Later messages take priority.\n"
-                    available = min(
-                        MAX_RECAP_CHARS, ctx_plan.budget_for("ltm") // 3, history_limit - len(history)
-                    ) - len(heading) - len(Transcript.RECENT_LABEL)
-                    earlier = []
-                    for point in reversed(points):
-                        if all(mid in whole_posts and mid in in_prompt for mid, _ in point.sources) or point.text in shown_facts:
-                            continue
-                        stamp = _format_context_timestamp(point.time, relative=False)
-                        line = f"- [{stamp}] {point.text}"
-                        if len(line) > available:
-                            break
-                        earlier.append(line)
-                        available -= len(line) + 1
-                        shown_facts.add(point.text)
-                    if earlier:
-                        recap_shown = len(earlier)
-                        section = heading + "\n".join(reversed(earlier))
-                        history = Transcript.render(list(history.rows), history.block, section)
-                        ctx_plan.note_usage("ltm", len(section) + len(Transcript.RECENT_LABEL), items=len(earlier))
+                    if points:
+                        depth = {
+                            str(row["message_id"]): rank for rank, row in enumerate(reversed(chat), 1)
+                            if row.get("message_id") and str(row["message_id"]) in whole_posts
+                        }
+                        lines = []
+                        for point in reversed(points):
+                            if point.text in shown_facts:
+                                continue
+                            needed = max(depth.get(mid, len(chat) + 1) for mid, _ in point.sources)
+                            stamp = _format_context_timestamp(point.time, relative=False)
+                            lines.append(RecapLine(point.text, f"- [{stamp}] {point.text}", needed))
+                        limit = min(MAX_RECAP_CHARS, ctx_plan.budget_for("ltm") // 3)
+                        history = RecapPlan(tuple(lines), limit, len(chat_indices)).apply(history, history_limit)
+                        if history.included:
+                            shown_facts.update(history.included)
+                            kept = sum(not tool for tool, _ in history.rows)
+                            chat = chat[len(chat) - kept:]
+                            in_prompt = reply_ids | {str(r["message_id"]) for r in chat if r.get("message_id")}
+                            ctx_plan.note_usage(
+                                "ltm", len(history.recap) + len(Transcript.RECENT_LABEL), items=len(history.included)
+                            )
                     _mark("channel_recap")
                 semantic = hasattr(self.memory, "rag_search") and (
                     not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
@@ -15760,7 +15768,7 @@ class DameCurieBot(commands.Bot):
         # turn. It also lands closer to the live message, which is the
         # stronger position for the time/user line and the jailbreak block.
         snapshot = ContextSnapshot(
-            available_chat, available_tools, tuple(shortened), recap_shown, eligible_points, compaction, echoes
+            available_chat, available_tools, tuple(shortened), eligible_points, compaction, echoes
         )
         details = TurnDetails.render(dynamic_parts, (0, 0, 0, 0))
         messages.append({"role": "system", "content": snapshot.report(history if history and history.rows else None, details)})

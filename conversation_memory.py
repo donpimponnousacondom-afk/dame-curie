@@ -17,14 +17,18 @@ MAX_NOTE_CHARS = 320
 PARENT_CHARS = 240
 MIN_QUOTE_CHARS = 6
 MAX_SUMMARY_HOURS = 168
-SUMMARY_INTERVAL_MINUTES = 10
-SUMMARY_START_MINUTES = 5
+SUMMARY_POLL_SECONDS = 30
+SUMMARY_SCAN_RETRY_SECONDS = 600
+SUMMARY_IDLE_SECONDS = 90
+SUMMARY_MAX_WAIT_MINUTES = 10
+SUMMARY_SPLIT_MINUTES = 10
 SUMMARY_BACKOFF_MINUTES = 60
 MAX_RECAP_NEW = 3
 MAX_RECAP_POINTS = 8
 MAX_PRIOR_FACTS = 4
 MAX_RECAP_CHARS = 1400
 type SourceAllowed = Callable[[str, str, str, str], bool]
+type Activity = dict[str, tuple[float, float]]
 
 
 class SummaryError(RuntimeError):
@@ -202,17 +206,35 @@ def pending_posts(
     channel: str,
     cutoff: str,
     allowed: SourceAllowed | None = None,
+    *,
+    changes: Activity | None = None,
 ) -> list[Post]:
     """Resolve retained parents independently of the window for new input."""
+    if changes is None:
+        seeds = "SELECT id FROM vectors WHERE guild_id=? AND channel_id=? AND kind IN ('message','bot_output') AND timestamp>?"
+        params = (guild, channel, cutoff)
+    else:
+        seeds = "SELECT value FROM json_each(?)"
+        params = (json.dumps(list(changes)),)
+    # Fetch direct reply context and follow bot ancestors until a human supplies the root.
+    # UNION bounds cycles. Validate malformed metadata after the source eligibility check.
     rows = db.execute(
+        f"WITH RECURSIVE seeds(id) AS ({seeds}), wanted(id) AS (SELECT id FROM seeds UNION "
+        "SELECT CAST(coalesce(nullif(json_extract(CASE WHEN json_valid(p.metadata) THEN p.metadata END, "
+        "'$.reply_to_message_id'), ''), l.parent_id) AS TEXT) "
+        "FROM wanted w CROSS JOIN vectors p ON p.id=w.id "
+        "LEFT JOIN summary_links l ON l.message_id=p.id AND l.channel_id=p.channel_id "
+        "WHERE p.guild_id=? AND p.channel_id=? AND "
+        "((p.kind='bot_output' AND p.source='bot') OR (p.kind='message' AND p.id IN seeds))) "
         "SELECT v.id, v.kind, v.author_id, v.author, v.timestamp, v.content, v.metadata, "
         "v.updated_at, r.digest, link.parent_id "
-        "FROM vectors AS v LEFT JOIN summary_inputs AS r ON v.id=r.message_id "
+        "FROM wanted w CROSS JOIN vectors AS v ON v.id=w.id "
+        "LEFT JOIN summary_inputs AS r ON v.id=r.message_id "
         "LEFT JOIN summary_links AS link ON link.message_id=v.id AND link.channel_id=v.channel_id "
         "WHERE v.guild_id=? AND v.channel_id=? AND "
         "((v.kind='message' AND v.source='user') OR (v.kind='bot_output' AND v.source='bot')) "
         "ORDER BY v.timestamp, length(v.id), v.id",
-        (guild, channel),
+        (*params, guild, channel, guild, channel),
     )
     seen: dict[str, Post] = {}
     pending = []
@@ -261,7 +283,11 @@ def pending_posts(
             seen[parent].revision if parent else None,
         )
         seen[post.id] = post
-        if row["timestamp"] > cutoff and digest != row["digest"]:
+        if (
+            row["timestamp"] > cutoff
+            and digest != row["digest"]
+            and (changes is None or post.id in changes)
+        ):
             pending.append(post)
     return pending
 
