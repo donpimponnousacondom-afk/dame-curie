@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from context_budget import COMMON_TERMS, MIN_AUTHOR_CHARS, named_speakers
+from context_tokens import token_count, token_prefix, token_suffix
 
 MAX_SUBJECT_NOTES = 2
 # These common words make poor evidence for a one-word topic. They only affect retrieval ranking.
@@ -290,28 +291,42 @@ def rank_room_posts(
 
 def topic_excerpt(text: str, anchor: str, limit: int) -> str:
     """Center a bounded preview on the rare term that brought this post back."""
-    if len(text) <= limit:
+    if token_count(text) <= limit:
         return text
+    marker = "[...]"
     folded = text.casefold()
+    anchor = anchor.casefold()
     offset = folded.find(anchor)
-    if offset > 0 and len(folded) != len(text):
+    if not anchor or offset < 0:
+        return token_prefix(text, limit, marker)
+    match_end = offset + len(anchor)
+    if len(folded) != len(text):
         used = 0
         for index, character in enumerate(text):
-            used += len(character.casefold())
-            if used > offset:
+            next_used = used + len(character.casefold())
+            if used <= offset < next_used:
                 offset = index
+            if next_used >= match_end:
+                match_end = index + 1
                 break
-    width = limit - 2 * len("[...]")
-    start = max(0, min(len(text) - width, offset - (width - len(anchor)) // 2))
-    line_start = text.rfind("\n", 0, offset) + 1
-    line_end = text.find("\n", offset)
-    if line_end < 0:
-        line_end = len(text)
-    if line_end - line_start <= width:
-        start = min(line_start, max(start, line_end - width))
-    stop = start + width
-    return (
-        ("[...]" if start else "")
-        + text[start:stop]
-        + ("[...]" if stop < len(text) else "")
-    )
+            used = next_used
+    # The match may span several lines. Find the first newline after its last character.
+    start = text.rfind("\n", 0, offset) + 1
+    end = text.find("\n", match_end)
+    if end < 0:
+        end = len(text)
+    if token_count(text[start:end]) + 2 * token_count(marker) > limit:
+        start = offset
+        end = match_end
+    left, right = text[:start], text[start:]
+    room = limit
+    while room > 0:
+        padding = max(0, room - token_count(text[start:end])) // 2
+        width = max(padding, room - token_count(right), min(room, token_count(marker)))
+        prefix = token_suffix(left, width, marker)
+        result = prefix + token_prefix(right, room - token_count(prefix), marker)
+        excess = token_count(result) - limit
+        if excess <= 0:
+            return result
+        room -= excess
+    return ""

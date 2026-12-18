@@ -9,6 +9,7 @@
 !concurrency_safety.py
 !config.py
 !context_budget.py
+!context_tokens.py
 !control_defaults.py
 !conversation_memory.py
 !discord_history.py
@@ -72,4 +73,6 @@ assets/**
 assets/tokenizers/**
 !assets/tokenizers/cl100k_base.tiktoken
 !assets/tokenizers/LICENSE
+!assets/tokenizers/deepseek-v4.1-1214.json.gz
+!assets/tokenizers/LICENSE.deepseek
 !assets/tokenizers/README.md

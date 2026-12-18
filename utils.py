@@ -1190,17 +1190,6 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _truncate(text: str, budget: int) -> str:
-    """Truncate text to budget, marking the cut so the LLM knows it happened."""
-    budget = max(0, _safe_int(budget, 0))
-    if len(text) <= budget:
-        return text
-    suffix = "\n... [truncated]"
-    if budget <= len(suffix):
-        return text[:budget]
-    return text[: budget - len(suffix)] + suffix
-
-
 class JsonStateStore:
     """Lock-guarded JSON state + ring-buffered audit log on disk.
 

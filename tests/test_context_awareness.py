@@ -12,7 +12,9 @@ import pytest
 
 from bot import DameCurieBot
 from context_budget import RecapLine, RecapPlan, Transcript
+from context_tokens import prompt_tokens, schema_tokens, token_count
 from providers import OpenAICompatibleProvider
+from tool_schemas import TOOL_TAIL_MAX_TOKENS, message_tokens
 from rag_memory import RAGMemoryManager
 from test_conversation_memory import EMPTY, NOTE, populate
 from test_prompt_tiers import _bot, _Memory, _message
@@ -32,18 +34,18 @@ def test_overfull_chat_reserves_at_most_one_older_block_for_the_recap(
     count: int, recap_size: int, saved: bool, kept: int
 ) -> None:
     """Keep up to ten fresh posts. Never sacrifice two extra blocks for the recap."""
-    rows = [(False, f"line {i:02} " + "x" * 92) for i in range(count)]
-    recap = "r" * recap_size
-    limit = len(Transcript.render(rows, 5)) - 1
+    rows = [(False, f"line {i:02} " + "123" * 92) for i in range(count)]
+    recap = "123" * recap_size
+    limit = token_count(Transcript.render(rows, 5)) - 1
     plan = RecapPlan((RecapLine(recap, recap, count + 1),), 1400, count)
     original = plan.apply(Transcript.render([(True, "work done"), *rows], 5), 50000)
     fitted = original.fit(limit)
     assert fitted.rows == tuple(rows[-kept:])
     assert fitted.included == ((recap,) if saved else ())
-    assert len(fitted) <= limit
+    assert token_count(fitted) <= limit
     assert fitted.fit(limit) == fitted
     if count == 40 and recap_size == 600:
-        smaller = fitted.fit(len(fitted) - 1)
+        smaller = fitted.fit(token_count(fitted) - 1)
         assert not smaller.recap and len(smaller.rows) == kept
     assert recap in original.recap and len(original.rows) == count + 1
 
@@ -63,8 +65,8 @@ def test_large_window_reaches_the_provider_on_a_cold_lookup() -> None:
     memory.rag_search = AsyncMock(side_effect=[notes, posts])
     bot = _bot(memory, {
         "memory_history_messages": 120,
-        "prompt_context_budget": 240_000,
-        "memory_context_budget": 96_000,
+        "prompt_context_tokens": 98_304,
+        "memory_context_tokens": 49_152,
         "long_term_memory_enabled": True,
         "long_term_memory_max_items": 12,
     })
@@ -84,7 +86,7 @@ def test_large_window_reaches_the_provider_on_a_cold_lookup() -> None:
     assert text.count("Saved detail ") == 12
     assert text.count("Older match ") == 10
     assert memory.rag_search.await_args_list[1].kwargs["top_k"] >= 10
-    assert DameCurieBot._prompt_budget_chars(bot) == 180_000
+    assert prompt_tokens(bot._control) == 98_304
 
 
 def test_context_report_tracks_the_http_request_after_expansion() -> None:
@@ -95,6 +97,7 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     memory.compaction_status.return_value = "Last batch processed 7 posts."
     memory.get_channel_recap.return_value = [
         SimpleNamespace(
+            open=True,
             text="The key is still at the ticket office.",
             time=datetime.now(timezone.utc).isoformat(),
             sources=(("9", "8"),),
@@ -104,7 +107,7 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
         {"message_id": str(i), "author": "Ash", "content": "Trip " + str(i)}
         for i in range(10, 55)
     ]
-    rows[6]["content"] = "D" * 1550
+    rows[6]["content"] = "123" * 1550
     rows.extend(
         [
             {"is_tool": True, "tool_name": "shell", "tool_result": "Success"},
@@ -139,15 +142,14 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     )
     assert "Fact watcher is off" in report
     assert "Posts 40/45 (1 shortened), tool notes 1/1" in report
-    assert "Recap 1/1" in report and f"{len(history)} transcript chars" in report
+    assert "Recap 1/1" in report and f"{token_count(history)} transcript tokens" in report
     assert "1 long-term note" in report and "Last batch processed 7" in report
     assert all("request duplicated" not in m["content"] for m in messages)
-    size = sum(len(m["content"]) for m in messages) + len(
-        json.dumps(schemas, ensure_ascii=False, separators=(",", ":"))
-    )
-    schemas[0]["function"]["description"] += "x" * (
-        72000 - size + len(history.recap) + len(Transcript.RECENT_LABEL) + 1
-    )
+    assert history.index("</previous_conversation>") < history.index("<channel_recap>")
+    assert "[open]" in history
+    size = sum(map(message_tokens, messages)) + schema_tokens(schemas)
+    bot._control["prompt_context_tokens"] = size + 64
+    schemas[0]["function"]["description"] += "123" * (64 + token_count(history.recap) + 1)
     final = DameCurieBot._apply_prompt_budget(bot, messages, schemas)
     settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
     provider = OpenAICompatibleProvider(
@@ -171,47 +173,41 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     assert "Posts 40/45 (1 shortened), tool notes 0/1" in text
     assert "Recap 0/1" in text and "ticket office" not in text
     assert "Recap 1/1" in report and "ticket office" in history
-    schema_size = len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")))
-    prompt_size = sum(len(m["content"]) for m in final) + schema_size
-    assert prompt_size <= 72000
-    assert (
-        f"{prompt_size:7}/{72000:7}" in text
-        and f"{schema_size:7} for tool schemas" in text
-    )
+    schema_size = schema_tokens(schemas)
+    prompt_size = sum(map(message_tokens, final)) + schema_size
+    assert prompt_size <= size + 64
+    assert f"{prompt_size:06}/{size+64:06}" in text
+    assert f"{schema_size:06} for tool schemas" in text
     tail = [
         {"role": "assistant", "content": "Checking"},
         {"role": "user", "content": "Some results"},
     ]
     with_tail = DameCurieBot._apply_prompt_budget(bot, final + tail, schemas)
     assert with_tail == final + tail
-    assert f"{96000:7} extra for tool rounds" in text
+    assert f"{TOOL_TAIL_MAX_TOKENS:06} extra for tool rounds" in text
 
 
 @pytest.mark.parametrize("over", [50, 260])
 def test_lost_lookup_is_reported_as_missing_after_more_tools(over: int) -> None:
     """Do not cut an earlier note into two unrelated halves or count it as present."""
-    fact = "BEGIN_NOTE" + "middle " * 120 + "END_NOTE"
+    fact = "BEGIN_NOTE" + "middle " * 310 + "END_NOTE"
     bot = _bot(_Memory(ltm=[{"content": fact}]), {"long_term_memory_enabled": True})
     messages = asyncio.run(
         DameCurieBot._build_messages(bot, _message(), "Any old notes?")
     )
-    size = sum(len(m["content"]) for m in messages)
-    schema = [{"description": ""}]
-    schema[0]["description"] = "z" * (
-        72000 - size + over - len(json.dumps(schema, separators=(",", ":")))
-    )
+    schema = [{"description": "123" * 500}]
+    budget = sum(map(message_tokens, messages)) + schema_tokens(schema) - over
+    bot._control["prompt_context_tokens"] = budget
     assert fact in "\n".join(m["content"] for m in messages)
     final = DameCurieBot._apply_prompt_budget(bot, messages, schema)
     text = "\n".join(m["content"] for m in final)
     assert "BEGIN_NOTE" not in text and "END_NOTE" not in text
     assert "Lookups trimmed: none" in text
     assert "1 long-term note" not in text
-    fitted = sum(len(m["content"]) for m in final) + len(
-        json.dumps(schema, separators=(",", ":"))
-    )
-    assert (
-        f"Harness budget in characters, excluding media: {fitted:7}/{72000:7}" in text
-    )
+    fitted = sum(map(message_tokens, final)) + schema_tokens(schema)
+    assert fitted <= budget
+    assert "Harness budget in tokens" in text
+    assert f"{fitted:06}/{budget:06}" in text
 
 
 @pytest.mark.parametrize(
@@ -228,7 +224,7 @@ def test_context_reports_inactive_tiers(setting: str, value: int, reason: str) -
     memory = _Memory()
     bot = _bot(
         memory,
-        {"long_term_memory_enabled": True, "short_turn_max_chars": 50, setting: value},
+        {"long_term_memory_enabled": True, "short_turn_max_tokens": 50, setting: value},
     )
     msg = _message()
     msg.guild = SimpleNamespace(id=22)
@@ -252,17 +248,17 @@ def test_room_query_failure_names_the_cause_and_keeps_other_notes() -> None:
     assert "compaction status could not be read (DatabaseError: bad ledger)" in text
 
 
-@pytest.mark.parametrize("ping, cap", [(True, 8000), (False, 400)])
+@pytest.mark.parametrize("ping, cap", [(True, 2560), (False, 160)])
 def test_reply_labels_a_partial_parent(ping: bool, cap: int) -> None:
     """An incomplete quoted parent must not promise a full message."""
     import test_reply_parent as replies
 
     bot = replies._bot()
-    msg, _ = replies._self_reply(bot, ping=ping, parent_content="á" * (cap + 20))
+    msg, _ = replies._self_reply(bot, ping=ping, parent_content="123" * (cap + 20))
     lines = bot._reply_parent_context_lines(msg)
     text = "\n".join(lines)
-    assert f"first {cap} of {cap + 20} characters" in text
-    assert "in full" not in text and text.count("á") == cap
+    assert f"first {cap} of {cap + 20} tokens" in text
+    assert "in full" not in text and lines[0].endswith("123" * cap)
 
 
 def test_reply_labels_a_partial_ancestor() -> None:
@@ -272,11 +268,11 @@ def test_reply_labels_a_partial_ancestor() -> None:
     bot = replies._bot()
     author = SimpleNamespace(id=99, display_name="Al")
     parent = replies._parent(author=author, id=5)
-    grand = replies._parent(author=author, id=2, content="x" * 3021)
+    grand = replies._parent(author=author, id=2, content="123" * 3021)
     parent.reference = SimpleNamespace(resolved=grand, message_id=2)
     msg, _ = replies._self_reply(bot, parent=parent)
     text = "\n".join(bot._reply_parent_context_lines(msg))
-    assert "first 2500 of 3021 characters" in text
+    assert "first 1024 of 3021 tokens" in text
 
 
 def test_status_tool_uses_this_room_and_current_source_eligibility(
@@ -659,23 +655,21 @@ def test_budget_remains_exact_when_ordinary_context_is_clipped(target: int) -> N
         {"role": "system", "content": "core"},
         {
             "role": "system",
-            "content": TurnDetails.render(["a" * 800, "b" * 400], (0, 0, 0, 0)),
+            "content": TurnDetails.render(["123" * 800, "234" * 400], (0, 0, 0, 0)),
         },
         {"role": "user", "content": "hello"},
     ]
     tools = [{"description": ""}]
-    length = 72000 - target - len("corehello")
-    tools[0]["description"] = "D" * (
-        length - len(json.dumps(tools, separators=(",", ":")))
-    )
+    tools[0]["description"] = "D" * 200
+    length = schema_tokens(tools)
+    budget = length + target + token_count("core") + token_count("hello")
+    bot._control["prompt_context_tokens"] = budget
     final = DameCurieBot._apply_prompt_budget(bot, messages, tools)
-    total = sum(len(row["content"]) for row in final) + length
-    assert total <= 72000
-    assert (
-        f"Harness budget in characters, excluding media: {total:7}/{72000:7}"
-        in final[1]["content"]
-    )
-    assert f"{length:7} for tool schemas" in final[1]["content"]
+    total = sum(map(message_tokens, final)) + length
+    assert total <= budget
+    assert "Harness budget in tokens" in final[1]["content"]
+    assert f"{total:06}/{budget:06}" in final[1]["content"]
+    assert f"{length:06} for tool schemas" in final[1]["content"]
 
 
 def test_embedding_failure_cannot_impersonate_a_zero_note_limit() -> None:
@@ -743,7 +737,7 @@ def test_tool_round_eviction_cannot_claim_a_lookup_was_lost() -> None:
     base = asyncio.run(DameCurieBot._build_messages(bot, _message(), "Any old notes?"))
     tail = [
         {"role": "assistant", "content": "first call"},
-        {"role": "user", "content": "=== TOOL RESULTS ===\n" + "t" * 170000},
+        {"role": "user", "content": "=== TOOL RESULTS ===\n" + "123" * 34000},
         {"role": "assistant", "content": "second call"},
         {"role": "user", "content": "=== TOOL RESULTS ===\ndone"},
     ]
@@ -778,11 +772,13 @@ def test_tool_reports_the_active_request_without_sharing_counts_with_a_job(
             {"role": "user", "content": "result"},
         ]
         tools = [{"type": "function"}]
-        n = len(json.dumps(tools, separators=(",", ":")))
+        n = schema_tokens(tools)
         assert DameCurieBot._apply_prompt_budget(bot, base + tail, tools) == base + tail
         report = asyncio.run(reader.execute(msg))
-        assert f"Last fitted request: {17 + n} characters excluding media" in report
-        assert f"{n} for tool schemas and 8 for earlier tool rounds" in report
+        total = sum(map(message_tokens, base + tail)) + n
+        assert f"Last fitted request: {total} text tokens" in report
+        assert f"{n} for tool schemas and {sum(map(message_tokens, tail))} for earlier tool rounds" in report
+        assert "32 points and 4096 prompt tokens" in report
         background = JOB_TURN.set(True)
         try:
             DameCurieBot._apply_prompt_budget(bot, base)
@@ -803,6 +799,7 @@ def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> No
     line = "Oregano needs a spare sail."
     memory.get_channel_recap.return_value = [
         SimpleNamespace(
+            open=True,
             text=line,
             time=datetime.now().astimezone().isoformat(),
             sources=(("12", "8"),),
@@ -818,7 +815,7 @@ def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> No
         {
             "memory_history_messages": 40,
             "long_term_memory_enabled": True,
-            "memory_context_budget": 30000,
+            "memory_context_tokens": 30000,
         },
     )
     msg = _message()
@@ -826,19 +823,18 @@ def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> No
     result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
     history = next(m["content"] for m in result if isinstance(m["content"], Transcript))
     assert "entry 12 " in history and line not in history
-    block_size = sum(len(text) + 1 for _, text in history.rows[:5])
+    block_size = token_count(history) - token_count(Transcript.render(list(history.rows[5:]), 5))
     if expand:
         tools = [
             {"type": "function", "function": {"name": "lookup", "description": ""}}
         ]
-        size = len(json.dumps(tools, separators=(",", ":"))) + sum(
-            len(m["content"]) for m in result
-        )
-        tools[0]["function"]["description"] = "x" * (72000 - size + block_size - 12)
+        size = schema_tokens(tools) + sum(map(message_tokens, result))
+        bot._control["prompt_context_tokens"] = size + 12
+        tools[0]["function"]["description"] = "123" * block_size
         final = DameCurieBot._apply_prompt_budget(bot, result, tools)
     else:
         tools = []
-        bot._control["memory_context_budget"] = len(history) - block_size + 12
+        bot._control["memory_context_tokens"] = token_count(history) - block_size + 12
         final = asyncio.run(
             DameCurieBot._build_messages(bot, msg, "What happened next?")
         )
@@ -850,7 +846,7 @@ def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> No
     output = "\n".join(m["content"] for m in payload["messages"])
     assert "entry 12 " not in output
     assert line in output and "Recap 1/1" in output
-    assert "Posts 30/40" in output
+    assert ("Posts 30/40" if expand else "Posts 35/40") in output
     assert "entry 40 " in output and "entry 49 " in output
     assert "What happened next?" in output
     assert len(history.rows) == 40 and line not in history
@@ -858,16 +854,16 @@ def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> No
 
 def test_recap_trade_rechecks_the_posts_it_just_removed() -> None:
     """Reclaim a second point when the first one moves the transcript boundary."""
-    rows = [(False, f"line {i:02} " + "x" * 92) for i in range(20)]
+    rows = [(False, f"line {i:02} " + "123" * 92) for i in range(20)]
     history = Transcript.render(rows, 10)
     latest = RecapLine("decision", "The sail is orange.", 21)
     middle = RecapLine("boat", "The boat is green.", 11)
     plan = RecapPlan((latest, middle, latest), 500, 30)
-    fitted = plan.apply(history, len(history))
+    fitted = plan.apply(history, token_count(history))
     assert len(fitted.rows) == 10
     assert fitted.included == ("decision", "boat")
     assert fitted.count("The sail is orange.") == 1
-    assert len(fitted) <= len(history)
+    assert token_count(fitted) <= token_count(history)
 
 
 @pytest.mark.parametrize("dm", [True, False])
@@ -892,3 +888,42 @@ def test_watcher_activity_is_separate_from_compaction(dm: bool) -> None:
     assert ("Direct messages" if dm else "disabled") in status
     bot._control["cross_context_extract_enabled"] = False
     assert "Fact watcher is off" in asyncio.run(tool.execute(message))
+
+
+@pytest.mark.parametrize("limit", [98_304, 1_000_000, 1_048_576])
+def test_meter_counts_its_own_final_digits(limit: int) -> None:
+    """A seven-digit allowance costs an extra token in a small request."""
+    from context_budget import TurnDetails
+
+    bot = _bot(_Memory())
+    bot._control["prompt_context_tokens"] = limit
+    messages = [
+        {"role": "system", "content": "core"},
+        {"role": "system", "content": TurnDetails.render(["status"], (0, 0, 0, 0))},
+        {"role": "user", "content": "hello"},
+    ]
+    fitted = DameCurieBot._apply_prompt_budget(bot, messages)
+    count = sum(map(message_tokens, fitted))
+    assert f"{count:06}/{limit:06}" in fitted[1]["content"]
+    assert DameCurieBot._apply_prompt_budget(bot, fitted) == fitted
+
+
+def test_recap_can_stand_alone_when_no_post_fits() -> None:
+    """An empty transcript must not hide both an open point and the same durable fact."""
+    line = "Return the boat keys tomorrow."
+    memory = _Memory(ltm=[{"content": line}])
+    memory.get_channel_recap.return_value = [
+        SimpleNamespace(open=True, text=line, time=datetime.now(timezone.utc).isoformat(), sources=(("9", "8"),))
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "9", "author": "Ash", "content": "The original message."}
+    ])
+    bot = _bot(memory, {"memory_history_messages": 40, "memory_context_tokens": 1, "long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Any plans?"))
+    text = "\n".join(m["content"] for m in messages)
+    assert text.count(line) == 1
+    assert "Recap 1/1" in text and "[open]" in text
+    assert "The original message." not in text
+    assert "Posts 0/1" in text

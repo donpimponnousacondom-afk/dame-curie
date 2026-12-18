@@ -161,3 +161,38 @@ def test_tool_rounds_keep_the_entire_previous_http_prefix(
         assert later["messages"][-1]["role"] == ("tool" if native else "user")
         assert json.dumps(later["messages"][:-2]) == json.dumps(earlier["messages"])
         assert "Harness budget" in json.dumps(earlier["messages"])
+
+
+def test_a_recap_change_keeps_the_http_transcript_prefix() -> None:
+    """A background correction leaves everything through the last visible post unchanged."""
+    from test_prompt_tiers import _bot, _Memory, _message
+
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": str(i), "author": "Sam", "content": f"Report {i} 🦆 清单"}
+        for i in range(120)
+    ])
+    bot = _bot(memory, {"memory_history_messages": 120, "long_term_memory_enabled": True})
+    message = _message()
+    message.guild = SimpleNamespace(id=22)
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body={"provider": ROUTE})
+    session = FakeSequenceSession([FakeResponse(), FakeResponse()])
+    provider._session = session
+    provider.available = True
+    for status, pending in (("Monday delivery pending.", True), ("Delivered and checked.", False)):
+        memory.get_channel_recap.return_value = [SimpleNamespace(
+            text=status, time="2026-10-12T09:30:00+00:00", sources=(("201", "21"),), open=pending,
+        )]
+        messages = asyncio.run(DameCurieBot._build_messages(bot, message, "Have we shipped?"))
+        asyncio.run(provider.generate_response(messages))
+    before, after = session.payloads
+    for payload in session.payloads:
+        assert set(payload) == {"model", "provider", "messages"} and payload["provider"] == ROUTE
+        (history,) = [row for row in payload["messages"] if "<channel_recap>" in row["content"] and row["role"] == "user"]
+        text = history["content"]
+        assert text.count("Report ") == 120
+        assert text.index("</previous_conversation>") < text.index("<channel_recap>")
+        expected = "[open] Monday delivery pending." if payload is before else "Delivered and checked."
+        assert expected in text
+    prefix, end, _ = json.dumps(before).encode().partition(b"</previous_conversation>")
+    assert end and json.dumps(after).encode().startswith(prefix + end)

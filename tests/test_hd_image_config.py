@@ -174,8 +174,8 @@ def test_dynamic_schema_exposes_every_configured_model_without_mutating_shared_s
     }
     tool.bot.config.IMAGE_GEN_MODEL = "synthetic-image-0"
     original = deepcopy(TOOL_PARAMETERS["image_generator"]["properties"])
-    first = build_openai_tools({"image_generator": tool}, max_description_chars=64)[0]["function"]
-    second = build_openai_tools({"image_generator": tool}, max_description_chars=64)[0]["function"]
+    first = build_openai_tools({"image_generator": tool}, max_description_tokens=64)[0]["function"]
+    second = build_openai_tools({"image_generator": tool}, max_description_tokens=64)[0]["function"]
     assert not {"model", "quality"} & first["parameters"]["properties"].keys()
     assert second["parameters"]["properties"] == first["parameters"]["properties"]
     assert not {"voice", "language"} & TOOL_PARAMETERS["tts"]["properties"].keys()

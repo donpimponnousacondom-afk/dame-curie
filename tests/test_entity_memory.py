@@ -117,7 +117,7 @@ def test_profile_preserves_important_facts_and_skips_duplicate_or_large_rows(tmp
         await mgr.add_entity_fact("111", "prefers Ada", importance=10)
         mgr.rag_search = AsyncMock(return_value=[
             {"id": str(i), "content": body, "similarity": 0.8, "importance": 4}
-            for i, body in enumerate(["x" * 500, "likes tea", "likes tea", "likes cake", "likes art"])
+            for i, body in enumerate(["boat " * 120, "likes tea", "likes tea", "likes cake", "likes art"])
         ])
         facts = await mgr.get_entity_facts("111", query="lunch", budget=40, top_k=3)
         assert {fact["content"] for fact in facts} == {"prefers Ada", "likes tea", "likes cake"}
@@ -127,24 +127,36 @@ def test_profile_preserves_important_facts_and_skips_duplicate_or_large_rows(tmp
     asyncio.run(run())
 
 
-def test_empty_profile_facts_cannot_fill_a_zero_budget(tmp_path: Path) -> None:
-    """An empty fact has no value even if it costs no characters."""
+def test_zero_budget_skips_profile_search_and_blank_facts_never_fill_a_slot(tmp_path: Path) -> None:
+    """Skip the lookup when no text can fit. Ignore blank facts when it runs."""
     manager = RAGMemoryManager(str(tmp_path))
     manager.rag_search = AsyncMock(return_value=[
         {"id": "empty", "content": "  ", "similarity": 1.0, "importance": 1},
     ])
     assert asyncio.run(manager.get_entity_facts("111", query="lunch", budget=0)) == []
+    manager.rag_search.assert_not_awaited()
+    assert asyncio.run(manager.get_entity_facts("111", query="lunch", budget=5)) == []
+    manager.rag_search.assert_awaited_once()
+    manager._db.close()
 
 
-def test_the_budget_trims_from_the_tail(tmp_path):
-    async def run():
+def test_the_budget_trims_from_the_tail(tmp_path: Path) -> None:
+    """The first whole fact fits the token limit even when its text has more characters."""
+    from context_tokens import token_count
+
+    async def run() -> None:
+        """Check the exact boundary before and after the second fact fits."""
         mgr = RAGMemoryManager(str(tmp_path))
-        await mgr.add_entity_fact("111", "a" * 30, importance=10)
-        await mgr.add_entity_fact("111", "b" * 30, importance=5)
-        kept = await mgr.get_entity_facts("111", budget=40)
-        assert [f["content"][0] for f in kept] == ["a"]
-        # A budget of zero means the tier is off, not "one item anyway".
+        first, second = "Prefers walking home.", "Needs an umbrella."
+        await mgr.add_entity_fact("111", first, importance=10)
+        await mgr.add_entity_fact("111", second, importance=5)
+        total = token_count(first) + token_count(second)
+        kept = await mgr.get_entity_facts("111", budget=total - 1)
+        assert [f["content"] for f in kept] == [first]
+        profile = await mgr.get_user_profile("111", budget=total)
+        assert [f["content"] for f in profile["facts"]] == [first, second]
         assert await mgr.get_entity_facts("111", budget=0) == []
+        mgr._db.close()
 
     _run(run())
 

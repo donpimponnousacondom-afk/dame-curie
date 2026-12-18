@@ -13,7 +13,7 @@ from typing import Any
 import discord
 
 from discord_history import (
-    MAX_EXCERPT,
+    EXCERPT_TOKENS,
     _discord_id,
     _history_error,
     _history_target,
@@ -21,7 +21,7 @@ from discord_history import (
     transcript_disabled_reason,
 )
 from error_reporting import capture_incident, describe_failure
-from note_recall import note_time
+from note_recall import note_time, topic_excerpt
 from tools import Tool
 from utils import _stored_chat_text
 
@@ -198,27 +198,6 @@ def _find(path: Path, search: Search, rooms: tuple[str, ...]) -> list[Hit]:
     return _nearby(hits, search.around) if search.around else hits
 
 
-def _snippet(text: str, phrase: str) -> str:
-    """Map a casefolded match back to the original text before clipping it."""
-    if len(text) <= MAX_EXCERPT:
-        return text
-    folded = text.casefold()
-    position = folded.index(phrase)
-    if len(folded) != len(text):
-        used = 0
-        for position_in_text, character in enumerate(text):
-            used += len(character.casefold())
-            if used > position:
-                position = position_in_text
-                break
-    padding = max(0, MAX_EXCERPT - len(phrase)) // 2
-    start = max(0, min(len(text) - MAX_EXCERPT, position - padding))
-    end = start + MAX_EXCERPT
-    return (
-        ("..." if start else "") + text[start:end] + ("..." if end < len(text) else "")
-    )
-
-
 def _render(
     db: sqlite3.Connection, search: Search, page: list[Hit], rooms: dict[str, str], own_id: int
 ) -> str:
@@ -239,7 +218,7 @@ def _render(
         if hit.parent in links and hit.answers(links[hit.parent]):
             link = f" reply_to={hit.parent}"
         text = _stored_chat_text({"timestamp": hit.time, "content": row[1]})
-        body = text if hit.id == search.around else _snippet(text, search.phrase)
+        body = text if hit.id == search.around else topic_excerpt(text, search.phrase, EXCERPT_TOKENS)
         speaker = _speaker_label(row[0], hit.author, row[2] == "bot_output", own_id)
         lines.append(
             f"[{hit.time.isoformat(timespec='seconds')} {rooms[hit.room]} ({hit.room}) "

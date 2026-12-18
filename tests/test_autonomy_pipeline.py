@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from autonomy import AutonomyEngine, Observation
+from context_tokens import token_count
 
 
 class _Channel:
@@ -123,7 +124,7 @@ def test_observe_reports_what_it_read(tmp_path):
     observation = asyncio.run(engine.observe())
     assert isinstance(observation, Observation)
     assert observation.context == "the world, as it is"
-    assert observation.chars == len("the world, as it is")
+    assert observation.tokens == token_count("the world, as it is")
     assert observation.duration >= 0
 
 

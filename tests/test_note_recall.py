@@ -602,7 +602,9 @@ def test_topic_preview_keeps_the_matching_line_when_it_fits(at_end: bool) -> Non
     post = f"{filler}\n{line}" if at_end else f"{line}\n{filler}"
     excerpt = topic_excerpt(post, "galatea" if at_end else "midnight", 300)
     assert line in excerpt
-    assert len(excerpt) <= 300 and "[...]" in excerpt
+    from context_tokens import token_count
+
+    assert token_count(excerpt) <= 300 and "[...]" in excerpt
 
 
 @pytest.mark.parametrize(
@@ -856,3 +858,16 @@ def test_topic_recall_needs_evidence_beyond_the_request(
         min_similarity=0.8, note_query=query,
     ))
     assert [row["id"] for row in hits] == expected
+
+
+@pytest.mark.parametrize("leading", ["123", "Straße "])
+def test_multiline_excerpt_includes_the_whole_literal_hit(leading: str) -> None:
+    """A search match can span a line break and include an expanding casefold."""
+    from context_tokens import token_count
+    from note_recall import topic_excerpt
+
+    phrase = "START\nStraße " + "123" * 24
+    body = leading * 145 + phrase + " tail" * 400
+    result = topic_excerpt(body, phrase.upper(), 160)
+    assert phrase in result
+    assert token_count(result) <= 160

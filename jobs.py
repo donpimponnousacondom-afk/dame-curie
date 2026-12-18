@@ -39,6 +39,9 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
+
+from context_tokens import schema_tokens, token_count, token_prefix
 from control_defaults import SERVER_PROMPT_MAX_BYTES
 from error_reporting import (
     PUBLIC_ERROR_TEXT,
@@ -48,6 +51,7 @@ from error_reporting import (
     redact_sensitive_text,
 )
 from job_routing import JobProvider
+from tool_schemas import message_tokens, tool_tail_groups
 from tools import Tool
 from turn_budget import TOOL_GROUPS_CONTEXT, TurnBudgetExceeded, current_foreground_turn
 from response_observability import TURN_INPUT, harness_block, prepare_delivery, record_delivery
@@ -70,7 +74,7 @@ BG_ITERS_DEFAULT = 100
 BG_ITERS_HARD_CAP = 200
 # Context compaction: when the job's next prompt would reach this many input
 # tokens, older steps are summarized by the configured main model and replaced
-# by the summary. 180,000 is about 70% of a 256k-token window.
+# by the summary. This is a working budget, independent of the model window.
 BG_COMPACT_DEFAULT = 180_000
 BG_COMPACT_HARD_CAP = 900_000
 BG_COMPACT_KEEP_ROUNDS = 4
@@ -80,12 +84,11 @@ JOB_SUMMARY_HEADER = "=== JOB PROGRESS SUMMARY ==="
 # with the same solve rate as model summaries). Results of rounds older than
 # the newest BG_MASK_KEEP_ROUNDS become one line before each model call.
 BG_MASK_KEEP_ROUNDS = 4
-BG_MASK_MIN_CHARS = 400
+BG_MASK_MIN_TOKENS = 128
 BG_MASK_PREFIX = "[masked]"
-# The call that produced a masked result, shortened to this many characters
-# (root and Dame Curie, 1 November 2026: a bare first line is ambiguous when
-# the output starts with a header).
-BG_MASK_CALL_CHARS = 120
+# A bare first line is ambiguous when the output starts with a header.
+BG_MASK_CALL_TOKENS = 40
+BG_MASK_LINE_TOKENS = 64
 
 JOB_COMPACT_PROMPT = (
     "You compact the working history of a background job so the job can "
@@ -169,8 +172,7 @@ def _call_excerpt(call: dict) -> str:
         text = " ".join(arguments.split())
     else:
         text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-    if len(text) > BG_MASK_CALL_CHARS:
-        text = text[: BG_MASK_CALL_CHARS - 3] + "..."
+    text = token_prefix(text, BG_MASK_CALL_TOKENS, marker="...")
     return f"{function.get('name') or 'tool'} {text}"
 
 
@@ -195,6 +197,14 @@ def _render_job_rounds(groups: list[list[dict]]) -> str:
     return "\n".join(lines)
 
 
+class _JobSummary(str):
+    """Distinguish a compacted job from assistant text that quotes the summary header."""
+
+
+class _MaskedResult(str):
+    """Mark results already shortened by this job without reading tool output as a command."""
+
+
 def mask_old_tool_results(messages: list[dict], keep_rounds: int = BG_MASK_KEEP_ROUNDS) -> tuple[int, int]:
     """Replace long tool results of older job rounds with one line, in place.
 
@@ -203,90 +213,84 @@ def mask_old_tool_results(messages: list[dict], keep_rounds: int = BG_MASK_KEEP_
     newest round, counting both. It then masks down to the newest
     ``keep_rounds``.
     The prompt prefix therefore changes once every ``keep_rounds`` steps, not
-    at every step. A result shorter than BG_MASK_MIN_CHARS stays. The marker
+    at every step. A result shorter than BG_MASK_MIN_TOKENS stays. The marker
     names the call that produced the result (tool and shortened arguments)
     and keeps the first line of the result, for example
     "Tool shell: Error ...", so the outcome of a call stays visible. A masked result is never changed
     again. Returns the number of results masked by this call and the
-    characters removed.
+    tokens removed.
     """
-    from tool_schemas import tool_tail_groups
-
-    start = 3 if len(messages) > 2 and str(messages[2].get("content") or "").startswith(JOB_SUMMARY_HEADER) else 2
+    start = 3 if len(messages) > 2 and isinstance(messages[2].get("content"), _JobSummary) else 2
     groups = tool_tail_groups(messages[start:])
 
-    def head_of(msg: dict) -> str:
-        # A synthetic result keeps its first line: tool_tail_groups pairs it
-        # with its assistant message by that line.
-        return "" if msg.get("role") == "tool" else "=== TOOL RESULTS ===\n"
-
-    def marker_for(msg: dict, calls: dict[str, dict]) -> str | None:
-        """The marker for ``msg``, or None when ``msg`` is not to be masked.
+    def marker_for(msg: dict, calls: dict[str, dict]) -> tuple[str, int] | None:
+        """Return a marker and token savings only when masking reduces this message.
 
         A result stays when it is short, already masked, or when its marker
         would not be shorter. Such a result is not "open", so it never holds
         the batch trigger.
         """
         content = msg.get("content")
-        if not isinstance(content, str) or len(content) < BG_MASK_MIN_CHARS:
+        if not isinstance(content, str):
             return None
-        head = head_of(msg)
+        # A synthetic result needs its header to stay paired with the call.
+        head = "" if msg.get("role") == "tool" else "=== TOOL RESULTS ===\n"
         body = content[len(head):]
-        if body.startswith(BG_MASK_PREFIX):
+        if isinstance(content, _MaskedResult):
             return None
-        first_line = body.split("\n", 1)[0].strip()[:200] or "(an empty line)"
+        before = token_count(content)
+        if before < BG_MASK_MIN_TOKENS:
+            return None
+        body_tokens = token_count(body) if head else before
+        first_line = token_prefix(body.partition("\n")[0].strip(), BG_MASK_LINE_TOKENS, marker="...") or "(an empty line)"
         call = calls.get(str(msg.get("tool_call_id"))) if msg.get("role") == "tool" else None
         if call is not None:
             what = f"the result of the older call {_call_excerpt(call)}"
         else:
             what = "the tool results of an older step"
         marker = (
-            f"{head}{BG_MASK_PREFIX} {what} ({len(body):,} characters) "
+            f"{head}{BG_MASK_PREFIX} {what} ({body_tokens:,} tokens) "
             f"is masked to keep the job prompt small. It began: {first_line} "
             "Call it again only if repeating it is safe."
         )
-        return marker if len(marker) < len(content) else None
+        saved = before - token_count(marker)
+        return (marker, saved) if saved > 0 else None
 
-    plans = []
-    for group in groups:
-        calls = {str(call.get("id")): call for call in group[0].get("tool_calls") or []}
-        plans.append([(msg, marker_for(msg, calls)) for msg in group[1:]])
-    first_open = next(
-        (index for index, plan in enumerate(plans) if any(marker for _msg, marker in plan)),
-        len(plans),
-    )
-    if keep_rounds > 0 and len(plans) - first_open < 2 * keep_rounds:
+    # No result in the protected tail can open a batch.
+    if len(groups) < 2 * keep_rounds:
         return 0, 0
-    masked = removed = 0
-    for plan in plans[: max(0, len(plans) - keep_rounds)]:
-        for msg, marker in plan:
-            if marker is None:
-                continue
-            removed += len(msg["content"]) - len(marker)
-            msg["content"] = marker
-            masked += 1
-    return masked, removed
+    plans = []
+    for index, group in enumerate(groups[: len(groups) - keep_rounds]):
+        if not plans and index > len(groups) - 2 * keep_rounds:
+            return 0, 0
+        calls = {str(call.get("id")): call for call in group[0].get("tool_calls") or []}
+        plans.extend((msg, *replacement) for msg in group[1:] if (replacement := marker_for(msg, calls)))
+    removed = 0
+    for msg, marker, saved in plans:
+        removed += saved
+        msg["content"] = _MaskedResult(marker)
+    return len(plans), removed
 
 
 def next_prompt_tokens(
-    provider_tokens: int | None, earlier: list[dict], new: list[dict], masked_chars: int
-) -> tuple[int, bool]:
-    """Estimate the next job prompt in tokens; True when no provider count existed.
+    provider_tokens: int | None, messages: list[dict], history_len: int, masked_tokens: int,
+    previous_overhead: int, schema_tokens: int,
+) -> int:
+    """Apply changes to the last provider count, including tools discovered during this step.
 
-    The provider counted the earlier messages before this step's masking, so
-    the masked characters (3 per token) are subtracted from its count.
-    Without a provider count, the earlier messages, already masked, are
-    estimated. The new messages are always estimated.
+    The previous overhead includes both the system prompt and the tool schemas.
+    Without provider usage, count the already masked prompt and current schemas once.
     """
-    added = estimate_job_tokens(new)
-    if isinstance(provider_tokens, int):
-        return max(0, provider_tokens - masked_chars // 3) + added, False
-    return estimate_job_tokens(earlier) + added, True
+    if provider_tokens is None:
+        return estimate_job_tokens(messages) + schema_tokens
+    overhead = message_tokens(messages[0]) + schema_tokens
+    previous = max(0, provider_tokens - masked_tokens + overhead - previous_overhead)
+    return previous + estimate_job_tokens(messages[history_len:])
 
 
 def estimate_job_tokens(messages: list[dict]) -> int:
-    """Conservative token estimate: 3 characters of serialized JSON per token."""
-    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages) // 3
+    """Count the same text and call arguments as foreground tool history."""
+    return sum(map(message_tokens, messages))
 
 
 async def compact_job_messages(
@@ -303,11 +307,9 @@ async def compact_job_messages(
     size of the tool schemas sent with each step. A fifth of the limit, at most
     16,000 tokens, is reserved for the summary.
     """
-    from tool_schemas import tool_tail_groups
-
     start = 2
     previous = ""
-    if len(messages) > 2 and str(messages[2].get("content") or "").startswith(JOB_SUMMARY_HEADER):
+    if len(messages) > 2 and isinstance(messages[2].get("content"), _JobSummary):
         previous = str(messages[2]["content"])
         start = 3
     groups = tool_tail_groups(messages[start:])
@@ -360,7 +362,7 @@ async def compact_job_messages(
         raise RuntimeError("the compaction call returned no summary text")
     note = {
         "role": "assistant",
-        "content": (
+        "content": _JobSummary(
             f"{JOB_SUMMARY_HEADER}\nCompaction {compaction}. My older steps of this job are "
             "summarized below; their raw calls and results are no longer in my context.\n\n"
             f"{summary}\n=== END SUMMARY ==="
@@ -875,6 +877,8 @@ async def run_background_job(bot: Any, job_id: str) -> None:
     max_iters = int(budgets["max_iters"])
     compact_at = int(budgets["compact_at_tokens"])
     compactions = 0
+    previous_overhead = history_len = masked_tokens = 0
+    provider_tokens = None
 
     manager.mark(job.id, status="running", progress="starting")
 
@@ -987,20 +991,82 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                         harness_note = "I ran out of time budget - partial work is in the thread."
                     break
 
+                stage = "tool catalog"
                 try:
                     openai_tools = list(bot._build_openai_tools(platform, message=orig_message, content=job.goal) or [])
                     openai_tools = [t for t in openai_tools if (t.get("function") or {}).get("name") != _NO_RECURSE_TOOL]
                     custom_tool_calls, provider_tools = bot._select_tool_protocol(openai_tools)
+                    stage = "prompt sizing"
+                    catalog_tokens = schema_tokens(provider_tools)
+                    prompt = background_messages(bot, job, orig_message, platform)
+                    if step == 0:
+                        messages = prompt
+                        estimate = estimate_job_tokens(messages) + catalog_tokens
+                        if estimate >= compact_at:
+                            raise ValueError(
+                                f"the initial prompt needs {estimate} tokens and reaches the "
+                                f"{compact_at}-token compaction limit before any step can run"
+                            )
+                    else:
+                        # Discovery can expand the schemas and the system prompt between calls.
+                        messages[0] = prompt[0]
+                        estimate = next_prompt_tokens(
+                            provider_tokens, messages, history_len, masked_tokens, previous_overhead, catalog_tokens
+                        )
+                    previous_overhead = message_tokens(messages[0]) + catalog_tokens
                 except Exception as exc:
                     terminal_failure = exc
-                    failure_text = f"tool catalog failed at step {step + 1}: {exc}"
-                    logger.warning("Job tool catalog failed at step %s: %s. Job %s.", step + 1, bounded_notice(describe_failure(exc)), job.id)
+                    failure_text = f"{stage} failed at step {step + 1}: {exc}"
+                    logger.warning("Job %s failed at step %s: %s. Job %s.", stage, step + 1, bounded_notice(describe_failure(exc)), job.id)
                     break
                 known_tool_names = {
                     name for tool in openai_tools
                     if isinstance(name := (tool.get("function") or {}).get("name"), str)
                     and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
                 }
+                if step and provider_tokens is None:
+                    logger.info(
+                        "background job %s step %d has no provider token count; estimated %d tokens",
+                        job.id, step, estimate,
+                    )
+                if estimate >= compact_at:
+                    try:
+                        messages, summarized, summary = await compact_job_messages(
+                            bot, job, messages,
+                            timeout=float(max(10.0, deadline - time.monotonic())),
+                            compaction=compactions + 1,
+                            limit_tokens=compact_at,
+                            overhead_tokens=catalog_tokens,
+                        )
+                    except (RuntimeError, ValueError, TypeError, LookupError, AttributeError, OSError, aiohttp.ClientError) as exc:
+                        terminal_failure = exc
+                        failure_text = f"context compaction failed at step {step}: {exc}"
+                        capture_incident("jobs", "Background context compaction failed", exception=exc, context=job_context | {"step": str(step)})
+                        break
+                    compactions += 1
+                    logger.info(
+                        "background job %s compaction %d at step %d: about %d input tokens, threshold %d, %d step(s) summarized",
+                        job.id, compactions, step, estimate, compact_at, summarized,
+                    )
+                    await _post_thread(
+                        thread,
+                        f"Context compacted at step {step}: about {estimate} input tokens "
+                        f"(threshold {compact_at}). {summarized} older steps are summarized; "
+                        "the newest steps are kept word for word.",
+                        context=job_context,
+                    )
+                    for start_at in range(0, len(summary), 1800):
+                        if not await _post_thread(thread, summary[start_at:start_at + 1800], context=job_context):
+                            logger.error(
+                                "background job %s: summary posting stopped at character %d of %d",
+                                job.id, start_at, len(summary),
+                            )
+                            break
+                    if time.monotonic() > deadline:
+                        manager.mark(job.id, progress=f"time budget ({timeout}s) hit at step {step}")
+                        if not final_text:
+                            harness_note = "I ran out of time budget - partial work is in the thread."
+                        break
                 remaining = max(10.0, deadline - time.monotonic())
                 try:
                     await bot._acquire_ai_slot(
@@ -1019,10 +1085,6 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     break
 
                 try:
-                    if step == 0:
-                        messages = background_messages(bot, job, orig_message, platform)
-                    else:
-                        messages[0] = background_messages(bot, job, orig_message, platform)[0]
                     response = await bot._generate_response(
                         messages,
                         timeout=min(timeout, remaining),
@@ -1030,6 +1092,13 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                         custom_tool_calls=custom_tool_calls,
                     )
                     response_metrics = getattr(response, "metrics", None)
+                    provider_tokens = (
+                        response_metrics.input_tokens
+                        if response_metrics is not None and response_metrics.input_source == "provider"
+                        else None
+                    )
+                    history_len = len(messages)
+                    masked_tokens = 0
                     succeeded = True
                 except Exception as exc:
                     terminal_failure = exc
@@ -1119,7 +1188,6 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     final_text = resp_text.strip()
                     final_metrics = response_metrics if final_text else None
                     break
-                history_len = len(messages)
                 if followups:
                     # Copies: masking edits history messages in place.
                     messages.extend(dict(item) for item in followups)
@@ -1135,7 +1203,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 final_text = resp_text.strip()
                 final_metrics = response_metrics if final_text else None
                 try:
-                    masked, masked_chars = mask_old_tool_results(
+                    masked, masked_tokens = mask_old_tool_results(
                         messages, keep_rounds=BG_MASK_KEEP_ROUNDS
                     )
                 except (ValueError, AttributeError, TypeError, KeyError) as exc:
@@ -1151,65 +1219,9 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     break
                 if masked:
                     logger.info(
-                        "background job %s step %d: masked %d older tool result(s), %d characters",
-                        job.id, step + 1, masked, masked_chars,
+                        "background job %s step %d: masked %d older tool result(s), %d tokens",
+                        job.id, step + 1, masked, masked_tokens,
                     )
-                # Size of the next prompt: the provider's input tokens for this
-                # step plus this step's new messages, minus what masking
-                # removed. Without provider usage, the whole prompt is
-                # estimated at 3 characters per token.
-                estimate, estimated = next_prompt_tokens(
-                    getattr(response_metrics, "input_tokens", None),
-                    messages[:history_len],
-                    messages[history_len:],
-                    masked_chars,
-                )
-                if estimated:
-                    logger.info(
-                        "background job %s step %d has no provider token count; estimated %d tokens",
-                        job.id, step + 1, estimate,
-                    )
-                # The tool schemas go with every step but are not in messages.
-                overhead = estimate_job_tokens(provider_tools or [])
-                if (
-                    estimate >= compact_at
-                    and step < max(1, max_iters) - 1
-                    and time.monotonic() < deadline
-                ):
-                    try:
-                        messages, summarized, summary = await compact_job_messages(
-                            bot, job, messages,
-                            timeout=float(max(10.0, deadline - time.monotonic())),
-                            compaction=compactions + 1,
-                            limit_tokens=compact_at,
-                            overhead_tokens=overhead,
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        terminal_failure = exc
-                        failure_text = f"context compaction failed at step {step + 1}: {exc}"
-                        capture_incident("jobs", "Background context compaction failed", exception=exc, context=job_context | {"step": str(step + 1)})
-                        break
-                    compactions += 1
-                    logger.info(
-                        "background job %s compaction %d at step %d: about %d input tokens, threshold %d, %d step(s) summarized",
-                        job.id, compactions, step + 1, estimate, compact_at, summarized,
-                    )
-                    await _post_thread(
-                        thread,
-                        f"Context compacted at step {step + 1}: about {estimate} input tokens "
-                        f"(threshold {compact_at}). {summarized} older steps are summarized; "
-                        "the newest steps are kept word for word.",
-                        context=job_context,
-                    )
-                    for start_at in range(0, len(summary), 1800):
-                        if not await _post_thread(thread, summary[start_at:start_at + 1800], context=job_context):
-                            logger.error(
-                                "background job %s: summary posting stopped at character %d of %d",
-                                job.id, start_at, len(summary),
-                            )
-                            break
     except TimeoutError as exc:
         if not timeout_scope.expired():
             raise

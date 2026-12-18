@@ -15,11 +15,12 @@ from types import SimpleNamespace
 import pytest
 
 from bot import DameCurieBot
+from context_tokens import token_count
 from tool_registry import _sanitize_explanation, record_explanation
 from tool_schemas import (
-    TOOL_TAIL_MAX_CHARS,
+    TOOL_TAIL_MAX_TOKENS,
     elide_tool_calls_for_history,
-    message_chars,
+    message_tokens,
     normalize_native_tool_calls,
     trim_tool_tail,
 )
@@ -286,8 +287,9 @@ def test_record_reasoning_does_not_raise_on_bot_failure():
     asyncio.run(run())  # no exception = pass
 
 
-def test_elide_compacts_message_content():
-    html = "<!DOCTYPE html><html><body>" + ("n" * 20_000) + "</body></html>"
+def test_elide_compacts_message_content() -> None:
+    """Keep arguments legible in replay and preserve the original call for execution."""
+    html = "<!DOCTYPE html><html><body>" + ("<p>Text</p>" * 2_000) + "</body></html>"
     calls = [
         {
             "id": "3",
@@ -300,24 +302,25 @@ def test_elide_compacts_message_content():
     ]
     out = elide_tool_calls_for_history(calls)
     send_args = json.loads(out[0]["function"]["arguments"])
-    assert send_args["content"].startswith("[large content omitted,")
-    assert "20000" in send_args["content"] or str(len(html)) in send_args["content"]
+    assert send_args["content"] == f"[large content omitted, {token_count(html)} tokens]"
+    explanation = "Review the report. " * 900
     calls[0]["function"]["arguments"] = json.dumps(
-        {"explanation": "r" * 9000, "query": "weather"}
+        {"explanation": explanation, "query": "weather"}
     )
     reason_args = json.loads(elide_tool_calls_for_history(calls)[0]["function"]["arguments"])
-    assert reason_args["explanation"].startswith("r" * 200)
-    assert reason_args["explanation"].endswith("[9000 chars total; explanation shortened]")
-    assert len(reason_args["explanation"]) <= 300
+    assert reason_args["explanation"].startswith("Review the report. " * 12)
+    assert reason_args["explanation"].endswith(
+        f"[{token_count(explanation)} tokens total, explanation shortened]"
+    )
+    assert token_count(reason_args["explanation"]) <= 96
     assert reason_args["query"] == "weather"
     calls[0]["function"]["arguments"] = json.dumps(
-        {"explanation": "r" * 9000, "query": "q" * 5000, "options": ["x" * 9000]}
+        {"explanation": explanation, "query": html, "options": ["123" * 9000]}
     )
     out = elide_tool_calls_for_history(calls)
     bounded = out[0]["function"]["arguments"]
-    assert len(bounded) <= 4000
-    assert "r" * 301 not in bounded
-    assert "q" * 2001 not in bounded
+    assert token_count(bounded) <= 1024
+    assert json.loads(bounded)["_elided"].startswith("[large arguments omitted,")
     assert len(calls[0]["function"]["arguments"]) > 20_000
     assert elide_tool_calls_for_history(out) == out
 
@@ -329,7 +332,7 @@ def test_elide_compacts_message_content():
     ]
     text_trimmed = trim_tool_tail(text_tail)
     assert len(text_trimmed) == 4
-    assert sum(message_chars(msg) for msg in text_trimmed) <= TOOL_TAIL_MAX_CHARS
+    assert sum(message_tokens(msg) for msg in text_trimmed) <= TOOL_TAIL_MAX_TOKENS
     assert "truncated from tool history" in text_trimmed[0]["content"]
     with pytest.raises(ValueError, match="Orphan tool result"):
         trim_tool_tail([{"role": "tool", "tool_call_id": "orphan", "content": "x"}])

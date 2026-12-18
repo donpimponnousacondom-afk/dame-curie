@@ -142,7 +142,10 @@ def test_web_result_snippet_strips_repeated_title():
 
 
 def test_web_result_snippet_respects_limit():
-    assert len(_web_result_snippet("z" * 900, "t", limit=280)) == 280
+    from context_tokens import token_count
+
+    excerpt = _web_result_snippet("123" * 900, "t", limit=280)
+    assert token_count(excerpt) == 280 and excerpt.endswith("…")
 
 
 # ─── 5. ttl_days is honored ──────────────────────────────────────────
@@ -204,3 +207,14 @@ def test_server_message_recall_spans_channels_and_never_returns_a_dm(tmp_path, m
     for guild, channel in (("", "d1"), ("g1", "")):
         with pytest.raises(ValueError, match="needs a guild_id and a channel_id"):
             found(guild_id=guild, channel_id=channel, exact_guild=True)
+
+
+def test_live_result_body_uses_the_token_limit() -> None:
+    """A matching link and the end marker survive a long multilingual result."""
+    from bot_tools import _format_web_hits
+    from context_tokens import token_count
+
+    result = _format_web_hits([{"body": "Hello 世界 🦆 " * 500, "title": "News", "href": "https://example.test/"}])
+    title, url, body = result.splitlines()
+    assert "News" in title and url.strip() == "https://example.test/"
+    assert body.endswith("…") and token_count(body.strip()) <= 160

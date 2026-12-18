@@ -1,7 +1,9 @@
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 
 from autonomy import (
@@ -9,10 +11,13 @@ from autonomy import (
     AutonomyEngine,
     AutonomyStore,
     AUTONOMY_RESEARCH_TOOLS,
+    CTX_BUDGET_RECENT_ACTIONS,
+    _MEMORY_LINE_TOKENS,
+    _format_memory_context_line,
     _planner_system_prompt,
-    _truncate,
 )
 from autonomy_social import FLOOR_ADDRESSED, FLOOR_COOLDOWN, FLOOR_IDLE, FLOOR_OPEN
+from context_tokens import token_count
 
 
 class DummyTool:
@@ -322,10 +327,16 @@ def test_create_goal_reports_store_limit_as_error(tmp_path):
     assert result["goal_id"] is None
 
 
-def test_truncate_handles_tiny_budgets():
-    assert _truncate("abcdef", 0) == ""
-    assert _truncate("abcdef", 3) == "abc"
-    assert _truncate("abcdef", 99) == "abcdef"
+def test_planner_memory_uses_tokens_for_each_excerpt() -> None:
+    """Keep long words that fit and mark an actual cut without splitting Unicode."""
+    plain = " data" * 150
+    assert len(plain) > 600 and token_count(plain) < _MEMORY_LINE_TOKENS
+    assert _format_memory_context_line({"is_tool": True, "content": plain}).endswith(plain)
+    dense = "夜🌌" * 200
+    excerpt = _format_memory_context_line({"is_tool": True, "content": dense}).split("[Tool] ")[1]
+    assert excerpt.endswith("…")
+    assert dense.startswith(excerpt[:-1]) and "�" not in excerpt
+    assert token_count(excerpt) <= _MEMORY_LINE_TOKENS
 
 
 def test_gather_context_uses_numbered_channels_and_messages(tmp_path):
@@ -554,6 +565,16 @@ def test_gather_context_includes_normal_channel_memory(tmp_path):
     assert "RECENT CONTEXT MEMORY" in context
     assert "You/Dame Curie(42): i already said this like curie" in context
     assert "You/Dame Curie: old self row with missing id" in context
+
+    bot._control["memory_context_tokens"] = 96
+    memory.channel_rows["100"].append({"author": "Anne", "content": "🌌河" * 300})
+    memory.channel_rows["100"].append({"author": "Anne", "content": "newest line"})
+    context = asyncio.run(engine.gather_context())
+    section = "=== RECENT CONTEXT MEMORY" + context.split("=== RECENT CONTEXT MEMORY", 1)[1].split("\n\n", 1)[0]
+    assert token_count(section) <= 96
+    assert "[older context truncated]" in section
+    assert f"# {engine._context_index.describe('100')}\n" in section
+    assert "Anne: newest line" in section and "already said" not in section
 
 
 # ---------------------------------------------------------------------------
@@ -1172,7 +1193,7 @@ def test_the_newest_action_errors_stay_and_a_state_failure_is_named(tmp_path):
 
         async def load_log(self):
             return [
-                {"action_kind": "run_tool", "tool_called": f"tool{index}", "result": "error", "error": f"cause {index} " + "e" * 290}
+                {"action_kind": "run_tool", "tool_called": f"tool{index}", "result": "error", "error": f"cause {index} " + "bad 42 " * 40}
                 for index in range(8)
             ]
 
@@ -1200,3 +1221,34 @@ def test_the_newest_action_errors_stay_and_a_state_failure_is_named(tmp_path):
     context = asyncio.run(engine.gather_context())
     assert "(the autonomy state could not be loaded: OSError: state unreadable)" in context
     assert "ran tool7:  -> error (cause 7 " in context
+    feedback = "=== YOUR RECENT ACTIONS ===\n" + context.split("=== YOUR RECENT ACTIONS ===\n", 1)[1].split("\n\n===", 1)[0]
+    assert "[older context truncated]" in feedback
+    assert token_count(feedback) <= CTX_BUDGET_RECENT_ACTIONS
+
+
+def test_active_goals_share_tokens_without_losing_later_ids(tmp_path: Path) -> None:
+    """A long first goal cannot hide a short last goal at the planner boundary."""
+    from autonomy import CTX_BUDGET_GOALS
+
+    bot = _bot_with_user(tmp_path)
+    bot.guilds = []
+    bot.private_channels = []
+    bot.rem_log = None
+    bot.memory = None
+    bot.ai_provider = SimpleNamespace(generate_response=AsyncMock(return_value='{"actions":[{"kind":"do_nothing"}]}'))
+    bot._acquire_ai_slot = AsyncMock()
+    bot._release_ai_slot = AsyncMock()
+    engine = AutonomyEngine(bot)
+    goals = [{"id": f"goal_{i:08d}", "description": "123" * 550, "active": True} for i in range(50)]
+    goals[-1]["description"] = "Review the last landing."
+    engine.store.load_goals = AsyncMock(return_value=goals)
+    context = asyncio.run(engine.gather_context())
+    asyncio.run(engine.plan(context))
+    prompt = bot.ai_provider.generate_response.await_args.args[0][0]["content"]
+    section = prompt.split("\nGOALS:\n", 1)[1].split("\n\nCURRENT CONTEXT:", 1)[0]
+    assert token_count(section) <= CTX_BUDGET_GOALS
+    for goal in goals:
+        assert goal["id"] in section
+        assert goal["id"] in context
+    assert "Review the last landing." in section
+    assert prompt.count("Review the last landing.") == 1

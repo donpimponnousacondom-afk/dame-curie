@@ -3,6 +3,8 @@ import copy
 import io
 import logging
 import time
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,7 +14,8 @@ import pytest
 import error_reporting
 import jobs
 from response_observability import HARNESS_OPEN, harness_block
-from autonomy import AutonomyEngine, GateVerdict, TOOL_OUTPUT_FEEDBACK_CHARS
+from autonomy import AutonomyEngine, GateVerdict, TOOL_OUTPUT_FEEDBACK_TOKENS
+from context_tokens import token_count
 from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from jobs import BackgroundJobManager, run_background_job
 from provider_telemetry import CallMetrics
@@ -156,6 +159,22 @@ def test_job_public_progress_never_echoes_log_results_but_model_gets_full_text(t
     assert progress in thread.sent
     assert "historical private log" not in "\n".join(message.channel.sent + thread.sent)
     assert private_store.get(0) is None
+
+
+@pytest.mark.parametrize("source", ["provider", "local"])
+def test_job_treats_only_provider_input_counts_as_measured(tmp_path: Path, metrics: CallMetrics, source: str) -> None:
+    """A stale local estimate cannot force a small prompt into compaction."""
+    usage = replace(metrics, input_tokens=4000, input_source=source)
+    bot, job, _, _ = background(tmp_path, [tool_response(usage), ProviderResult("done")], [("", ["small result"])])
+    bot._control["bg_compact_at_tokens"] = 1000
+    asyncio.run(run_background_job(bot, job.id))
+    if source == "provider":
+        assert job.status == "error"
+        assert job.progress.startswith("context compaction failed at step 1: the history has one step")
+        assert len(bot.model_messages) == 1
+    else:
+        assert job.status == "done"
+        assert len(bot.model_messages) == 2
 
 
 def test_job_tool_only_partial_work_survives_later_failure_privately(tmp_path, private_store):
@@ -478,14 +497,16 @@ def test_autonomy_marked_tool_failure_keeps_model_feedback_and_no_duplicate(tmp_
     class MarkedFailure(str):
         pass
 
-    text = "exit status 1: private shell detail " + "x" * 5000 + " MARKED TAIL"
+    text = "exit status 1: private shell detail " + "step=10\n" * 600 + " MARKED TAIL"
     failure = MarkedFailure(text)
     failure.incident_id = error_reporting.capture_incident("tool", "source-owned failure", details=text) if already_captured else None
     engine, channel = autonomous(tmp_path, tools={"synthetic_tool": SimpleNamespace(execute=AsyncMock(return_value=failure))})
     result = {}
     asyncio.run(engine._exec_run_tool({"kind": "run_tool", "tool_name": "synthetic_tool", "target_channel_id": "222"}, result))
     assert result["result"] == "error"
-    assert result["tool_output"] == text[:TOOL_OUTPUT_FEEDBACK_CHARS]
+    assert result["tool_output"].startswith("exit status 1: private shell detail ")
+    assert result["tool_output"].endswith("... [truncated]")
+    assert token_count(result["tool_output"]) <= TOOL_OUTPUT_FEEDBACK_TOKENS
     assert "MARKED TAIL" in private_store.get(0).format_report()
     assert private_store.get(1) is None
     assert channel.sent == []
@@ -557,3 +578,28 @@ def test_job_time_budget_note_is_harness_text_not_her_result(tmp_path, monkeypat
     assert block.endswith(note)
     assert note not in rest
     assert harness_block(f"Finished. {note}") in thread.sent
+
+
+def test_autonomy_sends_text_feedback_without_binary_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Large image and audio envelopes must never enter the tokenizer or hide later text."""
+    import context_tokens
+
+    raw = "".join(f"__{kind}_B64__{'Q' * 8192}__END_{kind}_B64__" for kind in ("IMAGE", "AUDIO"))
+    tool = SimpleNamespace(execute=AsyncMock(return_value="Inspection.\n" + raw + "\nMissing frame 8."))
+    engine, _ = autonomous(tmp_path, tools={"see_video": tool})
+    lengths = []
+
+    def measure(text: str) -> int:
+        """Observe the input before any truncation."""
+        lengths.append(len(text))
+        return token_count(text)
+
+    monkeypatch.setattr(context_tokens, "token_count", measure)
+    result = {}
+    action = {"kind": "run_tool", "tool_name": "see_video", "target_channel_id": "222"}
+    asyncio.run(engine._exec_run_tool(action, result))
+    assert result["result"] == "success"
+    assert "Missing frame 8." in result["tool_output"]
+    assert "B64" not in result["tool_output"]
+    assert "Q" * 100 not in result["content_summary"]
+    assert max(lengths) < 1024

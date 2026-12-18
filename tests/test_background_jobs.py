@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import discord
 import pytest
 
+from context_tokens import token_count
 from control_defaults import SERVER_PROMPT_MAX_BYTES
 from bot import DameCurieBot
 from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
@@ -36,6 +37,7 @@ from jobs import (
     SpawnBackgroundTool,
     background_messages,
     estimate_job_tokens,
+    next_prompt_tokens,
     run_background_job,
 )
 
@@ -305,6 +307,9 @@ def test_spawn_tool_second_spawn_tells_model_to_ack(tmp_path):
 # runner (ack-then-deliver with stubbed LLM seams)
 
 
+JOB_RESULT = "status=42\n" * 300
+
+
 class RunnerStubBot(StubBot):
     """Runner seams plus the allowlist gate the real bot always has."""
 
@@ -409,7 +414,7 @@ class RunnerStubBot(StubBot):
             return "refused", [refusal]
         if str(response).startswith("step "):
             call = kwargs["native_tool_calls"][0]
-            result = f"Tool shell: ok {call['id']} " + "x" * 3000
+            result = f"Tool shell: ok {call['id']} " + JOB_RESULT
             self._last_native_followup_messages = [
                 {"role": "assistant", "content": "", "tool_calls": [call]},
                 {"role": "tool", "tool_call_id": call["id"], "content": result},
@@ -456,7 +461,7 @@ def test_runner_delivers_final_reply_with_mention(
             call = {"id": "call_9", "type": "function", "function": {"name": "shell", "arguments": '{"command":"true"}'}}
             step_tokens = estimate_job_tokens([
                 {"role": "assistant", "content": "", "tool_calls": [call]},
-                {"role": "tool", "tool_call_id": "call_9", "content": "Tool shell: ok call_9 " + "x" * 3000},
+                {"role": "tool", "tool_call_id": "call_9", "content": "Tool shell: ok call_9 " + JOB_RESULT},
             ])
             # Compaction fires at the 7th and the 10th long step. 4 kept
             # steps fit under the limit minus the summary reserve.
@@ -532,16 +537,25 @@ def test_runner_delivers_final_reply_with_mention(
 @pytest.mark.parametrize(
     ("failure", "discover"),
     [
-        ("generation", False), ("catalog", False),
+        ("generation", False), ("catalog", False), ("catalog_growth", True), ("sizing", True),
         ("deadline", False), ("deadline", True), ("expired", True),
         ("unresolved", False),
         ("compaction", False),
         ("summary_too_big", False),
+        ("summary_bad_payload", False),
     ],
 )
 def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure, discover):
     class BrokenBot(RunnerStubBot):
+        def _build_openai_tools(self, platform: str, message: object = None, content: str | None = None) -> list[dict]:
+            tools = super()._build_openai_tools(platform, message=message, content=content)
+            if failure == "catalog_growth" and "identity" in current_tool_groups():
+                tools[-1]["function"]["description"] = JOB_RESULT * 2
+            return tools
+
         async def _generate_response(self, messages, **kwargs):
+            if failure == "summary_bad_payload" and messages[0]["content"] == JOB_COMPACT_PROMPT:
+                raise AttributeError("provider returned a null message")
             if failure in {"generation", "catalog"}:
                 raise RuntimeError("provider down api_key=sk-live-123")
             return await super()._generate_response(messages, **kwargs)
@@ -557,14 +571,16 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
         if failure == "compaction":
             bot.long_steps = 6
             bot._control["bg_compact_at_tokens"] = 1
-        if failure == "summary_too_big":
+        if failure == "catalog_growth":
+            bot._control["bg_compact_at_tokens"] = 1000
+        if failure in {"summary_too_big", "summary_bad_payload"}:
             bot.long_steps = 6
-            bot.summary_text = "s" * 300_000
+            bot.summary_text = JOB_RESULT * 30
             step_tokens = estimate_job_tokens([
                 {"role": "assistant", "content": "", "tool_calls": [
                     {"id": "call_9", "type": "function", "function": {"name": "shell", "arguments": '{"command":"true"}'}}
                 ]},
-                {"role": "tool", "tool_call_id": "call_9", "content": "Tool shell: ok call_9 " + "x" * 3000},
+                {"role": "tool", "tool_call_id": "call_9", "content": "Tool shell: ok call_9 " + JOB_RESULT},
             ])
             bot._control["bg_compact_at_tokens"] = 400 + int(2.5 * step_tokens)
         provider = SimpleNamespace(
@@ -573,6 +589,8 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
         bot._create_background_provider = Mock(return_value=provider)
         if failure == "catalog":
             monkeypatch.setattr(bot, "_build_openai_tools", Mock(side_effect=RuntimeError("catalog unavailable")))
+        if failure == "sizing":
+            monkeypatch.setattr(jobs_module, "schema_tokens", Mock(side_effect=ValueError("tokenizer hash mismatch")))
         message = FakeMessage()
         job = manager.create(
             guild_id="g", channel_id="222", user_id="111", goal="x",
@@ -616,10 +634,15 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
         ]
     if failure == "catalog":
         assert headings == [f"Job tool catalog failed at step 1: RuntimeError: catalog unavailable. Job {job.id}."]
+    if failure == "sizing":
+        assert headings == [f"Job prompt sizing failed at step 1: ValueError: tokenizer hash mismatch. Job {job.id}."]
+        assert bot.generated_prompts == []
     # Root, 13 December 2026: her next prompt in the origin channel names the cause.
     notices = bot._failure_notices.pending("222")[1]
     assert f"- Background job {job.id} failed: " in notices
     assert "sk-live-123" not in notices
+    if failure == "sizing":
+        assert "ValueError: tokenizer hash mismatch" in notices
     if failure == "generation":
         # One copy of the exception text, so the notice limit keeps the type.
         assert "failed: generation failed at step 1. Cause: RuntimeError: provider down" in notices
@@ -639,17 +662,23 @@ def test_runner_marks_error_and_notifies(tmp_path, monkeypatch, caplog, failure,
         assert channel.thread.sent[-1] == PUBLIC_ERROR_TEXT
     if failure == "expired":
         assert bot.slot_priority is None and bot.catalog_groups == []
+    if failure == "summary_bad_payload":
+        assert "context compaction failed at step 3" in job.progress
+        assert "provider returned a null message" in notices
     if failure == "summary_too_big":
         assert job.progress.startswith(
             "context compaction failed at step 3: after compaction the prompt is still about "
         )
         assert len(bot.compact_requests) == 1
     if failure == "compaction":
-        assert job.progress == (
-            "context compaction failed at step 1: the history has one step and the prompt "
-            "reaches the 1-token compaction limit, so nothing can be compacted"
-        )
+        assert job.progress.startswith("prompt sizing failed at step 1: the initial prompt needs ")
+        assert "reaches the 1-token compaction limit" in notices
+        assert bot.generated_prompts == []
         assert bot.compact_requests == []
+    if failure == "catalog_growth":
+        assert bot.catalog_groups == [set(), {"identity"}]
+        assert len(bot.generated_prompts) == 1
+        assert job.progress.startswith("context compaction failed at step 1: the history has one step")
     if failure == "unresolved":
         assert job.progress.startswith(
             "the job reached its step limit with an unresolved tool error: "
@@ -805,7 +834,7 @@ def test_job_masks_old_tool_results_and_keeps_the_newest_rounds(tmp_path, monkey
         call = {"id": "call_9", "type": "function", "function": {"name": "shell", "arguments": '{"command":"true"}'}}
         step_tokens = estimate_job_tokens([
             {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": "call_9", "content": "Tool shell: ok call_9 " + "x" * 3000},
+            {"role": "tool", "tool_call_id": "call_9", "content": "Tool shell: ok call_9 " + JOB_RESULT},
         ])
         # 10 long steps exceed 9.5 steps of results, so without masking the
         # job compacts. Batched masking keeps at most 8 steps unmasked.
@@ -840,34 +869,57 @@ def test_job_masks_old_tool_results_and_keeps_the_newest_rounds(tmp_path, monkey
     assert all(left == right for left, right in pairs)
 
 
+def test_job_history_uses_the_source_of_a_marker() -> None:
+    """Raw call text can resemble both a summary heading and a masking notice."""
+    from jobs import BG_MASK_PREFIX, mask_old_tool_results
+
+    first = JOB_SUMMARY_HEADER + " is part of the call"
+    result = BG_MASK_PREFIX + " is literal tool output. " + JOB_RESULT
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "goal"},
+        {"role": "assistant", "content": first,
+         "tool_calls": [{"id": "a", "function": {"name": "shell", "arguments": "{}"}}]},
+        {"role": "tool", "content": result, "tool_call_id": "a"},
+    ]
+    assert mask_old_tool_results(messages, keep_rounds=0)[0] == 1
+    assert messages[2]["content"] == first
+    assert messages[3]["content"] != result
+    assert mask_old_tool_results(messages, keep_rounds=0) == (0, 0)
+    assert json.loads(json.dumps(messages)) == messages
+
+
 @pytest.mark.parametrize("keep", [0, 1, 4])
 def test_mask_old_tool_results_is_deterministic_and_skips_short_results(keep):
     from jobs import BG_MASK_PREFIX, mask_old_tool_results
 
-    def round_(index, size):
+    def round_(index: int, content: str) -> list[dict]:
         call = {"id": f"c{index}", "type": "function", "function": {"name": "fetch_url", "arguments": "{}"}}
         return [
             {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": f"c{index}", "content": "r" * size},
+            {"role": "tool", "tool_call_id": f"c{index}", "content": content},
         ]
 
     messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "goal"}]
     for index in range(6):
-        messages += round_(index, 50 if index == 0 else 1000)
+        messages += round_(index, "r" * 50 if index == 0 else JOB_RESULT)
+    before = estimate_job_tokens(messages)
     count, removed = mask_old_tool_results(messages, keep_rounds=keep)
+    assert removed == before - estimate_job_tokens(messages)
     results = [m["content"] for m in messages if m.get("role") == "tool"]
     if keep == 4:
         # 5 open rounds are fewer than 2 * 4: the batch waits.
         assert (count, removed) == (0, 0)
-        assert results == ["r" * 50] + ["r" * 1000] * 5
+        assert results == ["r" * 50] + [JOB_RESULT] * 5
         return
     old = results[: max(0, 6 - keep)]
     # The short result of round 0 stays; long old results are masked.
     assert old[0] == "r" * 50
     assert all(text.startswith(BG_MASK_PREFIX) for text in old[1:])
-    assert results[max(0, 6 - keep):] == ["r" * 1000] * min(keep, 6)
+    assert results[max(0, 6 - keep):] == [JOB_RESULT] * min(keep, 6)
     assert count == max(0, len(old) - 1)
     assert removed > 0
+    assert all(f"({token_count(JOB_RESULT):,} tokens)" in text for text in old[1:])
     snapshot = [dict(m) for m in messages]
     # A second pass changes nothing: a masked row is never rewritten.
     assert mask_old_tool_results(messages, keep_rounds=keep) == (0, 0)
@@ -884,12 +936,44 @@ def test_mask_old_tool_results_is_deterministic_and_skips_short_results(keep):
         ("not\n  json", "shell not json"),
         ("null", "shell null"),
         ("[1, 2]", "shell [1,2]"),
-        ('{"command": "' + "x" * 300 + '"}', 'shell {"command":"' + "x" * 105 + "..."),
     ],
 )
 def test_call_excerpt_names_the_tool_and_shortens_its_arguments(arguments, excerpt):
-    from jobs import BG_MASK_CALL_CHARS, _call_excerpt
+    from jobs import BG_MASK_CALL_TOKENS, _call_excerpt
 
     text = _call_excerpt({"id": "c1", "function": {"name": "shell", "arguments": arguments}})
     assert text == excerpt
-    assert len(text) <= len("shell ") + BG_MASK_CALL_CHARS
+    assert token_count(text.removeprefix("shell ")) <= BG_MASK_CALL_TOKENS
+
+
+def test_call_excerpt_charges_the_marker_and_keeps_complete_unicode() -> None:
+    """Preserve the exact beginning of an argument when the token budget splits a character."""
+    from jobs import BG_MASK_CALL_TOKENS, _call_excerpt
+
+    arguments = {"command": "山🌌" * 150}
+    text = _call_excerpt({"function": {"name": "shell", "arguments": arguments}}).removeprefix("shell ")
+    assert text.endswith("...")
+    assert json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).startswith(text[:-3])
+    assert token_count(text) <= BG_MASK_CALL_TOKENS
+
+
+def test_job_prompt_charges_current_schemas_and_only_changes_since_provider_usage() -> None:
+    """A provider count already includes the original system, tool schemas and masked history."""
+    calls = [{"id": "c1", "function": {"name": "shell", "arguments": "{}"}}]
+    messages = [
+        {"role": "system", "content": "expanded system"},
+        {"role": "user", "content": "what next?"},
+        {"role": "assistant", "content": "", "reasoning_content": "check it", "tool_calls": calls},
+        {"role": "tool", "content": "result 夜🌌", "tool_call_id": "c1"},
+    ]
+    added = (
+        token_count("check it")
+        + token_count(json.dumps(calls, ensure_ascii=False, separators=(",", ":")))
+        + token_count("result 夜🌌")
+        + token_count("c1")
+    )
+    schemas = 300
+    current_overhead = token_count("expanded system") + schemas
+    assert next_prompt_tokens(None, messages, 2, 60, 170, schemas) == current_overhead + token_count("what next?") + added
+    assert next_prompt_tokens(1000, messages, 2, 60, 170, schemas) == 1000 - 60 + current_overhead - 170 + added
+    assert next_prompt_tokens(1000, messages, 2, 0, current_overhead, schemas) == 1000 + added

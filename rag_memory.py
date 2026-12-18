@@ -42,11 +42,12 @@ import aiohttp
 import numpy as np
 
 from context_budget import SHARED_NOTE_CACHE_CHARS, SHARED_NOTE_CACHE_ROWS, rank_shared_facts
+from context_tokens import token_count
 from note_recall import MAX_SUBJECT_NOTES, NoteQuery, SharedScope, note_order, note_time, rank_room_posts, rank_subject_notes
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
     Activity, SUMMARY_BACKOFF_MINUTES, SUMMARY_IDLE_SECONDS, SUMMARY_MAX_WAIT_MINUTES, SUMMARY_SPLIT_MINUTES,
-    MAX_NOTE_CHARS, MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, EvidenceError, Note, Post, PriorFact, Recap, Room, SourceAllowed, SummaryError,
+    MAX_FACT_TOKENS, MAX_RECAP_POINTS, RECENT_RECAP_POINTS, MAX_SUMMARY_HOURS, EvidenceError, Note, Post, PriorFact, Recap, Room, SourceAllowed, SummaryError,
     batches, earlier_facts, fact_hold_reason, pending_posts, recap_input, scheduled_batches, verified_summary, verify_sources,
 )
 
@@ -1313,8 +1314,12 @@ class RAGMemoryManager:
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS channel_recaps ("
             "id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, "
-            "timestamp TEXT NOT NULL, last_id TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL)"
+            "timestamp TEXT NOT NULL, last_id TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL, "
+            "is_open INTEGER NOT NULL DEFAULT 0)"
         )
+        if not self._db.execute("SELECT 1 FROM pragma_table_info('channel_recaps') WHERE name='is_open'").fetchone():
+            # Existing points have evidence but no declared priority. Keep them and their receipts intact.
+            self._db.execute("ALTER TABLE channel_recaps ADD COLUMN is_open INTEGER NOT NULL DEFAULT 0")
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_channel_recaps "
             "ON channel_recaps(guild_id, channel_id, timestamp DESC)"
@@ -2564,8 +2569,8 @@ class RAGMemoryManager:
         if action == "retire":
             if text:
                 raise ValueError("retire takes no content")
-        elif not 1 <= len(text) <= MAX_NOTE_CHARS:
-            raise ValueError(f"content must have 1 to {MAX_NOTE_CHARS} characters")
+        elif not 1 <= token_count(text) <= MAX_FACT_TOKENS:
+            raise ValueError(f"content must have 1 to {MAX_FACT_TOKENS} tokens")
         return text
 
     def manage_global_note(
@@ -2863,6 +2868,8 @@ class RAGMemoryManager:
     ) -> list[dict]:
         """Facts about one person, from every guild and DM they appear in.
 
+        The budget counts tokens in whole facts before the caller adds labels.
+
         ``errors`` collects the failure of the semantic recall, so the caller
         can show it to the model (root, 1 November 2026).
 
@@ -2877,7 +2884,8 @@ class RAGMemoryManager:
         upgrade does not start from an empty profile.
         """
         uid = str(user_id or "").strip()
-        if not uid:
+        remaining = None if budget is None else max(0, int(budget))
+        if not uid or remaining == 0:
             return []
         top_k = max(1, min(int(top_k or 8), 50))
         picked: dict[str, dict] = {}
@@ -2982,21 +2990,16 @@ class RAGMemoryManager:
                 key=lambda row: int(row.get("importance") or 0),
                 reverse=True,
             )[:max(1, top_k // 4)]
-        remaining = None
-        if budget is not None:
-            try:
-                remaining = max(0, int(budget))
-            except (TypeError, ValueError):
-                return []
         kept: dict[str, dict] = {}
         for entry in priority + results:
             content = str(entry["content"]).strip()
             if not content or content in kept:
                 continue
             if remaining is not None:
-                if len(content) > remaining:
+                cost = token_count(content)
+                if cost > remaining:
                     continue
-                remaining -= len(content)
+                remaining -= cost
             kept[content] = entry
             if len(kept) == top_k:
                 break
@@ -3361,29 +3364,27 @@ class RAGMemoryManager:
 
         For chat, check visibility and expiry before ranking the eligible facts.
         Other callers retain the original importance order.
+        The budget counts tokens in whole notes before the caller adds labels.
         """
+        remaining = None if budget is None else max(0, int(budget))
+        if remaining == 0:
+            return []
         access = SharedScope(user_id, guild_id, channel_id, is_dm, is_admin)
         filtered = self._visible_shared_notes(access, None if query is not None else max_items * 2)
         if query is not None:
             filtered = rank_shared_facts(filtered, query, references or set())
             if shown_facts:
                 filtered = [entry for entry in filtered if entry["content"].strip() not in shown_facts]
-        result = filtered[:max_items]
-        if budget is not None:
-            try:
-                budget_i = max(0, int(budget))
-            except (TypeError, ValueError):
-                budget_i = 0
-            if budget_i:
-                kept = []
-                used = 0
-                for entry in result:
-                    piece = str(entry.get("content") or "")
-                    if kept and used + len(piece) > budget_i:
-                        break
-                    kept.append(entry)
-                    used += len(piece)
-                result = kept
+        result = []
+        for entry in filtered:
+            if len(result) >= max_items or remaining == 0:
+                break
+            if remaining is not None:
+                cost = token_count(entry["content"])
+                if cost > remaining:
+                    continue
+                remaining -= cost
+            result.append(entry)
         # Copy only the selected notes. Callers may edit nested metadata independently.
         return [deepcopy(entry) for entry in result]
 
@@ -3536,18 +3537,18 @@ class RAGMemoryManager:
         if not guild or not channel:
             return []
         rows = self._db.execute(
-            "SELECT id, timestamp, content, sources FROM channel_recaps "
+            "SELECT id, timestamp, content, sources, is_open FROM channel_recaps "
             "WHERE guild_id=? AND channel_id=? ORDER BY timestamp, length(last_id), last_id, rowid",
             (guild, channel),
         )
         result = []
-        for mid, when, content, raw in rows:
+        for mid, when, content, raw, is_open in rows:
             sources = tuple((post, author) for post, author in json.loads(raw))
             if self._summary_input_allowed and not all(
                 self._summary_input_allowed(guild, channel, author, post) for post, author in sources
             ):
                 continue
-            result.append(Recap(mid, when, content, sources))
+            result.append(Recap(mid, when, content, sources, open=bool(is_open)))
         return result
 
     def _summary_cutoff(self, start: datetime, *, hours: int, background: bool) -> str:
@@ -3759,21 +3760,24 @@ class RAGMemoryManager:
                 )
                 mid = uuid.uuid4().hex
                 self._db.execute(
-                    "INSERT INTO channel_recaps (id, guild_id, channel_id, timestamp, last_id, content, sources) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "INSERT INTO channel_recaps (id, guild_id, channel_id, timestamp, last_id, content, sources, is_open) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
                     (mid, guild, channel, point.sources[-1].timestamp, point.sources[-1].id,
-                     point.summary, json.dumps(list(sources))),
+                     point.summary, json.dumps(list(sources)), point.open),
                 )
                 self._db.executemany(
                     "INSERT INTO summary_evidence (message_id, note_id) VALUES (?,?)",
                     [(post_id, mid) for post_id, _ in sources],
                 )
             if recap:
+                # Keep the latest outcomes even in a room full of commitments. Prefer open work for the other slots.
                 self._db.execute(
-                    "DELETE FROM channel_recaps WHERE id IN (SELECT id FROM channel_recaps "
-                    "WHERE guild_id=? AND channel_id=? ORDER BY timestamp DESC, length(last_id) DESC, "
-                    "last_id DESC, rowid DESC LIMIT -1 OFFSET ?)",
-                    (guild, channel, MAX_RECAP_POINTS),
+                    "WITH ranked AS (SELECT id, is_open, row_number() OVER (ORDER BY timestamp DESC, "
+                    "length(last_id) DESC, last_id DESC, rowid DESC) AS position "
+                    "FROM channel_recaps WHERE guild_id=? AND channel_id=?) "
+                    "DELETE FROM channel_recaps WHERE id IN (SELECT id FROM ranked "
+                    "ORDER BY (position<=?) DESC, is_open DESC, position LIMIT -1 OFFSET ?)",
+                    (guild, channel, RECENT_RECAP_POINTS, MAX_RECAP_POINTS),
                 )
             for note in notes:
                 held = fact_hold_reason(self._db, note, self._summary_self_id)
@@ -3956,7 +3960,7 @@ class RAGMemoryManager:
         # the row `content`, because `content` is what gets rendered into the
         # system prompt. Storing the doubled title made the prompt show the
         # title three times (once from metadata, twice from the snippet) and
-        # burned the snippet's char budget on repetition instead of the body.
+        # burned the snippet's token budget on repetition instead of the body.
         embedded: list[tuple[dict, np.ndarray | None, str]] = []
         failed: list[Exception] = []
         for r in top:

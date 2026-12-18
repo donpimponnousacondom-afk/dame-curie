@@ -17,7 +17,7 @@ PAGE_SIZE = 100
 OTHER_PAGE_SIZE = 50
 PARALLEL_READS = 3
 MAX_RESULTS = 25
-MAX_EXCERPT = 400
+EXCERPT_TOKENS = 160
 READ_ERRORS = (discord.DiscordException, aiohttp.ClientError, OSError)
 
 
@@ -286,7 +286,7 @@ def _speaker_label(name: str, author_id: str, is_bot: bool, own_id: int) -> str:
 def _excerpt(channel: Any, post: discord.Message, phrase: str, own_id: int) -> str:
     """Identify both the room and speaker so the next lookup can use their IDs."""
     name = getattr(channel, "name", "chat")
-    body = discord_message_excerpt(post, limit=MAX_EXCERPT, query=phrase)
+    body = discord_message_excerpt(post, limit=EXCERPT_TOKENS, query=phrase)
     author = post.author
     speaker = _speaker_label(author.display_name, str(author.id), author.bot, own_id)
     return f"[#{name} ({channel.id}) - {post.id}] {speaker}: {body}"

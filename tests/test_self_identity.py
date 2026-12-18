@@ -40,7 +40,7 @@ def _bot(memory=None):
             "cross_context_enabled": False,
             "emoji_context_enabled": False,
             "long_term_memory_enabled": False,
-            "memory_context_budget": 30000,
+            "memory_context_tokens": 30000,
             "memory_history_messages": 20,
             "music_context_enabled": False,
             "tools_enabled": False,

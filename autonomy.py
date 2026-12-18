@@ -55,6 +55,8 @@ from typing import Any, ClassVar, cast
 
 import discord
 
+from context_tokens import memory_tokens, token_count, token_prefix, token_suffix
+from tool_schemas import TOOL_AUDIO, TOOL_IMAGE
 from error_reporting import capture_incident, describe_failure, redact_sensitive_text
 from control_defaults import (
     DEFAULT_CONTROL,
@@ -65,7 +67,6 @@ from utils import (  # noqa: E402
     _atomic_json_write_sync,
     _load_json_safe,
     _safe_int,
-    _truncate,
     _utcnow_iso,
 )
 from utils import (
@@ -124,8 +125,9 @@ class Observation:
     duration: float = 0.0
 
     @property
-    def chars(self) -> int:
-        return len(self.context)
+    def tokens(self) -> int:
+        """Report the local token count for the planner's observations."""
+        return token_count(self.context)
 
 
 @dataclass
@@ -155,10 +157,17 @@ def _user_ref(obj: Any, bot_user: Any = None) -> str:
     return f"{_discord_display_name(obj)}({uid})"
 
 
-# Planner channel/DM lines used to keep only 260 chars, which ate bot
-# embeds, buttons, and attachment names. 500 still fits the activity
-# budget and leaves the rich payload readable.
-_ACTIVITY_CONTENT_CHARS = 500
+# The planner sees shortened excerpts. Storage and Discord use their own limits.
+_ACTIVITY_CONTENT_TOKENS = 192
+_EVENT_CONTENT_TOKENS = 96
+_MEMORY_LINE_TOKENS = 192
+_QUOTE_TOKENS = 32
+_ACTION_SUMMARY_TOKENS = 64
+_ACTION_ERROR_TOKENS = 128
+_TOOL_DESCRIPTION_TOKENS = 64
+_PREVIOUS_FAILURE_TOKENS = 320
+_TRUNCATED = "\n... [truncated]"
+_OLDER_TRUNCATED = "[older context truncated] ...\n"
 
 
 def _visible_message_content(
@@ -187,7 +196,7 @@ def _reply_relation_bit(msg: dict) -> str | None:
     if reply_id:
         reply_label += f"({reply_id})"
     bit = f'replying to="{reply_label}"'
-    quoted = " ".join(str(msg.get("reply_to_content") or "").split())[:80]
+    quoted = token_prefix(" ".join(str(msg.get("reply_to_content") or "").split()), _QUOTE_TOKENS, marker="…")
     if quoted:
         quoted = quoted.replace('"', "'")
         bit += f', quote="{quoted}"'
@@ -223,7 +232,7 @@ def _message_relation_tags(
     if not own and reply is not None and hasattr(reply, "author"):
         ref = _user_ref(reply.author, bot_user)
         reply_content = strip_footer(str(getattr(reply, "content", "") or ""), self_authored=bool(bot_user and str(reply.author.id) == str(bot_user.id)))
-        quoted = " ".join(reply_content.split())[:80]
+        quoted = token_prefix(" ".join(reply_content.split()), _QUOTE_TOKENS, marker="…")
         if quoted:
             quoted = quoted.replace('"', "'")
             tags.append(f'replying_to={ref} "{quoted}"')
@@ -261,8 +270,9 @@ def _format_memory_context_line(msg: dict, *, bot_user: Any = None, now=None) ->
         getattr(bot_user, "display_name", None) or getattr(bot_user, "name", "") or ""
     )
 
+    body = token_prefix(str(msg.get("content", "")), _MEMORY_LINE_TOKENS, marker="…")
     if msg.get("is_tool"):
-        return f"{prefix}[Tool] {str(msg.get('content', ''))[:600]}"
+        return f"{prefix}[Tool] {body}"
 
     if (bot_id and author_id == bot_id) or (
         not author_id and bot_name and author == bot_name
@@ -270,7 +280,7 @@ def _format_memory_context_line(msg: dict, *, bot_user: Any = None, now=None) ->
         # Planner memory: own lines carry no notes. Root, 1 November 2026:
         # autonomous mode is almost never used, so this stays minimal.
         label = f"You/Dame Curie({author_id})" if author_id else "You/Dame Curie"
-        return f"{prefix}{label}: {str(msg.get('content', ''))[:600]}"
+        return f"{prefix}{label}: {body}"
     else:
         label = f"{author}({author_id})" if author_id else author
         if msg.get("author_is_bot"):
@@ -290,7 +300,7 @@ def _format_memory_context_line(msg: dict, *, bot_user: Any = None, now=None) ->
     if mention_bits:
         relation_bits.append('mentions="' + ", ".join(mention_bits) + '"')
     relation = " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
-    return f"{prefix}{label}{relation}: {str(msg.get('content', ''))[:600]}"
+    return f"{prefix}{label}{relation}: {body}"
 
 
 def _classify_conversation(
@@ -567,12 +577,12 @@ AUTONOMY_VALID_KINDS = frozenset(
 MAX_ACTIONS_PER_TICK = 3  # reduced from 5 - prevents spam bursts
 # Tool-loop: after a run_tool returns output, autonomy gets to look at that
 # output and decide a follow-up in the SAME tick, instead of waiting for the
-# next tick (minutes later) to see a 180-char summary. Bounded hard - each
+# next tick (minutes later) to see a short summary. Bounded hard - each
 # round is a real LLM call and every action still runs the normal validation
 # and post-gating.
 MAX_TOOL_LOOP_ROUNDS = 3  # continuation rounds after the initial plan
 MAX_TOOL_LOOP_ACTIONS = 6  # total executed actions per tick, all rounds
-TOOL_OUTPUT_FEEDBACK_CHARS = 1500  # per-tool output shown back to the planner
+TOOL_OUTPUT_FEEDBACK_TOKENS = 512
 MAX_CONTENT_CHARS = 1900
 LOG_RING_SIZE = 200
 
@@ -589,21 +599,19 @@ AUTONOMY_POST_TOOLS = frozenset(
     }
 )
 
-# Per-section context budgets. Channel activity used to be 2800 chars and
-# a global last-40-lines slice, so later rooms vanished. Keep rooms intact
-# and give the planner enough space to actually see them.
-CTX_BUDGET_GOALS = 800
-CTX_BUDGET_RECENT_EVENTS = 2000
-CTX_BUDGET_CHANNEL_ACTIVITY = 24000
-CTX_BUDGET_CHANNEL_MEMORY = 4000
-CTX_BUDGET_RECENT_ACTIONS = 1200
-CTX_BUDGET_DM_HISTORY = 12000
-CTX_BUDGET_LTM = 800
+# Each section gets its own token budget. Activity cannot crowd out earlier memory.
+CTX_BUDGET_GOALS = 4_096
+_GOAL_PREVIEW_TOKENS = 256
+CTX_BUDGET_RECENT_EVENTS = 640
+CTX_BUDGET_CHANNEL_ACTIVITY = 8192
+CTX_BUDGET_CHANNEL_MEMORY = 8192
+CTX_BUDGET_RECENT_ACTIONS = 512
+CTX_BUDGET_DM_HISTORY = 4096
+CTX_BUDGET_LTM = 256
 RECENT_LTM_LIMIT = 40
-CTX_BUDGET_SHARED = 600
-CTX_BUDGET_CHANNELS_MAP = 1600  # bumped from 800 - enriched with topic/recency
-CTX_BUDGET_INBOX = 500
-CTX_BUDGET_TYPING = 800
+CTX_BUDGET_SHARED = 256
+CTX_BUDGET_CHANNELS_MAP = 512
+CTX_BUDGET_TYPING = 256
 
 # Per-DM history read budget. gather_context as a whole is bounded at
 # AUTONOMY_OBSERVE_TIMEOUT; this keeps one unresponsive DM from eating it.
@@ -651,17 +659,6 @@ AUTONOMY_DISABLED_TOOLS = (
 # _atomic_json_write_sync imported from utils.py
 
 
-def _truncate_keep_tail(text: str, budget: int) -> str:
-    """Keep newest lines when context gets too fat. Front truncation betrayed us."""
-    budget = max(0, _safe_int(budget, 0))
-    if len(text) <= budget:
-        return text
-    prefix = "[older context truncated] ...\n"
-    if budget <= len(prefix):
-        return text[-budget:]
-    return prefix + text[-max(0, budget - len(prefix)) :]
-
-
 # _coerce_utc_datetime, _discord_display_name, _discord_id imported from utils.py.
 # The utils imports are aliased to *_shared to avoid clashing with bot.py's
 # local copies; rebind them to the bare names the helper functions below use.
@@ -707,9 +704,10 @@ def _action_feedback_line(entry: dict, *, now: datetime | None = None) -> str:
     result = str(entry.get("result") or "?")
     if entry.get("error"):
         # Root, 13 December 2026: the next tick sees why an action failed.
-        result += f" ({' '.join(redact_sensitive_text(str(entry['error'])).split())[:300]})"
+        error = " ".join(redact_sensitive_text(str(entry["error"])).split())
+        result += f" ({token_prefix(error, _ACTION_ERROR_TOKENS, marker='…')})"
     target = str(entry.get("target") or "")
-    summary = str(entry.get("content_summary") or "").replace("\n", " ")[:180]
+    summary = token_prefix(str(entry.get("content_summary") or "").replace("\n", " "), _ACTION_SUMMARY_TOKENS, marker="…")
     if kind == "do_nothing":
         # Do not feed old do_nothing prose back into the model. It loves to quote
         # stale "5 minutes ago" guesses like they're fresh facts. Ask me how I know.
@@ -1089,7 +1087,7 @@ class AutonomyEngine:
                     if str(ch.id) in (self.bot._auto_channels or set()):
                         tags.append("auto")
                     topic = getattr(ch, "topic", None) or ""
-                    topic_snippet = topic[:80].replace("\n", " ") if topic else ""
+                    topic_snippet = token_prefix(topic.replace("\n", " "), _QUOTE_TOKENS, marker="…") if topic else ""
                     # Recency from the channel's cached last_message_id, which
                     # the gateway already delivered in GUILD_CREATE. This used
                     # to be `history(limit=1)` - one REST round-trip per text
@@ -1159,7 +1157,7 @@ class AutonomyEngine:
         """Messages to read per DM. Each 100 costs one REST round-trip.
 
         Default 40 rather than the old hardcoded 1500: the rendered DM section
-        is capped at CTX_BUDGET_DM_HISTORY chars anyway, so extra pages per DM
+        is capped at CTX_BUDGET_DM_HISTORY tokens, so extra pages per DM
         were fetched and then thrown away by truncation.
         """
         raw = (getattr(self.bot, "_control", None) or {}).get(
@@ -1476,7 +1474,7 @@ class AutonomyEngine:
                         "duration": duration,
                         "stages": {
                             "observe": {
-                                "chars": observation.chars,
+                                "tokens": observation.tokens,
                                 "duration": round(observation.duration, 2),
                             },
                             **stages,
@@ -1716,8 +1714,7 @@ class AutonomyEngine:
     async def gather_context(self) -> str:
         """Collect everything Dame Curie currently knows. Sections ordered by
         decision-relevance: most actionable info first, so it survives budget
-        truncation. Each section has its own char budget instead of the old
-        global truncation that ate channel activity first."""
+        truncation. Each section has its own token budget."""
 
         sections = []
         ctx_index = AutonomyContextIndex()
@@ -1776,13 +1773,9 @@ class AutonomyEngine:
                     stale_tag = ""
                     if age is not None and age >= stale_days:
                         stale_count += 1
-                        stale_tag = (
-                            f" [STALE: {age:.0f}d untouched - retire with "
-                            f"complete_goal or act to refresh]"
-                        )
+                        stale_tag = f" [STALE: {age:.0f}d untouched]"
                     goal_lines.append(
-                        f"- [{g['id']}] {g.get('description', '')} "
-                        f"(last acted: {g.get('last_acted_on', 'never')}){stale_tag}"
+                        f"- [{g['id']}] last acted: {g.get('last_acted_on') or 'never'}{stale_tag}"
                     )
                 if stale_count:
                     goal_lines.append(
@@ -1790,15 +1783,16 @@ class AutonomyEngine:
                         f"complete_goal to retire, or act on one to refresh.)"
                     )
                 sections.append(
-                    _truncate(
-                        "=== ACTIVE GOALS ===\n" + "\n".join(goal_lines),
+                    token_prefix(
+                        "=== GOAL ACTIVITY AT OBSERVATION ===\n" + "\n".join(goal_lines),
                         CTX_BUDGET_GOALS,
+                        marker=_TRUNCATED,
                     )
                 )
             else:
-                sections.append("=== ACTIVE GOALS ===\n(no active goals)")
+                sections.append("=== GOAL ACTIVITY AT OBSERVATION ===\n(no active goals)")
         except Exception as e:
-            sections.append(f"=== ACTIVE GOALS ===\n(error: {e})")
+            sections.append(f"=== GOAL ACTIVITY AT OBSERVATION ===\n(error: {e})")
 
         # 3. Recent REM events (what just happened in the server?)
         events = []
@@ -1809,7 +1803,9 @@ class AutonomyEngine:
             if events:
                 ev_lines = []
                 for ev in events[-30:]:
-                    content = str(ev.get("content", "")).replace("\n", " ")[:260]
+                    content = token_prefix(
+                        str(ev.get("content", "")).replace("\n", " "), _EVENT_CONTENT_TOKENS, marker="…"
+                    )
                     ts = ev.get("ts", "")
                     when = "?"
                     if ts:
@@ -1848,9 +1844,9 @@ class AutonomyEngine:
                             if ev.get("reply_to_self")
                             else f"{reply_name}({reply_id})"
                         )
-                        quoted = " ".join(
-                            str(ev.get("reply_to_content") or "").split()
-                        )[:80]
+                        quoted = token_prefix(
+                            " ".join(str(ev.get("reply_to_content") or "").split()), _QUOTE_TOKENS, marker="…"
+                        )
                         if quoted:
                             quoted = quoted.replace('"', "'")
                             tags.append(f'replying_to={reply_ref} "{quoted}"')
@@ -1888,10 +1884,11 @@ class AutonomyEngine:
                         f'time={when} {ch_label} speaker={uname}({uid}, {speaker_kind}) {tag_text} content="{content}"'
                     )
                 sections.append(
-                    _truncate(
+                    token_prefix(
                         "=== RECENT CONVERSATIONS (since last check) ===\n"
                         + "\n".join(ev_lines),
                         CTX_BUDGET_RECENT_EVENTS,
+                        marker=_TRUNCATED,
                     )
                 )
             else:
@@ -1953,7 +1950,8 @@ class AutonomyEngine:
                     )
                     content = _visible_message_content(
                         m, clean_message_content(self.bot, m), known_users=_ku
-                    )[:_ACTIVITY_CONTENT_CHARS]
+                    )
+                    content = token_prefix(content, _ACTIVITY_CONTENT_TOKENS, marker="…")
                     if not content:
                         continue
                     age = _context_time(getattr(m, "created_at", None))
@@ -2002,9 +2000,10 @@ class AutonomyEngine:
                     + " - you are still in those rooms\n"
                 )
             sections.append(
-                _truncate(
+                token_prefix(
                     header + "\n\n".join(room_blocks),
                     CTX_BUDGET_CHANNEL_ACTIVITY,
+                    marker=_TRUNCATED,
                 )
             )
         else:
@@ -2017,10 +2016,11 @@ class AutonomyEngine:
         yt_context = await self._gather_youtube_context(ch_lines)
         if yt_context:
             sections.append(
-                _truncate(
+                token_prefix(
                     "=== YOUTUBE CONTEXT (auto-fetched for links above) ===\n"
                     + yt_context,
                     CTX_BUDGET_CHANNEL_ACTIVITY,
+                    marker=_TRUNCATED,
                 )
             )
 
@@ -2029,52 +2029,26 @@ class AutonomyEngine:
         # intern who skimmed the logs but missed the actual relationship history.
         try:
             memory = cast(Any, getattr(self.bot, "memory", None))
-            mem_lines = []
+            mem_blocks = []
             memory_now = datetime.now(timezone.utc)
-            memory_budget = max(
-                1000,
-                min(
-                    int(
-                        (getattr(self.bot, "_control", None) or {}).get(
-                            "memory_context_budget", CTX_BUDGET_CHANNEL_MEMORY
-                        )
-                        or CTX_BUDGET_CHANNEL_MEMORY
-                    ),
-                    20000,
-                ),
-            )
+            control = getattr(self.bot, "_control", None) or {}
+            memory_budget = min(memory_tokens(control), CTX_BUDGET_CHANNEL_MEMORY)
+            header = "=== RECENT CONTEXT MEMORY (same continuity normal Dame Curie sees; background only) ===\n"
+            remaining = memory_budget - token_count(header + _OLDER_TRUNCATED)
+            cut = False
             if memory and hasattr(memory, "get_channel_memory"):
-                for cid in reversed(channel_ids_to_check):
+                history_count = max(1, min(int(control.get("memory_history_messages", 40) or 40), 100))
+                tool_limit = max(0, min(int(control.get("tool_history_messages", 3) or 0), 20))
+                # Read important rooms first. A cut must keep the speaker and the room together.
+                for cid in channel_ids_to_check:
                     if not self._channel_allowed(cid):
                         continue
                     rows = await memory.get_channel_memory(cid)
                     if not rows:
                         continue
                     ch_label = (await self._register_conversation(ctx_index, cid))[1]
-                    history_count = max(
-                        1,
-                        min(
-                            int(
-                                (getattr(self.bot, "_control", None) or {}).get(
-                                    "memory_history_messages", 40
-                                )
-                                or 40
-                            ),
-                            100,
-                        ),
-                    )
-                    tool_limit = max(
-                        0,
-                        min(
-                            int(
-                                (getattr(self.bot, "_control", None) or {}).get(
-                                    "tool_history_messages", 3
-                                )
-                                or 0
-                            ),
-                            20,
-                        ),
-                    )
+                    heading = f"# {ch_label}\n"
+                    remaining -= token_count(heading)
                     recent_rows = rows[-history_count:]
                     recent_ids = {id(row) for row in recent_rows}
                     tool_rows = (
@@ -2090,28 +2064,27 @@ class AutonomyEngine:
                     )
                     channel_rows = tool_rows + list(recent_rows)
                     channel_lines = []
-                    used = 0
                     for msg in reversed(channel_rows):
                         if not isinstance(msg, dict):
                             continue
                         line = _format_memory_context_line(
                             msg, bot_user=self.bot.user, now=memory_now
                         )
-                        if channel_lines and used + len(line) > memory_budget:
+                        cost = token_count(line + "\n")
+                        if cost > remaining:
+                            cut = True
+                            if not mem_blocks and not channel_lines and remaining > 0:
+                                channel_lines.append(token_prefix(line, remaining, marker="…"))
                             break
                         channel_lines.append(line)
-                        used += len(line)
+                        remaining -= cost
                     if channel_lines:
-                        mem_lines.append(f"# {ch_label}")
-                        mem_lines.extend(reversed(channel_lines))
-            if mem_lines:
-                sections.append(
-                    _truncate_keep_tail(
-                        "=== RECENT CONTEXT MEMORY (same continuity normal Dame Curie sees; background only) ===\n"
-                        + "\n".join(mem_lines),
-                        memory_budget,
-                    )
-                )
+                        mem_blocks.append(heading + "\n".join(reversed(channel_lines)))
+                    if cut:
+                        break
+            if mem_blocks or cut:
+                body = header + (_OLDER_TRUNCATED if cut else "") + "\n".join(reversed(mem_blocks))
+                sections.append(token_prefix(body, memory_budget, marker=_TRUNCATED))
         except Exception as e:
             sections.append(f"=== RECENT CONTEXT MEMORY ===\n(error: {e})")
 
@@ -2130,7 +2103,11 @@ class AutonomyEngine:
                 # Root, 13 December 2026: the next tick sees why the last one failed.
                 sections.append(
                     "=== YOUR PREVIOUS TICK FAILED ===\n"
-                    + " ".join(redact_sensitive_text(str(last_error)).split())[:1000]
+                    + token_prefix(
+                        " ".join(redact_sensitive_text(str(last_error)).split()),
+                        _PREVIOUS_FAILURE_TOKENS,
+                        marker=_TRUNCATED,
+                    )
                 )
         except Exception as e:
             cause = describe_failure(e)
@@ -2156,7 +2133,11 @@ class AutonomyEngine:
             header = "=== YOUR RECENT ACTIONS ===\n"
             sections.append(
                 header
-                + _truncate_keep_tail("\n\n".join(action_feedback), CTX_BUDGET_RECENT_ACTIONS - len(header))
+                + token_suffix(
+                    "\n\n".join(action_feedback),
+                    CTX_BUDGET_RECENT_ACTIONS - token_count(header),
+                    marker=_OLDER_TRUNCATED,
+                )
             )
 
         # 6. Engagement tracking (did anyone react to or reply to your posts?)
@@ -2297,7 +2278,8 @@ class AutonomyEngine:
                     )
                     content = _visible_message_content(
                         m, clean_message_content(self.bot, m), known_users=_ku
-                    )[:_ACTIVITY_CONTENT_CHARS]
+                    )
+                    content = token_prefix(content, _ACTIVITY_CONTENT_TOKENS, marker="…")
                     if not content:
                         continue
                     age = _context_time(getattr(m, "created_at", None))
@@ -2328,11 +2310,12 @@ class AutonomyEngine:
                 continue
         if dm_blocks:
             sections.append(
-                _truncate(
+                token_prefix(
                     "=== DIRECT MESSAGES & GROUP DMS (private rooms - NOT in "
                     "AVAILABLE CHANNELS; never target one with a plain "
                     "channel number) ===\n" + "\n\n".join(dm_blocks[-1500:]),
                     CTX_BUDGET_DM_HISTORY,
+                    marker=_TRUNCATED,
                 )
             )
         else:
@@ -2349,9 +2332,10 @@ class AutonomyEngine:
             if ltm:
                 ltm_text = "\n".join(str(m) for m in reversed(ltm))
                 sections.append(
-                    _truncate(
+                    token_prefix(
                         f"=== LONG-TERM MEMORY (includes recent AI/tech intel facts; newest first) ===\n{ltm_text}",
                         CTX_BUDGET_LTM,
+                        marker=_TRUNCATED,
                     )
                 )
         except Exception as e:
@@ -2363,10 +2347,11 @@ class AutonomyEngine:
             # Intentionally limit to reduce "everything is a channel post" bias.
             # Autonomy should also do research, memory updates, goals, DMs, reacts etc.
             sections.append(
-                _truncate(
+                token_prefix(
                     "=== AVAILABLE CHANNELS (server text channels - the ONLY rooms a plain number targets; use the number as target_channel_id; only post when you have a real reason; prefer research/update_memory for knowledge goals) ===\n"
                     + "\n".join(available_channel_lines[:18]),
                     CTX_BUDGET_CHANNELS_MAP,
+                    marker=_TRUNCATED,
                 )
             )
 
@@ -2392,9 +2377,10 @@ class AutonomyEngine:
                     for c in shared[:20]
                 ]
                 sections.append(
-                    _truncate(
+                    token_prefix(
                         "=== SHARED CONTEXT ===\n" + "\n".join(ctx_lines),
                         CTX_BUDGET_SHARED,
+                        marker=_TRUNCATED,
                     )
                 )
         except Exception as e:
@@ -2457,9 +2443,10 @@ class AutonomyEngine:
             if typing_lines:
                 sections.insert(
                     floor_slot + 1,
-                    _truncate(
+                    token_prefix(
                         "=== PEOPLE TYPING ===\n" + "\n".join(typing_lines),
                         CTX_BUDGET_TYPING,
+                        marker=_TRUNCATED,
                     ),
                 )
         except Exception as e:
@@ -2476,7 +2463,7 @@ class AutonomyEngine:
             if store is not None:
                 inbox_text = store.render_planner(await store.load_items())
                 if inbox_text:
-                    sections.append(_truncate(inbox_text, CTX_BUDGET_INBOX))
+                    sections.append(inbox_text)
         except Exception as e:
             logger.debug("Autonomy inbox context failed: %s", e)
 
@@ -2540,14 +2527,10 @@ class AutonomyEngine:
                 )
                 result = await yt_tool.execute(syn, url=url)
                 if result:
-                    # Strip frame image blobs - autonomy is text-only planning.
-                    result = re.sub(
-                        r"__IMAGE_B64__.*?__END_IMAGE_B64__",
-                        "[frame available]",
-                        result,
-                        flags=re.DOTALL,
-                    )
-                    blocks.append(f"URL {url}:\n{result[:1500]}")
+                    result = TOOL_IMAGE.sub("[frame available]", result)
+                    result = TOOL_AUDIO.sub("[audio omitted from text plan]", result)
+                    preview = token_prefix(result, TOOL_OUTPUT_FEEDBACK_TOKENS, marker=_TRUNCATED)
+                    blocks.append(f"URL {url}:\n{preview}")
             except Exception as e:
                 logger.warning(f"Autonomy youtube auto-invoke failed for {url}: {e}")
         return "\n\n".join(blocks)
@@ -2602,7 +2585,8 @@ class AutonomyEngine:
                                         ),
                                         {},
                                     ),
-                                )[:160]
+                                )
+                                content = token_prefix(content, _ACTION_SUMMARY_TOKENS, marker="…")
                                 reply_snippets.append(
                                     f"{author}({reply.author.id}): {content or '[media/reaction-only]'}"
                                 )
@@ -2744,7 +2728,8 @@ class AutonomyEngine:
                     continue
                 lines.append(f"- {tool} returned:\n{out}")
             elif r.get("result") == "error":
-                lines.append(f"- {tool} FAILED: {redact_sensitive_text(str(r.get('error') or ''))[:300]}")
+                error = redact_sensitive_text(str(r.get("error") or ""))
+                lines.append(f"- {tool} FAILED: {token_prefix(error, _ACTION_ERROR_TOKENS, marker='…')}")
         if not lines:
             return ""
         return (
@@ -2858,7 +2843,7 @@ class AutonomyEngine:
 
         Autonomy used to be strictly one-shot per tick: it could fire
         search_messages but never see the results until the next tick, where
-        they arrived as a 180-char summary line. Now a run_tool that returns
+        they arrived as a short summary line. Now a run_tool that returns
         output is fed straight back for a follow-up decision, bounded by
         MAX_TOOL_LOOP_ROUNDS rounds and MAX_TOOL_LOOP_ACTIONS total actions.
 
@@ -2982,28 +2967,21 @@ class AutonomyEngine:
                 desc = " ".join(str(tool.get_description() or "").split())
             except Exception:
                 desc = ""
-            if len(desc) > 160:
-                cut = desc[:157]
-                desc = (cut.rsplit(" ", 1)[0] if " " in cut else cut) + "…"
+            desc = token_prefix(desc, _TOOL_DESCRIPTION_TOKENS, marker="…")
             tool_desc_lines.append(f"- {name}: {desc or '(no description)'}")
         tool_descriptions = (
             "\n".join(tool_desc_lines) if tool_desc_lines else "(no tools available)"
         )
 
-        # goals text
-        try:
-            goals = await self.store.load_goals()
-            active_goals = [g for g in goals if g.get("active")]
-            goals_text = (
-                "\n".join(
-                    f"- [{g['id']}] (last acted: {g.get('last_acted_on') or 'never'}) {g.get('description', '')}"
-                    for g in active_goals
-                )
-                if active_goals
-                else "(no active goals)"
+        # Recheck the active set on each planner round. A long description cannot hide a later goal.
+        active_goals = [g for g in await self.store.load_goals() if g.get("active")]
+        goals_text = "(no active goals)"
+        if active_goals:
+            line_limit = min(_GOAL_PREVIEW_TOKENS, CTX_BUDGET_GOALS // len(active_goals) - token_count("\n"))
+            goals_text = "\n".join(
+                token_prefix(f"- [{g['id']}] {g.get('description', '')}", line_limit, marker=_TRUNCATED)
+                for g in active_goals
             )
-        except Exception:
-            goals_text = "(error loading goals)"
 
         # Pull the real personality so autonomy posts sound like the same bot
         base_personality = str(
@@ -4225,6 +4203,9 @@ class AutonomyEngine:
             else:
                 tool_result = await tool.execute(syn_msg, **exec_kwargs)
             text = str(tool_result) if tool_result is not None else ""
+            # This planner receives text only. Keep the text on both sides of each media payload.
+            text = TOOL_IMAGE.sub("[image omitted from text plan]", text)
+            text = TOOL_AUDIO.sub("[audio omitted from text plan]", text)
             # Many tools (especially permission/admin guards) return "Error: ..." strings
             # instead of raising. Treat those as failures for accurate autonomy auditing.
             marked_failure = hasattr(tool_result, "incident_id")
@@ -4234,7 +4215,7 @@ class AutonomyEngine:
                 result["result"] = "error"
                 result["error"] = text[:1000]
                 if marked_failure:
-                    result["tool_output"] = text[:TOOL_OUTPUT_FEEDBACK_CHARS]
+                    result["tool_output"] = token_prefix(text, TOOL_OUTPUT_FEEDBACK_TOKENS, marker=_TRUNCATED)
             else:
                 result["result"] = "success"
                 if tool_name in AUTONOMY_POST_TOOLS:
@@ -4246,7 +4227,7 @@ class AutonomyEngine:
                 # to 300 for logs//next-tick feedback, which is too little for
                 # the model to actually act on a search/fetch result.
                 if text:
-                    result["tool_output"] = text[:TOOL_OUTPUT_FEEDBACK_CHARS]
+                    result["tool_output"] = token_prefix(text, TOOL_OUTPUT_FEEDBACK_TOKENS, marker=_TRUNCATED)
         except Exception as e:
             self._capture_action_failure(action, failure_context, "Autonomy tool execution failed", e)
             result["result"] = "error"

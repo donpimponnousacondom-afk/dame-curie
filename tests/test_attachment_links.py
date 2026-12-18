@@ -179,7 +179,7 @@ def test_the_paste_of_1_december_fits_the_live_prompt_budget():
         {"role": "system", "content": "## Tool contract\n" + "t" * 25_000},
         {"role": "user", "content": live_input},
     ]
-    budget_bot = SimpleNamespace(_control={"prompt_context_budget": 96_000})
+    budget_bot = SimpleNamespace(_control={"prompt_context_tokens": 96_000})
     assert DameCurieBot._apply_prompt_budget(budget_bot, messages) == messages
     assert "zombie" not in live_input
 

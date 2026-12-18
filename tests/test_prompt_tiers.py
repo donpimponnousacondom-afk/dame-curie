@@ -3,7 +3,7 @@
 Two things are pinned here. First, that what the bot knows about a person
 reaches the prompt at all, phrased so the model treats it as background about
 *them* rather than as something they just said. Second, that every lookup tier
-is bounded in characters - the reason for the budget is that the transcript is
+is bounded in tokens - the reason for the budget is that the transcript is
 assembled last, in the middle of the message list where the whole-prompt trim
 cannot reach it, so an unbounded lookup tier is paid for by the running
 conversation.
@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from bot import DameCurieBot, ToolCircuitBreaker
+from context_tokens import token_count
 from error_reporting import FailureNotices
 
 
@@ -59,7 +60,7 @@ class _Memory(PromptRows):
         if budget is not None:
             kept, used = [], 0
             for fact in facts:
-                cost = len(fact["content"])
+                cost = token_count(fact["content"])
                 if kept and used + cost > budget:
                     break
                 kept.append(fact)
@@ -77,7 +78,7 @@ def _bot(memory, control=None):
         "emoji_context_enabled": False,
         "long_term_memory_enabled": False,
         "entity_memory_enabled": True,
-        "memory_context_budget": 30000,
+        "memory_context_tokens": 30000,
         "memory_history_messages": 20,
         "music_context_enabled": False,
         "tools_enabled": False,
@@ -126,7 +127,7 @@ def _message():
 
 
 # With the short-turn gate on (short_turn_skip_enabled), a turn under
-# short_turn_max_chars that does not address the bot skips the lookup tiers.
+# short_turn_max_tokens that does not address the bot skips the lookup tiers.
 # The tests below use a long turn, so they hold with the gate on or off.
 LONG_TURN = (
     "hey curie, do you remember what we agreed about the deploy schedule "
@@ -201,7 +202,7 @@ def test_recall_includes_a_correction_evicted_by_the_transcript_limit() -> None:
         "content": "The pickup moved to Friday.", "timestamp": "2026-11-01T10:00:00+00:00",
     }
     memory.get_channel_memory = AsyncMock(return_value=[
-        correction, {"message_id": "last", "author": "bob", "author_id": "222", "content": "x" * 1400},
+        correction, {"message_id": "last", "author": "bob", "author_id": "222", "content": "123" * 1400},
     ])
 
     async def lookup(
@@ -213,7 +214,7 @@ def test_recall_includes_a_correction_evicted_by_the_transcript_limit() -> None:
         return [{**correction, "id": "update", "similarity": 0.96}]
 
     memory.rag_search = AsyncMock(side_effect=lookup)
-    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_context_budget": 1000})
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_context_tokens": 1000})
     bot.config = SimpleNamespace()
     prompt = _prompt(bot, "What day is pickup?")
     assert memory.rag_search.await_args_list[-1].kwargs["exclude_ids"] == {"last", "789"}
@@ -225,13 +226,13 @@ def test_recall_excludes_only_the_visible_rows_in_a_small_prompt() -> None:
     """The entire prompt can fill up before the transcript reaches its own cap."""
     memory = _Memory()
     rows = [
-        {"message_id": str(i), "author": "bob", "author_id": "222", "content": f"entry {i:02} " + "x" * 2300}
+        {"message_id": str(i), "author": "bob", "author_id": "222", "content": f"entry {i:02} " + "123" * 2300}
         for i in range(20)
     ]
     memory.get_channel_memory = AsyncMock(return_value=rows)
     memory.rag_search = AsyncMock(return_value=[])
     bot = _bot(memory, {
-        "long_term_memory_enabled": True, "prompt_context_budget": 32000, "memory_context_budget": 96000,
+        "long_term_memory_enabled": True, "prompt_context_tokens": 8192, "memory_context_tokens": 96000,
     })
     bot.config = SimpleNamespace()
     prompt = _prompt(bot, "What happened?")
@@ -449,16 +450,16 @@ def test_tight_exchange_budget_keeps_the_requested_speaker(monkeypatch: pytest.M
     memory = _Memory()
     memory.get_channel_memory = AsyncMock(return_value=[
         {"message_id": "71", "author_id": "456", "content": "Old question"},
-        {"message_id": "72", "author_id": "321", "author": "Hazel", "content": "The answer is green. " + "x" * 800,
+        {"message_id": "72", "author_id": "321", "author": "Hazel", "content": "The answer is green. " + "123" * 200,
          "reply_to_message_id": "71", "timestamp": "2026-10-12T09:30:00+00:00"},
         {"message_id": "73", "author_id": "222", "content": "new topic"},
     ])
-    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 185})
+    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 96})
     monkeypatch.setattr(DameCurieBot, "_context_budget_plan", lambda *args: plan)
     bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1, "entity_memory_enabled": False})
     prompt = _prompt(bot, "What did Hazel say?")
     assert "Hazel(321)" in prompt and "The answer is green." in prompt and " local" in prompt
-    assert "Old question" not in prompt and plan.tiers["ltm"].used <= 185
+    assert "Old question" not in prompt and plan.tiers["ltm"].used <= 96
 
 
 @pytest.mark.parametrize("mention", [False, True])
@@ -466,7 +467,7 @@ def test_a_matching_name_leaves_space_for_the_actual_topic(mention: bool) -> Non
     """A name that is also a common word must not occupy the whole recall budget."""
     memory = _Memory()
     rows = [
-        {"message_id": str(i), "author_id": "321", "author": "Sky", "content": f"old post {i} " + "x" * 290,
+        {"message_id": str(i), "author_id": "321", "author": "Sky", "content": f"old post {i} " + "123" * 210,
          "reply_to_message_id": str(i - 1)} for i in range(50, 55)
     ]
     memory.get_channel_memory = AsyncMock(return_value=[
@@ -554,16 +555,16 @@ def test_no_gap_inside_a_shortened_exchange(monkeypatch: pytest.MonkeyPatch) -> 
     memory = _Memory()
     memory.get_channel_memory = AsyncMock(return_value=[
         {"message_id": "71", "author_id": "456", "content": "Old question"},
-        {"message_id": "72", "author_id": "222", "content": "Correction " + "x" * 500, "reply_to_message_id": "71"},
+        {"message_id": "72", "author_id": "222", "content": "Correction " + "123" * 200, "reply_to_message_id": "71"},
         {"message_id": "73", "author_id": "321", "author": "Hazel", "content": "I agree.", "reply_to_message_id": "72"},
         {"message_id": "74", "author_id": "222", "content": "a new topic"},
     ])
-    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 185})
+    plan = allocate(3000, disabled={"web", "entity", "facts"}, caps={"ltm": 96})
     monkeypatch.setattr(DameCurieBot, "_context_budget_plan", lambda *args: plan)
     bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1, "entity_memory_enabled": False})
     prompt = _prompt(bot, "What did Hazel say?")
     assert "I agree." in prompt and "Old question" not in prompt
-    assert plan.tiers["ltm"].used <= 185
+    assert plan.tiers["ltm"].used <= 96
 
 
 def test_mention_recall_preserves_recent_facts_with_embeddings_off() -> None:
@@ -651,13 +652,13 @@ def test_passive_facts_are_short_unique_and_leave_space_for_older_chat() -> None
 def test_current_tools_do_not_reserve_their_budget_twice() -> None:
     """Keep enough room for the speaker's profile before the first tool call."""
     memory = _Memory(entity={"user_id": "456"}, facts=[{"content": "prefers Ada"}])
-    bot = _bot(memory, {"tools_enabled": True, "native_tool_calls": True, "prompt_context_budget": 48000})
+    bot = _bot(memory, {"tools_enabled": True, "native_tool_calls": True, "prompt_context_tokens": 48000})
     bot.tools = {"send_message": SimpleNamespace(get_description=str)}
     bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
     bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
     prompt = _prompt(bot)
     assert "## Tool contract" in prompt
-    assert "prefers Ada" in prompt and len(prompt) <= 32000
+    assert "prefers Ada" in prompt and token_count(prompt) <= 48000
 
 
 def test_warm_recall_ranks_the_live_topic_ahead_of_the_previous_one() -> None:
@@ -918,8 +919,8 @@ def test_recall_age_label_reports_an_unreadable_timestamp(when, label, gap):
 @pytest.mark.parametrize(
     ("control", "cause"),
     [
-        ({"short_turn_max_chars": "eighty"},
-         "short_turn_max_chars must be a positive integer; it is 'eighty'"),
+        ({"short_turn_max_tokens": "eighty"},
+         "short_turn_max_tokens must be a positive integer; it is 'eighty'"),
         ({"short_turn_skip_enabled": "tru"},
          "short_turn_skip_enabled must be true or false; it is 'tru'"),
         ({"short_turn_skip_enabled": "x" * 500},

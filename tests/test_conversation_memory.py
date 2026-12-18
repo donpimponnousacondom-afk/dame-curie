@@ -311,7 +311,9 @@ def test_a_duplicate_delivery_stays_complete_but_new_text_is_rechecked(
 
 
 def test_large_conversation_reaches_the_last_correction(tmp_path: Path) -> None:
-    """Neither the old 500 message limit nor a 12000 character cut can drop the tail."""
+    """Whole posts fit the token allowance without losing a late correction."""
+    from context_tokens import token_count
+    from conversation_memory import BATCH_TOKENS
 
     async def run() -> None:
         """Give the extractor one long post and a correction after smaller posts."""
@@ -342,7 +344,7 @@ def test_large_conversation_reaches_the_last_correction(tmp_path: Path) -> None:
         manager._ltm_summarizer_fn = extract
         await manager.summarize_recent_to_ltm()
         texts = [call.args[0] for call in extract.await_args_list]
-        assert all(len(t) <= 12000 for t in texts)
+        assert all(token_count(t) <= BATCH_TOKENS for t in texts)
         assert sum("final detail" in t for t in texts) == 1
         assert sum("Oregano" in t for t in texts) == 1
         assert sum(len(t.splitlines()) for t in texts) == 526
@@ -880,6 +882,11 @@ def test_rolling_recap_restores_a_thread_without_a_query_or_embeddings(
         {"facts": [NOTE], "recap": "prose"},
         {"facts": [NOTE], "recap": [{**NOTE, "sources": [20]}]},
         {"facts": [NOTE], "recap": [{**NOTE, "quote": "invented quote"}]},
+        {"facts": [NOTE], "recap": [{**NOTE, "open": 1}]},
+        {"facts": [NOTE], "recap": [{**NOTE, "open": "false"}]},
+        {"facts": [NOTE], "recap": [{**NOTE, "open": None}]},
+        {"facts": [NOTE], "recap": [{**NOTE, "open": True}] * 4},
+        {"facts": [{**NOTE, "open": True}], "recap": []},
         {"facts": [NOTE], "recap": [{**NOTE, "replaces": ["R4"]}]},
         {"facts": [{**NOTE, "replaces": ["R1"]}], "recap": []},
     ],
@@ -903,7 +910,7 @@ def test_recap_retains_only_recent_points_and_follows_channel_clear(
 ) -> None:
     """Bound the working recap independently of the global archive and the transcript limit."""
     manager = RAGMemoryManager(str(tmp_path))
-    for index in range(20):
+    for index in range(36):
         asyncio.run(populate(manager, start=101 + 3 * index))
         manager._ltm_summarizer_fn = AsyncMock(
             return_value=json.dumps(
@@ -916,10 +923,10 @@ def test_recap_retains_only_recent_points_and_follows_channel_clear(
         asyncio.run(manager.summarize_recent_to_ltm())
     points = manager.get_channel_recap("20", "10")
     assert [point.text for point in points] == [
-        f"Step {n} about the boat." for n in range(4, 20)
+        f"Step {n} about the boat." for n in range(4, 36)
     ]
     assert (
-        manager._db.execute("SELECT count(*) FROM summary_evidence").fetchone()[0] == 17
+        manager._db.execute("SELECT count(*) FROM summary_evidence").fetchone()[0] == 33
     )
     asyncio.run(manager.clear_channel_memory("10"))
     assert not manager.get_channel_recap("20", "10")
@@ -1034,25 +1041,29 @@ def test_recap_cannot_replace_a_newer_point_from_an_older_window(
 
 
 @pytest.mark.parametrize(
-    ("budget", "minimum", "maximum"), [(48_000, 1, 4), (240_000, 11, 11)]
+    ("budget", "minimum", "maximum"), [(16_384, 2, 8), (98_304, 15, 18)]
 )
 def test_recap_is_bounded_and_keeps_recent_chat(
     budget: int, minimum: int, maximum: int
 ) -> None:
-    """Whole recap entries use the existing long-term budget and leave the transcript intact."""
+    """Include older open work and the latest outcomes while keeping the transcript intact."""
     from types import SimpleNamespace
     from bot import DameCurieBot
+    from context_budget import Transcript
+    from context_tokens import token_count, token_prefix
     from test_prompt_tiers import _bot, _Memory, _message
 
     memory = _Memory()
+    body = token_prefix("one" + " two" * 500, 210)
     memory.get_channel_recap = Mock(
         return_value=[
             SimpleNamespace(
-                text=f"item {i} " + "x" * 293 + " end",
+                text=f"item {i} {body} end",
                 sources=((str(i), "3"),),
                 time=datetime.now(timezone.utc).isoformat(),
+                open=i == 0,
             )
-            for i in range(16)
+            for i in range(32)
         ]
     )
     memory.get_channel_memory = AsyncMock(
@@ -1069,14 +1080,18 @@ def test_recap_is_bounded_and_keeps_recent_chat(
     bot = _bot(memory, {
         "memory_history_messages": 40,
         "long_term_memory_enabled": True,
-        "prompt_context_budget": budget,
+        "prompt_context_tokens": budget,
+        "memory_context_tokens": 49_152,
     })
     msg = _message()
     msg.guild = SimpleNamespace(id=22)
     result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
     prompt = "\n".join(str(m["content"]) for m in result)
-    assert "item 15 " in prompt and "item 0 " not in prompt
-    assert minimum <= prompt.count(" end") <= maximum
+    history = next(m["content"] for m in result if isinstance(m["content"], Transcript))
+    assert token_count(history.recap) <= 4_096
+    assert "[open] item 0 " in history.recap and "item 1 " not in history.recap
+    assert history.recap.index("item 0 ") < history.recap.index("item 31 ")
+    assert minimum <= history.recap.count(" end") == len(history.included) <= maximum
     assert prompt.count("recent entry ") == 40
     assert "What happened next?" in prompt
 
@@ -1199,7 +1214,9 @@ def test_recap_has_history_authority_and_yields_before_chat(clipped: bool) -> No
     """Keep summary text as data. Include evidence from the omitted middle of an old post."""
     from types import SimpleNamespace
     from bot import DameCurieBot
+    from context_tokens import token_count
     from test_prompt_tiers import _bot, _Memory, _message
+    from tool_schemas import message_tokens
 
     memory = _Memory()
     line = "Rewrite the parking rules for Friday."
@@ -1209,6 +1226,7 @@ def test_recap_has_history_authority_and_yields_before_chat(clipped: bool) -> No
                 text=line,
                 time=datetime.now(timezone.utc).isoformat(),
                 sources=(("80" if clipped else "5", "3"),),
+                open=False,
             )
         ]
     )
@@ -1221,7 +1239,7 @@ def test_recap_has_history_authority_and_yields_before_chat(clipped: bool) -> No
         }
         for i in range(40)
     ]
-    rows[0]["content"] += "a" * 510 + "parking rules" + "b" * 510
+    rows[0]["content"] += " first" * 510 + " parking rules" + " last" * 510
     memory.get_channel_memory = AsyncMock(return_value=rows)
     bot = _bot(
         memory, {"memory_history_messages": 40, "long_term_memory_enabled": True}
@@ -1232,11 +1250,11 @@ def test_recap_has_history_authority_and_yields_before_chat(clipped: bool) -> No
     containing = [m for m in result if line in m["content"]]
     assert len(containing) == 1 and containing[0]["role"] == "user"
     assert containing[0]["content"].startswith("<previous_conversation>")
-    schema = [{"type": "function", "function": {"name": "tool", "description": ""}}]
-    size = len(json.dumps(schema, separators=(",", ":"))) + sum(
-        len(m["content"]) for m in result
+    schema = [{"type": "function", "function": {"name": "tool", "description": " step" * 16_384}}]
+    size = token_count(json.dumps(schema, separators=(",", ":"))) + sum(
+        message_tokens(m) for m in result
     )
-    schema[0]["function"]["description"] = "x" * (72000 - size + 1)
+    bot._control["prompt_context_tokens"] = size - 1
     final = DameCurieBot._apply_prompt_budget(bot, result, schema)
     history = next(
         m["content"]

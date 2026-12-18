@@ -53,6 +53,25 @@ def test_unknown_scope_does_not_save_or_return_a_global_note(
     )
 
 
+def test_edit_accepts_the_same_token_range_as_a_compacted_fact(admin: SimpleNamespace) -> None:
+    """An admin can correct a long fact without losing the last words."""
+    from context_tokens import token_count
+    from conversation_memory import MAX_FACT_TOKENS
+    from tool_schemas import TOOL_PARAMETERS
+
+    description = TOOL_PARAMETERS["manage_note"]["properties"]["content"]["description"]
+    assert f"{MAX_FACT_TOKENS} tokens" in description
+    body = "123" * MAX_FACT_TOKENS
+    assert token_count(body) == MAX_FACT_TOKENS
+    old = admin.memory.get_long_term_memory()[0]["id"]
+    result = change(admin, action="replace", note_id=old, content=body)
+    assert body in result and admin.memory.get_long_term_memory()[0]["content"] == body
+    before = admin.memory._db.total_changes
+    result = change(admin, action="save", content=body + "456")
+    assert result.startswith("Error") and "tokens" in result
+    assert admin.memory._db.total_changes == before
+
+
 def test_search_edit_retire_and_restart(admin: SimpleNamespace, tmp_path: Path) -> None:
     """Keep earlier evidence but serve only the current wording to future chats."""
     search = SearchNotesTool(admin)
@@ -121,7 +140,7 @@ def test_save_deduplicates_without_rewriting_existing_evidence(
         {},
         {"action": "drop"},
         {"action": "save", "content": "   "},
-        {"action": "save", "content": "x" * 321},
+        {"action": "save", "content": "123" * 129},
         {"action": "save", "content": "a", "note_id": "abc"},
         {"action": "replace", "content": "new"},
         {"action": "replace", "note_id": "abc"},

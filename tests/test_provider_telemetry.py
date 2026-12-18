@@ -50,7 +50,7 @@ def provider_for(responses, *, model="model", **kwargs):
     return provider
 
 
-def metrics_for(response, message=None, stream=True):
+def metrics_for(response, message=None, stream=True, model="model"):
     observation = OutputObservation()
     observation.observe(message or {"content": "héllo 世界"}, 11.0)
     observation.finished_s = 14.0
@@ -60,11 +60,27 @@ def metrics_for(response, message=None, stream=True):
         observation,
         provider="example.test",
         endpoint="primary",
-        model="model",
+        model=model,
         request_start=10.0,
         stream=stream,
         attempt=1,
     )
+
+
+def test_deepseek_reports_measured_usage_before_the_local_estimate() -> None:
+    """Only missing provider counts use the matching offline tokenizer."""
+    from context_tokens import token_count
+    from provider_telemetry import request_text
+
+    model = "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    payload = {"messages": [{"role": "user", "content": "hello"}]}
+    local = metrics_for({}, model=model)
+    assert local.input_source == local.output_source == "deepseek-v4.1-1214"
+    assert local.input_tokens == token_count(request_text(payload))
+    assert local.output_tokens == token_count("héllo 世界")
+    reported = metrics_for({"usage": {"prompt_tokens": 1003, "completion_tokens": 452}}, model=model)
+    assert reported.input_source == reported.output_source == "provider"
+    assert (reported.input_tokens, reported.output_tokens) == (1003, 452)
 
 
 def test_tokenizer_verifies_hash_even_when_disk_cache_disabled(monkeypatch):

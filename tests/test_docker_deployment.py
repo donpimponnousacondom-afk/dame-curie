@@ -91,6 +91,7 @@ def test_image_uses_allowlisted_source_and_locked_dependencies():
     assert "curl_cffi==0.17.1" in dependencies
     assert not any(line.startswith("discord.py==") for line in dependencies)
     assert {
+        "tokenizers==1.0.0",
         "numpy==2.5.4",
         "setuptools==84.2.1",
         "pillow==13.0.0",
@@ -124,6 +125,8 @@ def test_image_uses_allowlisted_source_and_locked_dependencies():
     assert "error_reporting.py" in allowed
     assert "operator_commands.py" in dockerfile.split()
     assert "operator_commands.py" in allowed
+    assert "context_tokens.py" in dockerfile.split()
+    assert "context_tokens.py" in allowed
     assert "provider_telemetry.py" in dockerfile.split()
     assert "provider_telemetry.py" in allowed
     assert "response_observability.py" in dockerfile.split()
@@ -134,6 +137,8 @@ def test_image_uses_allowlisted_source_and_locked_dependencies():
     assert {
         "assets/tokenizers/cl100k_base.tiktoken",
         "assets/tokenizers/LICENSE",
+        "assets/tokenizers/deepseek-v4.1-1214.json.gz",
+        "assets/tokenizers/LICENSE.deepseek",
         "assets/tokenizers/README.md",
     } <= set(allowed)
 

@@ -7,8 +7,11 @@ from typing import Any
 from discord import DMChannel, Message
 
 from context_budget import DEFAULT_PASSIVE_FACTS
+from context_tokens import TOKENIZER_NAME, memory_tokens, prompt_tokens, token_prefix
 from conversation_memory import (
     BATCH_POSTS,
+    MAX_RECAP_POINTS,
+    MAX_RECAP_TOKENS,
     SUMMARY_IDLE_SECONDS,
     SUMMARY_MAX_WAIT_MINUTES,
     SUMMARY_POLL_SECONDS,
@@ -17,11 +20,12 @@ from error_reporting import capture_incident, describe_failure
 from jobs import JOB_TURN
 from note_recall import SHARED_SCOPE_LABELS, SharedScope, note_line, note_order
 from tool_policy import tool_authorized
+from tool_schemas import TOOL_TAIL_MAX_TOKENS
 from tools import Tool
 from turn_budget import current_foreground_turn
 from utils import _safe_int
 
-NOTE_PREVIEW_CHARS = 480
+NOTE_PREVIEW_TOKENS = 256
 
 
 def watcher_status(bot: Any, channel: str, *, details: bool = False) -> str:
@@ -56,9 +60,20 @@ class ContextStatusTool(Tool):
         details = watcher_status(self.bot, str(message.channel.id), details=True)
         if self.bot._is_admin(message.author.id):
             details += "\n" + self.bot.memory.recall_cache_status()
+        control = self.bot._control
+        turn = current_foreground_turn()
+        if turn is not None and turn.context_usage is not None and not JOB_TURN.get():
+            total, schemas, rounds = turn.context_usage
+            details += (
+                f"\nLast fitted request: {total} text tokens ({TOKENIZER_NAME} estimate, excluding media and provider framing). "
+                f"Includes {schemas} for tool schemas and {rounds} for earlier tool rounds."
+            )
+        details += (
+            f"\nToken limits: {prompt_tokens(control)} base, including up to {memory_tokens(control)} for recent posts. "
+            f"Tool rounds can add {TOOL_TAIL_MAX_TOKENS}."
+        )
         if not message.guild:
             return f"Direct messages are outside server compaction. {details}"
-        control = self.bot._control
         if not control.get("long_term_memory_enabled", True):
             return f"Long-term recall is disabled here. {details}"
         if _safe_int(control.get("memory_history_messages"), 40) <= 0:
@@ -78,19 +93,10 @@ class ContextStatusTool(Tool):
             f"Between passes, changed rooms are checked about every {SUMMARY_POLL_SECONDS} seconds. "
             f"A room qualifies after {SUMMARY_IDLE_SECONDS} seconds of silence, {BATCH_POSTS} eligible posts "
             f"or {SUMMARY_MAX_WAIT_MINUTES} minutes of waiting. Retry delays still apply.",
-            f"{len(points)} eligible recap points here. Times below refer to source posts. "
+            f"{len(points)} eligible recap points here. Limit {MAX_RECAP_POINTS} points and {MAX_RECAP_TOKENS} prompt tokens. "
+            "Times below refer to source posts. "
             "The current prompt can show fewer points. Each line shows up to three source IDs.",
         ]
-        turn = current_foreground_turn()
-        if turn is not None and turn.context_usage is not None and not JOB_TURN.get():
-            total, schemas, rounds = turn.context_usage
-            lines.insert(
-                0,
-                (
-                    f"Last fitted request: {total} characters excluding media. "
-                    f"Includes {schemas} for tool schemas and {rounds} for earlier tool rounds."
-                ),
-            )
         for point in points:
             stamp = (
                 datetime.fromisoformat(point.time)
@@ -98,8 +104,9 @@ class ContextStatusTool(Tool):
                 .isoformat(timespec="seconds")
             )
             ids = ", ".join(mid for mid, _ in point.sources[-3:])
+            state = " [open]" if point.open else ""
             lines.append(
-                f"{stamp} ({len(point.sources)} sources, latest IDs {ids}) {point.text}"
+                f"{stamp} ({len(point.sources)} sources, latest IDs {ids}){state} {point.text}"
             )
         return "\n".join(lines)
 
@@ -248,8 +255,7 @@ class SearchNotesTool(Tool):
                 text = "[global] " + text
             if hit["downvotes"]:
                 text = "[downvoted] " + text
-            if len(text) > NOTE_PREVIEW_CHARS:
-                text = text[:NOTE_PREVIEW_CHARS] + " [shortened]"
+            text = token_prefix(text, NOTE_PREVIEW_TOKENS, " [shortened]")
             label = f"note_id={hit['id']} " if editable else ""
             lines.append("- " + label + text)
         if offset + cap < len(hits):
