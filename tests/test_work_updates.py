@@ -748,7 +748,8 @@ def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot)
     tools = work_bot._build_openai_tools(message=request)
     system = work_bot._tool_system_prompt(message=request)
     assert "start with search_transcript" in system
-    assert "Set author to the speaker's name or ID" in system
+    assert "Set author to the speaker's ID when known" in system
+    assert "Check the ID before quoting an ambiguous name." in system
     assert "Quote only the speaker's own words" in system
     assert "Your earlier replies" in system
     assert "Use search_messages for live Discord" in system

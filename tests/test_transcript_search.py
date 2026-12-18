@@ -102,6 +102,18 @@ def test_self_paraphrases_stay_distinct_from_a_speakers_own_words(archive: Archi
     assert "the green mug." in speaker and "a green mug." not in speaker
 
 
+def test_id_filter_reaches_the_original_past_a_page_of_similar_names(archive: Archive) -> None:
+    """Partial display names can refer to several authors. The exact ID skips the other replies."""
+    tool, request = archive
+    retain(archive, 91, "I'll take the green mug.", author="Lily", author_is_bot=True)
+    for mid in range(92, 98):
+        retain(archive, mid, "A green mug.", author="Miss Lily", author_id="1", author_is_bot=True)
+    ambiguous = asyncio.run(tool.execute(request, author="Lily"))
+    assert "offset=5" in ambiguous and "message_id=91" not in ambiguous
+    exact = asyncio.run(tool.execute(request, author="31"))
+    assert "Lily (31) [bot]: I'll take the green mug." in exact and "Miss Lily" not in exact
+
+
 def test_voice_channel_text_includes_the_current_room(archive: Archive) -> None:
     """The current room need not appear in the text channel directory."""
     tool, request = archive

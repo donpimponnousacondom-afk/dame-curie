@@ -15495,8 +15495,8 @@ class DameCurieBot(commands.Bot):
                             shown_facts.update(text for text, line in rendered.items() if line in rag_lines)
                             body = "\n".join(rag_lines)
                             title = (
-                                "Global notes (summaries, paraphrase quietly)"
-                                if semantic else "Global notes (summaries, newest first)"
+                                "Global notes (summaries for background, don't recite)"
+                                if semantic else "Global notes (summaries for background, newest first)"
                             )
                             dynamic_parts.append(Lookup.render("long-term notes", len(rag_lines), f"{title}:\n{body}"))
                             ctx_plan.note_usage(

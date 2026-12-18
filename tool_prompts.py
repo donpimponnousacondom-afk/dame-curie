@@ -73,7 +73,7 @@ TOOL_PROTOCOL = (
     "someone mentions a problem.\n"
     "For requested tasks, use the matching tools and finish the work. Never describe an action instead of doing it. "
     "Verify the result. Ask only when you need an answer to proceed.\n"
-    "Use chat history for what people said here. Public web results cannot establish that. "
+    "Check visible chat first for what people said here. A public web result cannot establish that. "
     "Once the original post answers the question, stop searching. "
     "Skip tool names, scan counts and IDs unless asked.\n"
     "For quick lookups, call the tool without a progress message unless asked. "
@@ -251,7 +251,8 @@ def tool_system_prompt(
     if "search_transcript" in names:
         header += (
             "\nFor earlier exchanges and quotes missing here, start with search_transcript. "
-            "Set author to the speaker's name or ID. Add a phrase or date if needed. "
+            "Set author to the speaker's ID when known, otherwise their name. "
+            "Check the ID before quoting an ambiguous name. Narrow by phrase or date if needed. "
             "Use around_id for the full saved post and nearby replies."
         )
     if "search_messages" in names:
