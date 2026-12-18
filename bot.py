@@ -15706,7 +15706,7 @@ class DameCurieBot(commands.Bot):
         )
         dynamic_parts.append(
             f"Memory scope: the transcript and recap here cover {scope_channel_label} ({channel_id}). "
-            "Selected notes and older posts may come from other rooms. Live Discord tools have their own scope."
+            "Selected notes and older posts may come from other rooms. A gap in these excerpts does not prove absence."
         )
         watch_prompt = getattr(self, "_conversation_watch_prompt", None)
         if callable(watch_prompt):

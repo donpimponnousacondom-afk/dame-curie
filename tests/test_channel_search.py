@@ -3,8 +3,9 @@
 import asyncio
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
+import discord
 import pytest
 
 from bot_tools import SearchMessagesTool
@@ -42,6 +43,9 @@ def setup(*others: SimpleNamespace) -> tuple[SearchMessagesTool, SimpleNamespace
         id=50,
         me=bot.user,
         text_channels=rooms,
+        fetch_channel=AsyncMock(
+            side_effect=discord.InvalidData("Channel in another server")
+        ),
         get_channel_or_thread=lambda n: next((c for c in rooms if c.id == n), None),
     )
     return SearchMessagesTool(bot), current
@@ -80,12 +84,22 @@ def test_filter_another_room_by_speaker_and_phrase() -> None:
 
 
 @pytest.mark.parametrize(
-    "reason", ["invalid", "other-guild", "blocked", "permission", "dm"]
+    ("reason", "cause"),
+    [
+        ("invalid", "positive Discord ID"),
+        ("other-guild", "another server"),
+        ("blocked", "Unknown Channel"),
+        ("permission", "Read Message History"),
+        ("hidden", "View Channel"),
+        ("category", "does not support message history"),
+        ("dm", "no server"),
+    ],
 )
-def test_failed_target_never_substitutes_local_history(reason: str) -> None:
+def test_failed_target_never_substitutes_local_history(reason: str, cause: str) -> None:
     """Reject an invalid or unavailable room before reading any messages."""
     other = room(48, message("secret"))
     tool, request = setup(other)
+    history = other.history
     target = "48"
     if reason == "blocked":
         tool.bot._in_blacklisted_place = lambda c: c.id == 48
@@ -93,15 +107,22 @@ def test_failed_target_never_substitutes_local_history(reason: str) -> None:
         other.permissions_for = lambda _: SimpleNamespace(
             read_messages=True, read_message_history=False
         )
+    elif reason == "hidden":
+        other.permissions_for = lambda _: SimpleNamespace(
+            read_messages=False, read_message_history=False
+        )
+    elif reason == "category":
+        del other.history
     elif reason == "dm":
         request.guild = None
     elif reason == "other-guild":
-        target = "50"
+        target = "640"
     else:
         target = "no"
     result = asyncio.run(tool.execute(request, channel_id=target))
     assert result.startswith("Error") and "channel" in result.lower()
-    other.history.assert_not_called()
+    assert cause in result
+    history.assert_not_called()
     request.channel.history.assert_not_called()
 
 
@@ -152,6 +173,7 @@ def test_channel_discovery_lists_only_readable_rooms_and_active_threads() -> Non
         read_messages=True, read_message_history=False
     )
     directory = ListChannelsTool(tool.bot)
+    assert "query" in asyncio.run(directory.execute(request, query=None))
     result = asyncio.run(directory.execute(request))
     assert "room-10 (10)" in result and "room-11 (11)" in result
     assert "#room-12 (12)" not in result and "#room-13 (13)" not in result
@@ -202,3 +224,32 @@ def test_background_request_without_an_input_id_can_still_read() -> None:
     request.id = None
     result = asyncio.run(tool.execute(request, channel_id="4"))
     assert "from the bay" in result and "wrong room" not in result
+
+
+def test_archived_thread_lookup_uses_the_selected_guild() -> None:
+    """A thread can fall out of the cache while Discord still permits a read."""
+    tool, request = setup()
+    thread = room(52, message("archived reply", message_id=480))
+    request.guild.fetch_channel = AsyncMock(return_value=thread)
+    result = asyncio.run(tool.execute(request, channel_id="52"))
+    request.guild.fetch_channel.assert_awaited_once_with(52)
+    assert "archived reply" in result and "wrong room" not in result
+    tool.bot._in_blacklisted_place = lambda channel: channel.id == 52
+    assert asyncio.run(tool.execute(request, channel_id="52")).startswith("Error")
+    thread.history.assert_called_once()
+    request.channel.history.assert_not_called()
+
+
+def test_directory_order_survives_new_activity_between_pages() -> None:
+    """A new post in the last room must not remove it from the next page."""
+    from discord_history import ListChannelsTool
+
+    rooms = [room(i) for i in range(1, 51)]
+    tool, request = setup(*rooms)
+    request.guild.threads = []
+    directory = ListChannelsTool(tool.bot)
+    result = asyncio.run(directory.execute(request))
+    assert "offset=50" in result and "#room-1 (1)" not in result
+    rooms[0].last_message_id = 10000
+    page = asyncio.run(directory.execute(request, offset=50))
+    assert "#room-1 (1)" in page and "offset=" not in page

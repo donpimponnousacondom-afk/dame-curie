@@ -64,12 +64,16 @@ def _discord_id(key: str, value: str | None) -> int | None:
     return int(digits)
 
 
-def _readable(bot: Any, channel: Any, guild: discord.Guild) -> bool:
-    """Apply the same blacklist and history permissions to the directory and reads."""
+def _history_error(bot: Any, channel: Any, guild: discord.Guild) -> str:
+    """Use the same checks for discovery and history. Blocked rooms stay unknown."""
     if bot._in_blacklisted_place(channel):
-        return False
+        return "Unknown Channel"
     permissions = channel.permissions_for(guild.me)
-    return permissions.read_messages and permissions.read_message_history
+    if not permissions.read_messages:
+        return "missing View Channel permission"
+    if not permissions.read_message_history:
+        return "missing Read Message History permission"
+    return ""
 
 
 DIRECTORY_PAGE = 50
@@ -95,6 +99,8 @@ class ListChannelsTool(Tool):
             return "This conversation has no server channel directory."
         if type(offset) is not int or offset < 0:
             return "Error: offset must be a non-negative integer"
+        if not isinstance(query, str):
+            return "Error: query must be part of a channel name"
         name = query.casefold().lstrip("#")
         rooms = [
             (room, kind)
@@ -103,15 +109,10 @@ class ListChannelsTool(Tool):
                 (guild.threads, "thread"),
             )
             for room in group
-            if name in room.name.casefold() and _readable(self.bot, room, guild)
+            if name in room.name.casefold()
+            and not _history_error(self.bot, room, guild)
         ]
-        rooms.sort(
-            key=lambda pair: (
-                getattr(pair[0], "last_message_id", None) or 0,
-                pair[0].id,
-            ),
-            reverse=True,
-        )
+        rooms.sort(key=lambda pair: pair[0].id, reverse=True)
         end = offset + DIRECTORY_PAGE
         lines = [f"Readable rooms matching the name: {len(rooms)}."]
         lines.extend(
@@ -141,7 +142,8 @@ class SearchMessagesTool(Tool):
         pages.extend(
             Page(channel, OTHER_PAGE_SIZE)
             for channel in guild.text_channels
-            if channel.id != message.channel.id and _readable(self.bot, channel, guild)
+            if channel.id != message.channel.id
+            and not _history_error(self.bot, channel, guild)
         )
         results = []
         matched = 0
@@ -191,11 +193,23 @@ class SearchMessagesTool(Tool):
             channel = message.channel
             guild = message.guild
             if target and target != channel.id:
-                channel = guild.get_channel_or_thread(target) if guild else None
-                if channel is None or not _readable(self.bot, channel, guild):
-                    return f"Error: channel_id {target} is not available for history on this server"
+                if not guild:
+                    return f"Error: cannot resolve channel_id {target}. This conversation has no server."
+                channel = guild.get_channel_or_thread(target)
+                if channel is None:
+                    # Archived threads leave the cache. Guild.fetch_channel rejects DMs and other servers.
+                    try:
+                        channel = await guild.fetch_channel(target)
+                    except READ_ERRORS as exc:
+                        raise RuntimeError(
+                            f"Cannot resolve channel_id {target} on this server"
+                        ) from exc
+                if reason := _history_error(self.bot, channel, guild):
+                    return f"Error: cannot read channel_id {target}. {reason}"
             if not hasattr(channel, "history"):
-                return "Error: Discord history is unavailable in this channel"
+                return (
+                    f"Error: channel_id {channel.id} does not support message history"
+                )
             if guild and phrase and not (target or author or before):
                 return await self._server(message, phrase, cap)
             size = PAGE_SIZE if phrase or author else cap + 1
@@ -211,7 +225,8 @@ class SearchMessagesTool(Tool):
         ) as exc:
             causes = exc.exceptions if isinstance(exc, ExceptionGroup) else [exc]
             detail = ". ".join(describe_failure(cause) for cause in causes)
-            capture_incident("tool.SearchMessagesTool", detail, exception=exc)
+            if isinstance(exc, (RuntimeError, ExceptionGroup)):
+                capture_incident("tool.SearchMessagesTool", detail, exception=exc)
             return f"Error searching messages: {detail}"
 
 
