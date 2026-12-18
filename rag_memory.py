@@ -835,6 +835,7 @@ class RAGMemoryManager:
         self._summary_lock = asyncio.Lock()
         self._summary_self_id = ""
         self._summary_activity: dict[tuple[str, str], Activity] = {}
+        self._summary_links_changed: dict[tuple[str, str], float] = {}
         self._summary_active: tuple[str, str, int] | None = None
         self._summary_input_allowed: SourceAllowed | None = None
         self._ltm_summarizer_fn: Callable[..., Awaitable[str]] | None = None
@@ -2109,6 +2110,7 @@ class RAGMemoryManager:
         for key in list(self._summary_activity):
             if key[1] == str(channel_id):
                 del self._summary_activity[key]
+                self._summary_links_changed.pop(key, None)
 
     # ─── long-term memory ─────────────────────────────────────────
 
@@ -3085,7 +3087,7 @@ class RAGMemoryManager:
         )
         return cursor.rowcount > 0
 
-    def _record_summary_activity(self, guild: str, channel: str, mid: str) -> None:
+    def _record_summary_activity(self, guild: str, channel: str, mid: str, *, link: bool = False) -> None:
         """Track the first wait and latest edit without changing the durable receipt."""
         if not guild or not channel or channel.lower().startswith("tg:"):
             return
@@ -3093,6 +3095,8 @@ class RAGMemoryManager:
         changes = self._summary_activity.setdefault((guild, channel), {})
         first, _ = changes.get(mid, (when, when))
         changes[mid] = (first, when)
+        if link:
+            self._summary_links_changed[guild, channel] = when
 
     def record_summary_link(self, channel_id: str, message_id: str, parent_id: str) -> None:
         """Link a confirmed chunk to its input even when Discord delivers the gateway event later."""
@@ -3107,7 +3111,7 @@ class RAGMemoryManager:
                 (message_id, channel_id),
             ).fetchone()
             if row:
-                self._record_summary_activity(row[0], channel_id, message_id)
+                self._record_summary_activity(row[0], channel_id, message_id, link=True)
 
     def compaction_status(self, guild: str, channel: str, *, details: bool = False) -> str:
         """Report committed work for this room even when its recap is outside the current prompt."""
@@ -3185,10 +3189,19 @@ class RAGMemoryManager:
         """Count only eligible changes. Keep later arrivals separate while the current batch awaits the provider."""
         key = room.guild, room.channel
         changes = self._summary_activity.pop(key, {})
+        linked = self._summary_links_changed.pop(key, None)
         if room.retry_at or min_posts == 1:
             return True
-        pending = pending_posts(self._db, *key, cutoff, self._summary_input_allowed, changes=changes)
-        eligible = {post.id: changes[post.id] for post in pending}
+        # A newly resolved ancestor can unlock descendants that an earlier check skipped.
+        pending = pending_posts(
+            self._db, *key, cutoff, self._summary_input_allowed, changes=changes if linked is None else None
+        )
+        eligible = {}
+        for post in pending:
+            if post.id in changes:
+                eligible[post.id] = changes[post.id]
+            elif linked is not None:
+                eligible[post.id] = (linked, linked)
         if not eligible:
             return False
         now = _utcnow().timestamp()

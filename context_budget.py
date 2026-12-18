@@ -310,22 +310,27 @@ class RecapPlan:
             reserve = sum(len(line) + 1 for _, line in history.rows[:history.block])
         space = min(self.limit, budget - len(history) + reserve) - len(heading) - len(Transcript.RECENT_LABEL)
         entries = []
+        seen: set[str] = set()
         for point in self.newest_first:
+            if point.text in seen:
+                continue
+            seen.add(point.text)
             if point.depth <= chat:
                 continue
             if len(point.line) > space:
                 break
             entries.append(point)
             space -= len(point.line) + 1
-        plan = self
         if entries:
             section = heading + "\n".join(point.line for point in reversed(entries))
             base = history.fit(budget - len(section) - len(Transcript.RECENT_LABEL))
             if len(base.rows) < len(history.rows):
-                plan = RecapPlan(self.newest_first, self.limit, self.original_posts, spent_block=True)
+                # Trading a block can remove sources for additional points. Fit them in the same space.
+                spent = RecapPlan(self.newest_first, self.limit, self.original_posts, spent_block=True)
+                return spent.apply(base, budget)
             history = Transcript.render(list(base.rows), history.block, section)
             history.included = tuple(point.text for point in entries)
-        history.plan = plan
+        history.plan = self
         return history
 
 

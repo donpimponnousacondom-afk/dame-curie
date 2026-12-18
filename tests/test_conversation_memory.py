@@ -1338,3 +1338,33 @@ def test_recent_batch_reads_only_its_window_and_reply_ancestors(tmp_path: Path) 
     assert {call.args[3] for call in allowed.call_args_list} == {"101","201"}
     assert "Original post 0" in manager._ltm_summarizer_fn.await_args.args[0]
     manager._db.close()
+
+
+def test_late_link_to_old_parent_reactivates_newer_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old ancestor outside the window can make a recently rejected child eligible."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+    manager._ltm_summarizer_fn = callback = AsyncMock(return_value=EMPTY)
+    old = (now - timedelta(days=2)).isoformat()
+    for mid, author, text in (("101", "31", "Why Oregano?"), ("102", "41", "The boat is green.")):
+        asyncio.run(manager.add_to_channel_memory("10", {
+            "message_id": mid, "guild_id": "20", "author_id": author,
+            "author_is_bot": author == "41", "timestamp": old, "content": text,
+        }))
+    asyncio.run(manager.add_to_channel_memory("10", {
+        "message_id": "103", "guild_id": "20", "author_id": "42", "author_is_bot": True,
+        "reply_to_message_id": "102", "content": "The sail is orange.",
+    }))
+    now += timedelta(seconds=90)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_not_awaited()
+    manager.record_summary_link("10", "102", "101")
+    now += timedelta(seconds=90)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_awaited_once()
+    assert "The sail is orange." in callback.await_args.args[0]
+    assert callback.await_args.args[0].count('"message_id":') == 1
+    manager._db.close()

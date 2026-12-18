@@ -759,3 +759,17 @@ def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> No
     assert "entry 40 " in output and "entry 49 " in output
     assert "What happened next?" in output
     assert len(history.rows) == 40 and line not in history
+
+
+def test_recap_trade_rechecks_the_posts_it_just_removed() -> None:
+    """Reclaim a second point when the first one moves the transcript boundary."""
+    rows = [(False, f"line {i:02} " + "x" * 92) for i in range(20)]
+    history = Transcript.render(rows, 10)
+    latest = RecapLine("decision", "The sail is orange.", 21)
+    middle = RecapLine("boat", "The boat is green.", 11)
+    plan = RecapPlan((latest, middle, latest), 500, 30)
+    fitted = plan.apply(history, len(history))
+    assert len(fitted.rows) == 10
+    assert fitted.included == ("decision", "boat")
+    assert fitted.count("The sail is orange.") == 1
+    assert len(fitted) <= len(history)
