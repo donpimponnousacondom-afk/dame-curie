@@ -149,6 +149,21 @@ def chrome_tls_target(platform: str, version: int) -> str:
     return f"chrome{version}_macos" if platform == "macOS" else f"chrome{version}"
 
 
+def chrome_identity_error(platform: str, version: str) -> str:
+    """Return why the configured Chrome identity cannot start, or "" when it can."""
+    if platform not in CHROME_PLATFORMS:
+        return f"DISCORD_CLIENT_PLATFORM must be Windows, macOS or Linux, not {platform!r}."
+    if not version.isdecimal():
+        return f"DISCORD_CLIENT_CHROME_VERSION must be a Chrome major version, not {version!r}."
+    target = chrome_tls_target(platform, int(version))
+    if target not in {browser.value for browser in BrowserType}:
+        return (
+            f"curl_cffi has no TLS fingerprint {target} for "
+            f"DISCORD_CLIENT_PLATFORM={platform} and DISCORD_CLIENT_CHROME_VERSION={version}."
+        )
+    return ""
+
+
 IMAGE_FEATURE_NAMES = frozenset({"gif", "svg", "markup"})
 
 
@@ -513,7 +528,7 @@ class Config:
 
     @classmethod
     def validate(cls):
-        # Discord token and explicit remote endpoint/model are required.
+        # Discord token, Chrome identity and explicit remote endpoint/model are required.
         # Other features default or degrade to "feature off", which is the
         # point of the ENABLE_*=auto design.
         if not cls.DISCORD_TOKEN:
@@ -521,23 +536,9 @@ class Config:
                 "DISCORD_TOKEN is required. Run ./setup.sh, or set it in .env, "
                 "then start the bot again."
             )
-        if cls.DISCORD_CLIENT_PLATFORM not in CHROME_PLATFORMS:
-            raise ValueError(
-                "DISCORD_CLIENT_PLATFORM must be Windows, macOS or Linux, "
-                f"not {cls.DISCORD_CLIENT_PLATFORM!r}."
-            )
-        if not cls.DISCORD_CLIENT_CHROME_VERSION.isdecimal():
-            raise ValueError(
-                "DISCORD_CLIENT_CHROME_VERSION must be a Chrome major version, "
-                f"not {cls.DISCORD_CLIENT_CHROME_VERSION!r}."
-            )
-        target = chrome_tls_target(cls.DISCORD_CLIENT_PLATFORM, int(cls.DISCORD_CLIENT_CHROME_VERSION))
-        if target not in {browser.value for browser in BrowserType}:
-            raise ValueError(
-                f"curl_cffi has no TLS fingerprint {target} for "
-                f"DISCORD_CLIENT_PLATFORM={cls.DISCORD_CLIENT_PLATFORM} and "
-                f"DISCORD_CLIENT_CHROME_VERSION={cls.DISCORD_CLIENT_CHROME_VERSION}."
-            )
+        identity_error = chrome_identity_error(cls.DISCORD_CLIENT_PLATFORM, cls.DISCORD_CLIENT_CHROME_VERSION)
+        if identity_error:
+            raise ValueError(identity_error)
         if not cls.OPENAI_BASE_URL:
             raise ValueError(
                 "OPENAI_BASE_URL is required - set your remote OpenAI-compatible "

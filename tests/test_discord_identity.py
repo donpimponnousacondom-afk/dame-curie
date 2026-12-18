@@ -10,6 +10,7 @@ import discord
 import pytest
 
 import config as config_module
+import doctor
 from bot import DameCurieBot
 
 ROOT_USER_AGENT = (
@@ -224,3 +225,92 @@ def test_identity_stops_when_gateway_properties_override_it(monkeypatch, key, va
 
     with pytest.raises(RuntimeError, match=f"override the identity: {key}"):
         asyncio.run(DameCurieBot.headers_context(_bot()))
+
+
+@pytest.mark.parametrize("key", ["browser_version", "browser_user_agent"])
+def test_gateway_properties_cannot_replace_the_configured_version(monkeypatch, key):
+    response = _api_response(extra={key: "Chrome/160"})
+    del response["properties"][key]
+    monkeypatch.setattr(
+        discord.HeadersContext, "fetch_api_properties", AsyncMock(return_value=response)
+    )
+
+    with pytest.raises(RuntimeError, match=f"override the identity: {key}"):
+        asyncio.run(DameCurieBot.headers_context(_bot()))
+
+
+def test_null_gateway_properties_are_none(monkeypatch):
+    response = _api_response()
+    response["extra_gateway_properties"] = None
+    monkeypatch.setattr(
+        discord.HeadersContext, "fetch_api_properties", AsyncMock(return_value=response)
+    )
+
+    headers = asyncio.run(DameCurieBot.headers_context(_bot()))
+
+    assert headers.gateway_properties == headers.super_properties
+
+
+def test_gateway_properties_that_are_not_an_object_stop_the_login(monkeypatch):
+    response = _api_response(extra=["os"])
+    monkeypatch.setattr(
+        discord.HeadersContext, "fetch_api_properties", AsyncMock(return_value=response)
+    )
+
+    with pytest.raises(RuntimeError, match="not an object"):
+        asyncio.run(DameCurieBot.headers_context(_bot()))
+
+
+def test_info_api_timeout_names_the_info_api(monkeypatch):
+    monkeypatch.setattr(
+        discord.HeadersContext,
+        "fetch_api_properties",
+        AsyncMock(side_effect=TimeoutError()),
+    )
+
+    with pytest.raises(
+        RuntimeError, match="Info API for the Discord identity failed: TimeoutError"
+    ):
+        asyncio.run(DameCurieBot.headers_context(_bot()))
+
+
+@pytest.mark.parametrize(
+    "platform,version,expected",
+    [
+        ("Linux", "152", None),
+        ("Linux", "160", "chrome160"),
+        ("linux", "152", "DISCORD_CLIENT_PLATFORM"),
+        ("Linux", "", "DISCORD_CLIENT_CHROME_VERSION"),
+    ],
+)
+def test_doctor_uses_the_startup_identity_check(
+    monkeypatch, platform, version, expected
+):
+    monkeypatch.setattr(doctor, "problems", [])
+    lines = []
+    monkeypatch.setattr(
+        doctor,
+        "line",
+        lambda status, label, detail="": lines.append((status, label, detail)),
+    )
+    cfg = SimpleNamespace(
+        DISCORD_TOKEN="synthetic-token",
+        DISCORD_CLIENT_PLATFORM=platform,
+        DISCORD_CLIENT_CHROME_VERSION=version,
+        OPENAI_BASE_URL="https://chat.example.invalid/v1",
+        OPENAI_MODEL="synthetic-chat-model",
+        DAME_CURIE_OWNER_IDS=[1],
+    )
+
+    doctor.check_required_settings(cfg)
+
+    identity = next(entry for entry in lines if entry[1].startswith("Discord identity"))
+    if expected is None:
+        assert identity[0] == "ok"
+        assert doctor.problems == []
+    else:
+        assert identity[0] == "bad"
+        assert expected in identity[2]
+        assert doctor.problems == [
+            "set DISCORD_CLIENT_PLATFORM and DISCORD_CLIENT_CHROME_VERSION in .env"
+        ]

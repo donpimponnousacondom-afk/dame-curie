@@ -7644,6 +7644,8 @@ class DameCurieBot(commands.Bot):
                 # The library turns an HTTP 401 inside its login into "improper token".
                 # Discord has not seen the login here, so the cause keeps its own type.
                 raise RuntimeError(f"Info API for the Discord identity failed: HTTP {e.status} {e.text}") from e
+            except (aiohttp.ClientError, TimeoutError) as e:
+                raise RuntimeError(f"Info API for the Discord identity failed: {describe_failure(e)}") from e
         api = data["properties"]
         if (api["os"], api["browser"]) != (os_name, "Chrome"):
             raise RuntimeError(
@@ -7651,11 +7653,6 @@ class DameCurieBot(commands.Bot):
             )
         if type(api.get("client_build_number")) is not int:
             raise RuntimeError(f"Info API returned no client build number: {api.get('client_build_number')!r}.")
-        extra = data["extra_gateway_properties"]
-        # The library sends these after the super properties in IDENTIFY.
-        overrides = sorted(set(extra) & set(api))
-        if overrides:
-            raise RuntimeError(f"Info API gateway properties override the identity: {', '.join(overrides)}.")
         # The info API gives the current build number and Chrome version.
         # She keeps the build number and shows the configured version.
         properties = {
@@ -7663,6 +7660,16 @@ class DameCurieBot(commands.Bot):
             "browser_user_agent": discord.HeadersContext.format_chromium_user_agent(version, platform),
             "browser_version": f"{version}.0.0.0",
         }
+        # The library accepts null gateway properties as none.
+        extra = data["extra_gateway_properties"]
+        if extra is None:
+            extra = {}
+        if type(extra) is not dict:
+            raise RuntimeError(f"Info API gateway properties are not an object: {extra!r}.")
+        # The library sends these after the super properties in IDENTIFY.
+        overrides = sorted(set(extra) & set(properties))
+        if overrides:
+            raise RuntimeError(f"Info API gateway properties override the identity: {', '.join(overrides)}.")
         return ChromeHeaders(
             platform=platform,
             browser_type="chrome",
