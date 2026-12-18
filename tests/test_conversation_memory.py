@@ -903,7 +903,7 @@ def test_recap_retains_only_recent_points_and_follows_channel_clear(
 ) -> None:
     """Bound the working recap independently of the global archive and the transcript limit."""
     manager = RAGMemoryManager(str(tmp_path))
-    for index in range(12):
+    for index in range(20):
         asyncio.run(populate(manager, start=101 + 3 * index))
         manager._ltm_summarizer_fn = AsyncMock(
             return_value=json.dumps(
@@ -916,10 +916,10 @@ def test_recap_retains_only_recent_points_and_follows_channel_clear(
         asyncio.run(manager.summarize_recent_to_ltm())
     points = manager.get_channel_recap("20", "10")
     assert [point.text for point in points] == [
-        f"Step {n} about the boat." for n in range(4, 12)
+        f"Step {n} about the boat." for n in range(4, 20)
     ]
     assert (
-        manager._db.execute("SELECT count(*) FROM summary_evidence").fetchone()[0] == 9
+        manager._db.execute("SELECT count(*) FROM summary_evidence").fetchone()[0] == 17
     )
     asyncio.run(manager.clear_channel_memory("10"))
     assert not manager.get_channel_recap("20", "10")
@@ -1033,7 +1033,12 @@ def test_recap_cannot_replace_a_newer_point_from_an_older_window(
     manager._db.close()
 
 
-def test_recap_is_bounded_and_keeps_recent_chat() -> None:
+@pytest.mark.parametrize(
+    ("budget", "minimum", "maximum"), [(48_000, 1, 4), (240_000, 11, 11)]
+)
+def test_recap_is_bounded_and_keeps_recent_chat(
+    budget: int, minimum: int, maximum: int
+) -> None:
     """Whole recap entries use the existing long-term budget and leave the transcript intact."""
     from types import SimpleNamespace
     from bot import DameCurieBot
@@ -1047,7 +1052,7 @@ def test_recap_is_bounded_and_keeps_recent_chat() -> None:
                 sources=((str(i), "3"),),
                 time=datetime.now(timezone.utc).isoformat(),
             )
-            for i in range(8)
+            for i in range(16)
         ]
     )
     memory.get_channel_memory = AsyncMock(
@@ -1061,15 +1066,17 @@ def test_recap_is_bounded_and_keeps_recent_chat() -> None:
             for i in range(40)
         ]
     )
-    bot = _bot(
-        memory, {"memory_history_messages": 40, "long_term_memory_enabled": True}
-    )
+    bot = _bot(memory, {
+        "memory_history_messages": 40,
+        "long_term_memory_enabled": True,
+        "prompt_context_budget": budget,
+    })
     msg = _message()
     msg.guild = SimpleNamespace(id=22)
     result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
     prompt = "\n".join(str(m["content"]) for m in result)
-    assert "item 7 " in prompt and "item 0 " not in prompt
-    assert 1 <= prompt.count(" end") <= 4
+    assert "item 15 " in prompt and "item 0 " not in prompt
+    assert minimum <= prompt.count(" end") <= maximum
     assert prompt.count("recent entry ") == 40
     assert "What happened next?" in prompt
 

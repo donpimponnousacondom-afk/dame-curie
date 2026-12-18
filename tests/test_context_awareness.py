@@ -48,6 +48,45 @@ def test_overfull_chat_reserves_at_most_one_older_block_for_the_recap(
     assert recap in original.recap and len(original.rows) == count + 1
 
 
+def test_large_window_reaches_the_provider_on_a_cold_lookup() -> None:
+    """Keep 120 recent posts, twelve notes and ten older matches on the first request."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": str(i), "author": "Ash", "content": f"Recent post {i} " + "x" * 480}
+        for i in range(120)
+    ])
+    notes = [{"content": f"Saved detail {i}", "similarity": 0.9} for i in range(13)]
+    posts = [
+        {"id": str(i), "author": "May", "content": f"Older match {i}", "similarity": 0.9}
+        for i in range(201, 212)
+    ]
+    memory.rag_search = AsyncMock(side_effect=[notes, posts])
+    bot = _bot(memory, {
+        "memory_history_messages": 120,
+        "prompt_context_budget": 240_000,
+        "memory_context_budget": 96_000,
+        "long_term_memory_enabled": True,
+        "long_term_memory_max_items": 12,
+    })
+    bot.config = SimpleNamespace()
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "Any updates?"))
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider(
+        "https://provider.invalid/v1", "model", extra_body=settings
+    )
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    asyncio.run(provider.generate_response(messages))
+    payload = provider._session.payloads[0]
+    assert payload == {"model": "model", "messages": messages, **settings}
+    text = "\n".join(m["content"] for m in payload["messages"])
+    assert text.count("Recent post ") == 120
+    assert text.count("Saved detail ") == 12
+    assert text.count("Older match ") == 10
+    assert memory.rag_search.await_args_list[1].kwargs["top_k"] >= 10
+    assert DameCurieBot._prompt_budget_chars(bot) == 180_000
+
+
 def test_context_report_tracks_the_http_request_after_expansion() -> None:
     """Only fitted messages count. Local fields must not become provider parameters."""
     from memory_tools import ContextStatusTool

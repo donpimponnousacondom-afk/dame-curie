@@ -50,7 +50,7 @@ COMMON_TERMS = frozenset({
     "have", "just", "like", "about",
 })
 MENTION_POSTS = 2
-RECALLED_POSTS = 5
+RECALLED_POSTS = 10
 MIN_AUTHOR_CHARS = 3
 RECALLED_CHARS = 300
 
@@ -248,9 +248,9 @@ def mentioned_posts(
     return [selected[key] for key in sorted(selected, reverse=True)]
 
 
-def fit_exchange(lines: list[tuple[str, str]], budget: int, other_count: int) -> list[str]:
+def fit_exchange(lines: list[tuple[str, str]], budget: int, slots: int) -> list[str]:
     """Keep the latest contiguous replies. Short posts can share the space of a single preview."""
-    room = (RECALLED_POSTS - other_count) * RECALLED_CHARS
+    room = slots * RECALLED_CHARS
     kept = []
     for prefix, body in lines:
         available = min(room, budget - len(prefix))

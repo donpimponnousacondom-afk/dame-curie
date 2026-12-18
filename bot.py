@@ -15586,7 +15586,7 @@ class DameCurieBot(commands.Bot):
                         min_similarity=Config.RAG_MESSAGE_MIN_SIMILARITY,
                         apply_recency=True,
                         recency_tau_days=3.0,  # tight tau - recent chat
-                        top_k=candidates,
+                        top_k=max(candidates, RECALLED_POSTS),
                         note_query=live_query,
                     )
                     _mark("rag_recent")
@@ -15613,8 +15613,11 @@ class DameCurieBot(commands.Bot):
                 # the current speaker and this bot more room, but keep a topic match.
                 participants = {str(row.get("author_id")) for row in posts}
                 shared = {self_user_id, str(message.author.id)} <= participants
-                slots = min(len(posts), RECALLED_POSTS - 1 if shared else MENTION_POSTS)
-                other_hits = other_hits[:RECALLED_POSTS - slots]
+                slots = len(posts)
+                if other_hits:
+                    slots = min(slots, RECALLED_POSTS - 1 if shared else MENTION_POSTS)
+                    other_hits = other_hits[:RECALLED_POSTS - slots]
+                    posts = posts[:RECALLED_POSTS - len(other_hits)]
                 rag_recent = posts + other_hits
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
@@ -15724,7 +15727,7 @@ class DameCurieBot(commands.Bot):
                         # recalled facts are both "things looked up about this
                         # topic", so they share one budget rather than each
                         # getting an unbounded item count.
-                        exchange = fit_exchange(linked, allowance, len(rec_lines))
+                        exchange = fit_exchange(linked, allowance, slots)
                         other, rec_dropped = fit_lines(rec_lines, allowance - sum(len(line) + 1 for line in exchange))
                         rec_dropped += len(posts) - len(exchange)
                         if exchange:
