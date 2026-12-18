@@ -74,6 +74,26 @@ def test_new_query_reuses_unchanged_note_parsing(
     assert mapping.calls < cold_calls // 2
 
 
+def test_oversized_notes_stay_searchable_without_occupying_caches(
+    memory: rag.RAGMemoryManager,
+) -> None:
+    """Neither unusually long tags nor long text should persist in the parsing caches."""
+    content = "balloon " * 2048
+    for mid, text, tags in (("9", content, []), ("10", "Cabin", [content])):
+        memory._db.execute(
+            "INSERT INTO vectors (id,kind,scope,content,metadata,timestamp,created_at) "
+            "VALUES (?,'shared_context','global',?,?,'2026-01-03',1)",
+            (mid, text, json.dumps({"tags": tags})),
+        )
+    rag._shared_metadata.cache_clear()
+    context_budget._shared_terms.cache_clear()
+    for _ in range(2):
+        result = asyncio.run(memory.get_relevant_shared_context(query="balloon"))
+        assert {hit["id"] for hit in result} == {"9", "10"}
+    assert rag._shared_metadata.cache_info().currsize == 1
+    assert context_budget._shared_terms.cache_info().currsize == 0
+
+
 def test_sql_edits_rollbacks_and_deletes_take_effect_immediately(
     memory: rag.RAGMemoryManager,
 ) -> None:

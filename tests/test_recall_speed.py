@@ -257,8 +257,26 @@ def test_memory_caps_do_not_limit_results(
     """Both eviction and an oversized row preserve the full eligible result set."""
     monkeypatch.setattr(rag, "_RECALL_CACHE_ROWS", 1)
     first = search(store)
-    assert len(first) == 2 and len(store._recall_rows.rows) == 1
+    assert len(first) == 2 and not store._recall_rows.rows
     assert search(store) == first
     store._db.execute("UPDATE vectors SET content=content")
     monkeypatch.setattr(rag, "_RECALL_CACHE_BYTES", 1)
     assert search(store) == first and store._recall_rows.size == 0
+
+
+@pytest.mark.parametrize("constrain_by", ["count", "bytes"])
+def test_broad_scan_does_not_evict_a_smaller_search(
+    store: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch, constrain_by: str
+) -> None:
+    """A full chat scan must not displace the cached facts on every turn."""
+    facts = search(store)
+    cache = store._recall_rows
+    kept = list(cache.rows.values())
+    if constrain_by == "count":
+        monkeypatch.setattr(rag, "_RECALL_CACHE_ROWS", 3)
+    else:
+        monkeypatch.setattr(rag, "_RECALL_CACHE_BYTES", cache.size + 1)
+    for _ in range(2):
+        assert len(search(store, "message")) == 4
+        assert search(store) == facts
+        assert all(cache.rows.get(item.row["rowid"]) is item for item in kept)

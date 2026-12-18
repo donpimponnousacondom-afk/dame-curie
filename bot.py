@@ -14923,6 +14923,9 @@ class DameCurieBot(commands.Bot):
             memory_gaps.append(f"the short-turn gate is off for this turn ({settings_error})")
         count = max(0, min(_safe_int(self._control.get("memory_history_messages"), 40), 2000))
         short_turn = self._is_short_live_turn(message, user_message)
+        # Keep the header read and its consumers on the same settings across awaits.
+        long_term = self._control.get("long_term_memory_enabled", True) and not short_turn
+        profiles = self._control.get("entity_memory_enabled", True)
         if short_turn:
             count = min(count, 40)
         tool_limit = max(0, min(_safe_int(self._control.get("tool_history_messages"), 8), 50))
@@ -14940,7 +14943,7 @@ class DameCurieBot(commands.Bot):
             compaction = "DMs are outside server compaction."
         elif short_turn:
             compaction = "This short turn skips long-term lookup and room recap."
-        elif not self._control.get("long_term_memory_enabled", True):
+        elif not long_term:
             compaction = "Long-term recall is off."
         elif not count:
             compaction = "The history limit is zero."
@@ -14979,7 +14982,7 @@ class DameCurieBot(commands.Bot):
             chat = [memory[i] for i in chat_indices]
             load(memory[-50:] + chat + [memory[i] for i in tool_indices])
             speakers = mentioned_ids
-            if self._control.get("long_term_memory_enabled", True) and not short_turn:
+            if long_term:
                 speakers = speakers or named_speakers(
                     memory, user_message, {self_user_id, str(message.author.id)}
                 )
@@ -15274,10 +15277,7 @@ class DameCurieBot(commands.Bot):
 
         search_errors_token = SEARCH_ERRORS.set(memory_gaps)
         warm_recall = None
-        if self._control.get("entity_memory_enabled", True) or (
-            self._control.get("long_term_memory_enabled", True)
-            and not short_turn
-        ):
+        if profiles or long_term:
             # Only when a memory search below will run.
             warm_recall = await DameCurieBot._prepare_turn_query_vector(
                 self, message, query, gaps=memory_gaps
@@ -15292,7 +15292,7 @@ class DameCurieBot(commands.Bot):
 
         entity_facts: list[dict] = []
         entity_row: dict | None = None
-        if self._control.get("entity_memory_enabled", True):
+        if profiles:
             try:
                 entity_row, entity_facts = await DameCurieBot._entity_profile_for(
                     self,
@@ -15326,7 +15326,7 @@ class DameCurieBot(commands.Bot):
             dynamic_parts.append(Lookup.render("graph block", 1, graph_block))
             ctx_spare = max(0, ctx_spare - len(graph_block))
 
-        if self._control.get("long_term_memory_enabled", True) and not short_turn:
+        if long_term:
             try:
                 rag_context = []
                 rag_recent = []
@@ -15456,7 +15456,6 @@ class DameCurieBot(commands.Bot):
                 rag_web: list[dict] = []
                 if (
                     hasattr(self.memory, "recall_web_results")
-                    and self._control.get("long_term_memory_enabled", True)
                     and bool(getattr(self.config, "RAG_WEB_STORE_ENABLED", True))
                 ):
                     try:

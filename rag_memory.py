@@ -41,7 +41,7 @@ from urllib.parse import urlsplit, urlunsplit
 import aiohttp
 import numpy as np
 
-from context_budget import SHARED_NOTE_CACHE_ROWS, rank_shared_facts
+from context_budget import SHARED_NOTE_CACHE_CHARS, SHARED_NOTE_CACHE_ROWS, rank_shared_facts
 from note_recall import MAX_SUBJECT_NOTES, NoteQuery, note_time, rank_room_posts, rank_subject_notes
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
@@ -517,7 +517,7 @@ class _RecallRows:
         self.size += item.cost
         return item
 
-    def read(self, db: sqlite3.Connection, where: str, params: list) -> list[_RecallRow]:
+    def read(self, db: sqlite3.Connection, where: str, params: list, dimension: int) -> list[_RecallRow]:
         """Resolve eligibility and missing rows in one snapshot. Never retain a caller's uncommitted data."""
         sql = f"SELECT {_RECALL_COLUMNS} FROM vectors WHERE "
         if db.in_transaction:
@@ -525,16 +525,19 @@ class _RecallRows:
         with db:
             db.execute("BEGIN")
             # The first read pins the snapshot before we check for writes from other connections.
-            cold = not self.rows
-            selection = sql if cold else "SELECT rowid, id FROM vectors WHERE "
-            positions = db.execute(selection + where, params).fetchall()
+            count = db.execute("SELECT COUNT(*) FROM vectors WHERE " + where, params).fetchone()[0]
             version = db.execute("PRAGMA data_version").fetchone()[0]
             if version != self.version:
                 self.rows.clear()
                 self.size = 0
                 self.version = version
-            if cold:
-                return [self._remember(row) for row in positions]
+            # Keep large scans from evicting each other. Include measured text costs once the cache is warm.
+            row_bytes = max(4 * dimension, self.size // max(1, len(self.rows)))
+            if count > _RECALL_CACHE_ROWS or count * row_bytes > _RECALL_CACHE_BYTES:
+                return [_RecallRow(row) for row in db.execute(sql + where, params)]
+            if not self.rows:
+                return [self._remember(row) for row in db.execute(sql + where, params)]
+            positions = db.execute("SELECT rowid, id FROM vectors WHERE " + where, params).fetchall()
             found = {}
             missing = []
             for position, mid in positions:
@@ -550,6 +553,8 @@ class _RecallRows:
                 # A bulk read is cheaper than thousands of key lookups on a cold search.
                 if not found:
                     batch = db.execute(sql + where, params)
+                    if len(self.rows) + count > _RECALL_CACHE_ROWS or self.size + count * row_bytes > _RECALL_CACHE_BYTES:
+                        return [_RecallRow(row) for row in batch]
                 else:
                     batch = db.execute(sql + "rowid IN (SELECT value FROM json_each(?))", (json.dumps(missing),))
                 for row in batch:
@@ -908,7 +913,8 @@ class RemEventLog:
 # Keep the query and the SQLite expression index identical.
 # NULL in the tool column identifies a row that needs a metadata diagnostic.
 _CHANNEL_FLAGS = (
-    "CASE WHEN json_valid(metadata) THEN coalesce(json_extract(metadata,'$.is_tool'),0) END, "
+    "CASE WHEN json_valid(metadata) THEN CASE WHEN json_type(metadata)='object' "
+    "THEN coalesce(json_extract(metadata,'$.is_tool'),0) END END, "
     "CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.author_is_bot') END"
 )
 
@@ -1263,7 +1269,7 @@ class RAGMemoryManager:
             "CREATE INDEX IF NOT EXISTS idx_kind_channel ON vectors(kind, channel_id)"
         )
         self._db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_channel_prompt ON vectors("
+            "CREATE INDEX IF NOT EXISTS idx_chat_headers ON vectors("
             f"channel_id, created_at DESC, kind, id, author, author_id, {_CHANNEL_FLAGS}) "
             "WHERE kind IN ('message', 'bot_output')"
         )
@@ -1277,7 +1283,7 @@ class RAGMemoryManager:
             "WHERE kind='shared_context'"
         )
         self._db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_room_names ON vectors(guild_id, timestamp, created_at, author_id, author) "
+            "CREATE INDEX IF NOT EXISTS idx_speaker_posts ON vectors(guild_id, author_id, timestamp, created_at) "
             "WHERE kind IN ('message','bot_output') AND author_id!=''"
         )
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_guild ON vectors(guild_id)")
@@ -2088,7 +2094,7 @@ class RAGMemoryManager:
                 entry = selected[mid]
                 entry.update(content=content, timestamp=stamp)
                 try:
-                    parsed = json.loads(metadata)
+                    parsed = json.loads(metadata or "{}")
                     if not isinstance(parsed, dict):
                         raise ValueError("metadata must be an object")
                     entry.update(parsed)
@@ -3175,7 +3181,9 @@ class RAGMemoryManager:
                 "timestamp": row["timestamp"],
             }
             try:
-                entry.update(_shared_metadata(row["metadata"] or "{}"))
+                raw = row["metadata"] or "{}"
+                parse = _shared_metadata if len(raw) <= SHARED_NOTE_CACHE_CHARS else _shared_metadata.__wrapped__
+                entry.update(parse(raw))
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"shared fact {row['id']} metadata: {type(exc).__name__}: {exc}") from exc
             result.append(entry)
@@ -4107,7 +4115,7 @@ class RAGMemoryManager:
             where_parts.append("author_id=?")
             params.append(str(author_id))
 
-        records = self._recall_rows.read(self._db, " AND ".join(where_parts), params)
+        records = self._recall_rows.read(self._db, " AND ".join(where_parts), params, self.embed_dim)
         if not records:
             return []
         # An index scan can visit equal scores in a different order than a full read.
@@ -4119,14 +4127,16 @@ class RAGMemoryManager:
         direct_ids = []
         anchors = {}
         if note_query and kinds == ["ltm"] and guild_id:
-            # Overwrite older names in time order. The same tie breaks select the newest name per author.
-            latest = dict(self._db.execute(
-                "SELECT author_id,author FROM vectors WHERE guild_id=? "
-                "AND kind IN ('message','bot_output') AND author_id!='' "
-                "ORDER BY timestamp,created_at,rowid",
-                (str(guild_id),),
-            ))
-            people = [{"author_id": uid, "author": name} for uid, name in latest.items()]
+            # Read one current display name per account. The last inserted row wins an exact time tie.
+            latest = self._db.execute(
+                "SELECT person.author_id, (SELECT author FROM vectors "
+                "WHERE guild_id=? AND author_id=person.author_id AND author_id!='' "
+                "AND kind IN ('message','bot_output') ORDER BY timestamp DESC,created_at DESC,rowid DESC LIMIT 1) "
+                "FROM vectors AS person WHERE guild_id=? AND kind IN ('message','bot_output') "
+                "AND author_id!='' GROUP BY author_id",
+                (str(guild_id), str(guild_id)),
+            )
+            people = [{"author_id": uid, "author": name} for uid, name in latest]
             direct_ids = rank_subject_notes(rows, people, note_query, guild_id, _report_search_error)
         elif note_query and kinds == ["message", "bot_output"] and channel_id:
             anchors = rank_room_posts(rows, channel_id, exclude_ids or set(), note_query.text)

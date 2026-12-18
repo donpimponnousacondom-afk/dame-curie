@@ -40,6 +40,7 @@ WARM_CANDIDATES = 24
 WARM_OVERLAP_WEIGHT = 0.25
 DEFAULT_PASSIVE_FACTS = 5
 SHARED_NOTE_CACHE_ROWS = 8192
+SHARED_NOTE_CACHE_CHARS = 1024
 QUERY_MAX_CONTEXT = 320
 QUERY_LIVE_CUTOFF = 240
 WORD_BREAKS = str.maketrans(dict.fromkeys(string.punctuation + "“”‘’…¿¡", " "))
@@ -148,7 +149,10 @@ def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> li
         if not content or content in seen:
             continue
         seen.add(content)
-        words, tags, text = _shared_terms(content, tuple(fact.get("tags") or ()))
+        labels = tuple(fact.get("tags") or ())
+        size = len(content) + len(labels) + sum(map(len, labels))
+        terms_for_note = _shared_terms if size <= SHARED_NOTE_CACHE_CHARS else _shared_terms.__wrapped__
+        words, tags, text = terms_for_note(content, labels)
         matches = terms & words
         direct = len(aliases & words)
         if phrases:

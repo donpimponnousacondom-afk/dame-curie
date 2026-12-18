@@ -67,9 +67,9 @@ Adding a long-term fact does not delete older facts. The archive has no row limi
 
 The chat prompt reads channel headers in one SQLite snapshot. It loads bodies for the chosen transcript, recent name hints, older replies and the repetition check. It closes the snapshot before model or embedding requests. Edits keep their original sequence. Insertion order breaks creation time ties.
 
-Every semantic search selects eligible rows from SQLite again. It scores those rows against the turn's query vector. The process can reuse unchanged rows and vector lengths within 8,192 entries and a 48 MiB content budget. Temporary triggers evict local writes. A database version change clears the cache after a write from another connection. An open transaction reads directly without publishing its changes to the cache.
+Every semantic search selects eligible rows from SQLite again. It scores those rows against the turn's query vector. The process can reuse unchanged rows and vector lengths within 8,192 entries and a 48 MiB content budget. A scan that exceeds the estimated capacity reads directly without displacing smaller cached searches. Temporary triggers evict local writes. A database version change clears the cache after a write from another connection. An open transaction reads directly without publishing its changes to the cache.
 
-Shared recall reuses parsed metadata and terms by value. It checks visibility, expiry and query relevance on each call. The graph uses a case-insensitive name index for whole tokens.
+Shared recall reuses parsed metadata and terms by value. Text and tags over 1,024 characters bypass the terms cache. Larger metadata also bypasses its cache. It checks visibility, expiry and query relevance on each call. The graph uses a case-insensitive name index for whole tokens.
 
 ### Global note changes
 
