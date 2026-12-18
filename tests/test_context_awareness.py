@@ -636,7 +636,9 @@ def test_only_available_message_search_is_recommended() -> None:
     for enabled in (False, True):
         names = ["search_notes"] + (["search_messages"] if enabled else [])
         prompt = tool_system_prompt(names, {}, native=True)
-        assert ("Use search_messages for exact Discord posts" in prompt) is enabled
+        assert ("Use search_messages for live Discord" in prompt) is enabled
+        assert "search_transcript" not in prompt
+        assert "Quote only the speaker's own words" in prompt
 
 
 def test_tool_round_eviction_cannot_claim_a_lookup_was_lost() -> None:

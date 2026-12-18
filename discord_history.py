@@ -183,7 +183,7 @@ class SearchMessagesTool(Tool):
         return (
             coverage
             + f"{matched} matches on these pages, newest {len(results)} shown.\n"
-            + "\n".join(_excerpt(room, post, phrase) for room, post in results)
+            + "\n".join(_excerpt(room, post, phrase, self.bot.user.id) for room, post in results)
         )
 
     async def execute(
@@ -220,7 +220,7 @@ class SearchMessagesTool(Tool):
             size = PAGE_SIZE if phrase or author else cap + 1
             page = Page(channel, size)
             await page.read(str(message.id), phrase, author, before)
-            return _room_result(page, cap, phrase, target is None)
+            return _room_result(page, cap, phrase, target is None, self.bot.user.id)
         except (
             ValueError,
             TypeError,
@@ -235,7 +235,7 @@ class SearchMessagesTool(Tool):
             return f"Error searching messages: {detail}"
 
 
-def _room_result(page: Page, limit: int, phrase: str, here: bool) -> str:
+def _room_result(page: Page, limit: int, phrase: str, here: bool, own_id: int) -> str:
     """The cursor follows the last returned hit when a page has additional results."""
     name = getattr(page.channel, "name", "chat")
     place = "here" if here else f"in #{name} ({page.channel.id})"
@@ -253,15 +253,22 @@ def _room_result(page: Page, limit: int, phrase: str, here: bool) -> str:
     return (
         heading
         + ":\n"
-        + "\n".join(_excerpt(page.channel, post, phrase) for post in shown)
+        + "\n".join(_excerpt(page.channel, post, phrase, own_id) for post in shown)
     )
 
 
-def _excerpt(channel: Any, post: discord.Message, phrase: str) -> str:
+def _speaker_label(name: str, author_id: str, is_bot: bool, own_id: int) -> str:
+    """Distinguish our own past replies from another speaker in live and stored chat."""
+    label = f"{name} ({author_id})"
+    if author_id == str(own_id):
+        return f"you/{label}"
+    return f"{label} [bot]" if is_bot else label
+
+
+def _excerpt(channel: Any, post: discord.Message, phrase: str, own_id: int) -> str:
     """Identify both the room and speaker so the next lookup can use their IDs."""
     name = getattr(channel, "name", "chat")
     body = discord_message_excerpt(post, limit=MAX_EXCERPT, query=phrase)
-    return (
-        f"[#{name} ({channel.id}) - {post.id}] "
-        f"{post.author.display_name} ({post.author.id}): {body}"
-    )
+    author = post.author
+    speaker = _speaker_label(author.display_name, str(author.id), author.bot, own_id)
+    return f"[#{name} ({channel.id}) - {post.id}] {speaker}: {body}"
