@@ -42,6 +42,7 @@ def _bot(memory):
             "tools_enabled": False,
         },
         _drugged_until={},
+        ai_provider=SimpleNamespace(model="synthetic-model"),
         _guild_emojis={},
         _recent_users={},
         _conversation_watch={},

@@ -33,7 +33,7 @@ def make_bot(rows=None):
             "entity_memory_enabled": False, "footer_enabled": True,
             "footer_format": "CURRENT TEMPLATE MUST NOT BE RECONSTRUCTED",
         },
-        _drugged_until={}, _guild_emojis={}, _recent_users={},
+        _drugged_until={}, ai_provider=SimpleNamespace(model="synthetic-model"), _guild_emojis={}, _recent_users={},
         _conversation_watch={}, _tool_system_prompt=lambda *args, **kwargs: "",
         bot_name="Dame Curie", memory=Memory(rows if rows is not None else []),
         user=SimpleNamespace(display_name="Dame Curie", name="curie", id=1),

@@ -15212,6 +15212,9 @@ class DameCurieBot(commands.Bot):
         dynamic_parts.append(
             f"User: {message.author.display_name} ({message.author.id}, {user_kind}) | {local_now.strftime('%a %Y-%m-%d %H:%M %Z')} | Channel: #{channel_name} ({channel_id}, {channel_kind})"
         )
+        # Root, 18 December 2026: she knows the model that answers her.
+        # A provider reload replaces ai_provider, so read it each turn.
+        dynamic_parts.append(f"Your model for this reply: {self.ai_provider.model}")
         # ─── per-tier context budget ────────────────────────────────────
         # Every lookup tier below (long-term facts, recalled messages, cached
         # web results, cross-context facts, and the entity profile) used to be
