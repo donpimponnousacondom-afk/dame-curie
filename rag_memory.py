@@ -1049,7 +1049,7 @@ class RAGMemoryManager:
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS channel_recaps ("
             "id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, "
-            "timestamp TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL)"
+            "timestamp TEXT NOT NULL, last_id TEXT NOT NULL, content TEXT NOT NULL, sources TEXT NOT NULL)"
         )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_channel_recaps "
@@ -2973,7 +2973,7 @@ class RAGMemoryManager:
             return []
         rows = self._db.execute(
             "SELECT id, timestamp, content, sources FROM channel_recaps "
-            "WHERE guild_id=? AND channel_id=? ORDER BY timestamp, rowid",
+            "WHERE guild_id=? AND channel_id=? ORDER BY timestamp, length(last_id), last_id, rowid",
             (guild, channel),
         )
         result = []
@@ -3029,7 +3029,12 @@ class RAGMemoryManager:
                         raise RuntimeError("no conversation summarizer is configured")
                     batch, transcript = item
                     verify_sources(self._db, guild, channel, batch, self._summary_input_allowed)
-                    earlier = self.get_channel_recap(guild, channel)
+                    first = batch[0]
+                    earlier = [
+                        point for point in self.get_channel_recap(guild, channel)
+                        if (point.time, len(point.sources[-1][0]), point.sources[-1][0])
+                        < (first.timestamp, len(first.id), first.id)
+                    ]
                     response = await self._ltm_summarizer_fn(
                         recap_input(transcript, earlier), max_facts=max_facts
                     )
@@ -3068,28 +3073,34 @@ class RAGMemoryManager:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             verify_sources(self._db, guild, channel, batch, self._summary_input_allowed)
-            if earlier != self.get_channel_recap(guild, channel):
+            current = self.get_channel_recap(guild, channel)
+            if any(point not in current for point in earlier):
                 raise ValueError(f"the earlier recap of channel {channel} changed during summarization")
+            dependencies = {item.id: item.sources for item in earlier}
             for point in recap:
+                # An abbreviated correction can inherit the subject of an older point.
+                sources = dict.fromkeys(source for key in point.replaces for source in dependencies[key])
+                sources.update(dict.fromkeys((post.id, post.author_id) for post in point.sources))
                 self._db.executemany(
                     "DELETE FROM channel_recaps WHERE guild_id=? AND channel_id=? AND id=?",
                     [(guild, channel, mid) for mid in point.replaces],
                 )
                 mid = uuid.uuid4().hex
                 self._db.execute(
-                    "INSERT INTO channel_recaps (id, guild_id, channel_id, timestamp, content, sources) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (mid, guild, channel, point.sources[-1].timestamp, point.summary,
-                     json.dumps([(post.id, post.author_id) for post in point.sources])),
+                    "INSERT INTO channel_recaps (id, guild_id, channel_id, timestamp, last_id, content, sources) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (mid, guild, channel, point.sources[-1].timestamp, point.sources[-1].id,
+                     point.summary, json.dumps(list(sources))),
                 )
                 self._db.executemany(
                     "INSERT INTO summary_evidence (message_id, note_id) VALUES (?,?)",
-                    [(post.id, mid) for post in point.sources],
+                    [(post_id, mid) for post_id, _ in sources],
                 )
             if recap:
                 self._db.execute(
                     "DELETE FROM channel_recaps WHERE id IN (SELECT id FROM channel_recaps "
-                    "WHERE guild_id=? AND channel_id=? ORDER BY timestamp DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                    "WHERE guild_id=? AND channel_id=? ORDER BY timestamp DESC, length(last_id) DESC, "
+                    "last_id DESC, rowid DESC LIMIT -1 OFFSET ?)",
                     (guild, channel, MAX_RECAP_POINTS),
                 )
             for note in notes:

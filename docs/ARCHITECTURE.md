@@ -75,13 +75,15 @@ The database commits new notes and input digests together, including when there 
 
 ### Rolling channel recap
 
-Each background batch produces two separate lists in one model call. Global facts keep durable information. The recap keeps temporary decisions, concrete corrections and unfinished work in the original channel. This adds no model call to a chat turn.
+Each background batch produces two separate lists in one model call. Global facts keep durable information and corrections to it. The recap keeps temporary decisions and unfinished work in the original channel. This adds no model call to a chat turn.
 
 The next batch includes up to eight earlier points for that channel. Only numbered new posts supply evidence. The model can add up to three recap points per batch. A verified later point can replace an earlier one by its label. An older batch cannot replace a newer point. A malformed recap stops the write, including its facts and input receipts.
 
-The database keeps the latest eight points per channel. When a source leaves the transcript or its text changes, the linked recap point expires. A cleared channel loses its recap. The reader rechecks the source blacklist. The separate global facts can outlive the transcript.
+The database keeps the latest eight points per channel. A correction inherits the source links of the point it replaces. When a source leaves stored channel memory or its text changes, the linked recap point expires. A cleared channel loses its recap. The reader rechecks the source blacklist. The separate global facts can outlive the transcript.
 
-When history and long-term recall are active, a server prompt can include the recap without a query match. It skips points whose cited posts are all visible. The newest complete entries get up to 1,400 characters and at most one third of the existing long-term budget. The prompt shows them oldest first. The recent transcript takes precedence.
+When history and long-term recall are active, a server prompt can include the recap without a query match. A zero fact limit also disables the recap. It skips points whose cited posts are all visible in full. The newest complete entries get up to 1,400 characters and at most one third of the existing long-term budget. The prompt shows them oldest first inside the channel transcript. Under pressure the recap goes before the recent chat.
+
+Recaps start with new batches. Posts that already have a receipt do not get a second extraction on upgrade. A rollback to #81 leaves the recap table, triggers and source links in place. Posts processed on that version also keep their receipts after the next upgrade.
 
 The tool directory maps eligible built-in names to groups. `more_tools` reports the available members. The admin tool `update_server_prompt` uses the current server or DM if the caller omits `server_id`. It requires `text`. An explicit empty string clears the prompt.
 

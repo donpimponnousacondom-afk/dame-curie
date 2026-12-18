@@ -180,6 +180,7 @@ def test_summary_payload_at_the_http_boundary(
     system, transcript = payload["messages"]
     assert system["role"] == "system" and "quote" in system["content"]
     assert '"recap"' in system["content"] and "replaces" in system["content"]
+    assert "A correction to a durable fact goes in facts" in system["content"]
     assert transcript["role"] == "user" and "The lake is beautiful today." in transcript["content"]
     assert payload == {"model": "model", "messages": [system, transcript], **settings}
     bot._release_ai_slot.assert_awaited_once()
