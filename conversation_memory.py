@@ -380,11 +380,22 @@ def fact_hold_reason(db: sqlite3.Connection, note: Note, self_id: str) -> str:
     # A question alone cannot support an answer, even when both posts are cited.
     if any(post.author_id == self_id for post in note.sources):
         return "self"
-    retirement = db.execute(
-        "SELECT max(json_extract(metadata,'$.retirement.time')) FROM vectors "
-        "WHERE kind='ltm_revision' AND content=?",
-        (note.summary,),
-    ).fetchone()[0]
+    # An automatic correction retires this wording only for the posts that supplied it.
+    # Earlier versions recorded only the new note's link to its single predecessor.
+    retirement, corrected = db.execute(
+        "SELECT max(json_extract(v.metadata,'$.retirement.time')), count(DISTINCT src.value) "
+        "FROM vectors v LEFT JOIN json_each(v.metadata,'$.source_message_ids') src "
+        "ON src.value IN (SELECT value FROM json_each(?)) "
+        "AND (json_extract(v.metadata,'$.correction_source_ids') IS NOT NULL OR EXISTS ("
+        "  SELECT 1 FROM vectors newer WHERE newer.kind IN ('ltm','ltm_revision') "
+        "  AND json_valid(newer.metadata) AND json_extract(newer.metadata,'$.source')='auto_summary' "
+        "  AND json_extract(newer.metadata,'$.supersedes[0]')=v.id"
+        ")) "
+        "WHERE v.kind='ltm_revision' AND v.content=?",
+        (json.dumps([post.id for post in witnesses]), note.summary),
+    ).fetchone()
+    if corrected == len(witnesses):
+        return "retired"
     if retirement and max(note_time(post.timestamp) for post in witnesses) <= note_time(
         retirement
     ):

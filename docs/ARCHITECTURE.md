@@ -79,6 +79,8 @@ The watcher selects individual messages for a background check. It uses the auxi
 
 Each room keeps its admitted posts in order. A waiting foreground reply takes priority. An edit replaces the queued text and invalidates a request for the previous version. A deletion withdraws the pending check. The queue includes active work and holds up to 256 posts across 20 workers. Each unused worker reserves one slot for a new room. Waiting rooms get a turn before a worker resumes a backlog. An overflow reports the affected post in the log and the next prompt. Pending checks are in memory and stop on restart. The prompt and `context_status` show the room's pending count.
 
+Queued background writes check the embedding cache again before a request. A fact and its identical profile copy can share one request. Each write still checks its own source for edits. A database failure stops that operation and reports the cause.
+
 A profile copy uses the embedding from the copy and the current shared note for its text, visibility and expiry. Deleting the shared note also removes that copy from recall. Profile facts already in the prompt do not consume shared note slots again. Graph hints identify chat extraction or site indexing. They are separate from notes.
 
 ### Global note changes
@@ -102,6 +104,8 @@ The scheduler takes one batch per room in turn. Each batch contains up to 40 who
 A failure stops that room and reports its cause. Automatic processing waits ten minutes before it retries a rejected citation in smaller groups. Other failures wait one hour. Other rooms continue. An explicit command stops at the failure. Failed input stays pending while its source messages remain available in the window.
 
 The notes keep the existing global visibility. Metadata records the channel, server, source post IDs, speaker IDs and time of the last cited post. The extractor checks the quote in memory. An explicit edit to a note removes the old attribution.
+
+A correction records which earlier automatic fact it replaced. The reader also checks older corrections that stored this link only on the newer note. A later edit to an old source can repeat the superseded wording. The archive keeps that version out of recall when only the original posts support it. New evidence and explicit administrator saves can confirm the wording again.
 
 The database commits new notes and input digests together, including when there are no new facts. The digest covers the post and its original reply ID. Moving the window cannot change the digest. An edit to the source text retires the linked automatic note from recall and keeps its archived text. An operator replacement stays active. The database removes the receipt when the original leaves the transcript. The note can outlive that post. Earlier facts stay intact. The separate REM loop stays off.
 
