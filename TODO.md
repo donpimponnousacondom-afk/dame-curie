@@ -43,9 +43,9 @@ Root, 16 December 2026: remove it. The containers, the image, the model volume a
 
 - [ ] Partial batch results. When one native call in a batch fails, mark the calls that succeeded, so she does not run a live call twice. Dame Curie asked for this on 1 November 2026.
 - [ ] Tool-call batching, remaining part: the Codex and Claude Code partition (read-only calls in parallel, mutating calls serial in order). Today every call in a batch starts at once, but `shell` takes one bot-wide class lock, so batched shells run serially and one long shell blocks shells in every channel.
-- [ ] Recall can duplicate rows that are already in the current-channel transcript.
-- [ ] The automatic web search runs on the smoke-task preamble text and stores junk web results.
-- [ ] Word triggers that remain: 8 places act on words in her output and 13 on words in user input (inventory of 1 November 2026; #75 removed the sticker word match). Root decides each one. The list is in the known open items of [docs/STATUS.md](docs/STATUS.md).
+- [x] #77 and #79 exclude visible message IDs from older chat recall.
+- [x] #80 removes the automatic web search that stored results from the smoke task preamble.
+- [ ] Root decides each remaining word trigger. See the inventory in [docs/STATUS.md](docs/STATUS.md).
 
 ## Held by root, not tasks
 

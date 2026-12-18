@@ -328,7 +328,6 @@ def embedding_status(
 RECENCY_TAU_SECONDS = 14 * 86400.0
 
 MAX_MEMORY_CHARS = 1000
-MAX_LTM_LINES = 999
 DEFAULT_REM_EVENT_BUFFER_MAX = 500
 
 # ─── global user entity memory ──────────────────────────────────────────
@@ -2111,16 +2110,6 @@ class RAGMemoryManager:
                 (ch,),
             ).fetchone()
             return (str(row["id"]) if row else mid), False
-        # Prune if exceeding max
-        count_row = self._db.execute(
-            "SELECT COUNT(*) as c FROM vectors WHERE kind='ltm'"
-        ).fetchone()
-        if count_row and count_row["c"] > MAX_LTM_LINES:
-            excess = count_row["c"] - MAX_LTM_LINES
-            self._db.execute(
-                "DELETE FROM vectors WHERE id IN (SELECT id FROM vectors WHERE kind='ltm' ORDER BY created_at ASC LIMIT ?)",
-                (excess,),
-            )
         # Embed in background
         self._spawn(self._embed_and_store(mid, content))
         return mid, True

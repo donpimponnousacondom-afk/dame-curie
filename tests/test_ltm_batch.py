@@ -1,5 +1,6 @@
 """Tests for RAGMemoryManager.apply_ltm_batch."""
 import asyncio
+from pathlib import Path
 
 from rag_memory import RAGMemoryManager
 
@@ -11,6 +12,25 @@ def _run(coro):
         return loop.run_until_complete(coro)
     finally:
         loop.close()
+
+
+def test_adding_a_fact_keeps_prior_manual_and_automatic_facts(tmp_path: Path) -> None:
+    """A fact write must keep the entire archive, even above the former cap."""
+    mgr = RAGMemoryManager(str(tmp_path))
+    mgr._db.executemany(
+        "INSERT INTO vectors (id,kind,content,timestamp,created_at,metadata) "
+        "VALUES (?,'ltm',?,'2026-10-12T10:00:00',?,?)",
+        [
+            (f"m{i}", f"lantern event {i}", i, '{"source":"auto_summary"}' if i else "{}")
+            for i in range(3415)
+        ],
+    )
+    old = mgr.get_long_term_memory()
+    new_id = asyncio.run(mgr.add_long_term_memory("Another unique fact here."))
+    current = mgr.get_long_term_memory()
+    assert len(current) == len(old) + 1
+    assert [row for row in current if row["id"] != new_id] == old
+    mgr._db.close()
 
 
 def test_apply_ltm_batch_edits(tmp_path):

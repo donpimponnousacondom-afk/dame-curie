@@ -53,6 +53,10 @@ Discord `search_messages` accepts a literal phrase in the message text, an `auth
 
 A phrase alone can also check up to 50 posts in each of eight other server channels. In this channel, the excerpt shows the matching passage. In other channels it keeps the original prefix preview. It skips channels on the blacklist and channels where the bot cannot read history. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
+The model decides when to call web search. The harness no longer searches the web before the first model call because of words in a message. The separate YouTube link handler stays active. Configured search memory can still save results from a tool call.
+
+Adding a long-term fact does not delete older facts. The archive has no row limit on insert. Prompt limits, duplicate detection and explicit edits and deletions still apply.
+
 The tool directory maps eligible built-in names to groups. `more_tools` reports the available members. The admin tool `update_server_prompt` uses the current server or DM if the caller omits `server_id`. It requires `text`. An explicit empty string clears the prompt.
 
 Tool-tail history retains at most **96,000 characters / 42 messages**; the newest call/result group initially caps at **24,000 characters** and can shrink to **16,000**. Older results are compacted to **8,000 characters** first, and older groups are evicted after that. Each eviction writes an INFO log line. The tool tail of the current turn has its own allowance on top of the prompt budget, so a long tool turn does not lose its own history to the memory and catalog blocks, and plain chat prompts do not grow. Call/result pair IDs survive; payloads and reasoning are **not** guaranteed intact, including the just-executed native batch. Mandatory tool `explanation` remains required, with history elision; changing that policy is root's pending decision.

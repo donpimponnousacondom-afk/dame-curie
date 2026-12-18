@@ -11982,50 +11982,6 @@ class DameCurieBot(commands.Bot):
                                     local_media_bytes += decoded_bytes
                                     pre_images.append(raw)
 
-            # Auto web_search for queries about new/recent AI models, releases, current events.
-            # This is code logic (not a prompt rule) to ensure the bot looks up the most
-            # available up-to-date info from search + Intel-fed memory when the topic
-            # indicates it might be "lost" or guessing otherwise. Only when tools enabled.
-            if (
-                content
-                and self._control.get("tools_enabled", True)
-                and "web_search" in self.tools
-                and "web_search"
-                not in set(self._control.get("disabled_tools", []) or [])
-                and DameCurieBot._needs_up_to_date_info(content)
-            ):
-                try:
-                    q = DameCurieBot._extract_search_query(content)
-                    if q:
-                        search_res = await self.tools["web_search"].execute(
-                            message, query=q, max_results="5"
-                        )
-                        if search_res and not str(search_res).lower().startswith(
-                            "error"
-                        ):
-                            pre_results.append(
-                                "Web search (auto for up-to-date info on this topic): "
-                                f"{search_res}"
-                            )
-                        elif search_res:
-                            # The existing error check routes the result here, not
-                            # into the results, so a failed search is not mistaken for none.
-                            # WebSearchTool redacts its error text. A second pass would let
-                            # the header pattern remove the "caused by" chain.
-                            reason = " ".join(str(search_res).split())
-                            failure = (
-                                f"Automatic web search failed ({reason}). "
-                                "No search results were retrieved."
-                            )
-                            logger.warning(failure)
-                            pre_failures.append(failure)
-                except Exception as e:
-                    failure = (
-                        f"Automatic web search failed ({describe_failure(e)}). "
-                        "No search results were retrieved."
-                    )
-                    logger.warning(failure)
-                    pre_failures.append(failure)
             return pre_results, pre_images, pre_failures
 
         async def _build_msgs():
@@ -12122,40 +12078,16 @@ class DameCurieBot(commands.Bot):
                 }
             )
         if pre_tool_results:
-            # General pre-tool results (YouTube + auto current-info searches etc.)
-            yt_only = [r for r in pre_tool_results if "youtube" in r.lower()]
-            search_only = [
-                r
-                for r in pre_tool_results
-                if "web search" in r.lower() and "youtube" not in r.lower()
-            ]
-            other = [
-                r for r in pre_tool_results if r not in yt_only and r not in search_only
-            ]
-
-            injection_parts = []
-            if yt_only:
-                injection_parts.append(
-                    "YouTube tool was auto-invoked for the link(s) above. "
-                    "Use this data (transcript, timestamps, frames) to answer; "
-                    "do not just describe a thumbnail.\n\n" + "\n\n".join(yt_only)
-                )
-            if search_only:
-                injection_parts.append(
-                    "Fresh web search results were automatically retrieved for recent/current events or new models in your question. "
-                    "Use the most up-to-date information from these results (and long-term memory if relevant) rather than guessing or using old knowledge.\n\n"
-                    + "\n\n".join(search_only)
-                )
-            if other:
-                injection_parts.append("\n\n".join(other))
-
-            if injection_parts:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": "\n\n".join(injection_parts),
-                    }
-                )
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "YouTube tool was auto-invoked for the link(s) above. "
+                        "Use this data (transcript, timestamps, frames) to answer; "
+                        "do not just describe a thumbnail.\n\n" + "\n\n".join(pre_tool_results)
+                    ),
+                }
+            )
             youtube_media = []
             for img in pre_tool_images:
                 key = hashlib.sha256(img.encode("ascii")).hexdigest()
@@ -14315,169 +14247,6 @@ class DameCurieBot(commands.Bot):
             names, descriptions, native=native, background=JOB_TURN.get(),
             discoverable=discoverable, has_plugins=has_plugins,
         )
-
-    _CASUAL_ONLY_RE = re.compile(
-        r"^(?:lol+|lmao+|lmfao+|rofl+|wym|wyd|wsg|gm+|gn+|ok(?:ay)?|k+|yeah|"
-        r"yep|nah|sup|hi+|hey+|yo+|thanks?|ty|np)[\s?!.]*$",
-        re.I,
-    )
-    _EXPLICIT_LOOKUP_RE = re.compile(
-        r"(?i)(?:"
-        r"look(?:\s+it|\s+this|\s+that)?\s+up"
-        r"|search\s+(?:for|the\s+web|the\s+internet|online|that|this|it)"
-        r"|web\s*search"
-        r"|google(?:\s+it|\s+this|\s+that|\s+for|\s+\S{2,})"
-        r"|find\s+out"
-        r"|check\s+(?:online|the\s+web)"
-        r"|on\s+the\s+(?:web|internet)"
-        r"|look\s+online"
-        r")"
-    )
-    _LOOKUP_PREFIX_RE = re.compile(
-        r"(?i)^(?:hey[, ]+|please\s+|can you\s+|could you\s+)?"
-        r"(?:look(?:\s+it|\s+this|\s+that)?\s+up|search\s+for|"
-        r"google(?:\s+for)?|find\s+out)\s*[:\-]?\s*"
-    )
-    _CURRENT_INFO_PHRASES = (
-        "new model",
-        "latest model",
-        "just released",
-        "newly released",
-        "released today",
-        "this week",
-        "this morning",
-        "last night",
-        "frontier",
-        "new llm",
-        "new ai model",
-        "gpt-5",
-        "claude 4",
-        "gemini 2",
-        "llama 4",
-        "new grok",
-        "model drop",
-        "announced",
-        "launch",
-        "update on",
-        "what's new",
-        "whats new",
-        "current version of",
-        "who won",
-        "what's the score",
-        "whats the score",
-        "final score",
-        "box score",
-        "stock price",
-        "share price",
-        "price of",
-        "weather in",
-        "weather today",
-        "what's the weather",
-        "whats the weather",
-        "the forecast",
-        "news about",
-        "breaking news",
-        "out now",
-        "is it out",
-        "did they announce",
-    )
-    _AI_TOPIC_WORDS = (
-        "gpt",
-        "claude",
-        "gemini",
-        "llama",
-        "grok",
-        "mistral",
-        "qwen",
-        "deepseek",
-        "model",
-        "llm",
-        "hugging face",
-        "openai",
-        "anthropic",
-        "xai",
-        "meta ai",
-        "benchmark",
-        "paper",
-        "release",
-    )
-    _RECENCY_WORDS = (
-        "latest",
-        "new",
-        "recent",
-        "today",
-        "tonight",
-        "announced",
-        "released",
-        "2025",
-        "2026",
-        "january",
-        "february",
-        "march",
-        "april",
-        "june",
-        "july",
-        "august",
-        "september",
-        "october",
-        "november",
-        "december",
-    )
-
-    @staticmethod
-    def _needs_up_to_date_info(text: str) -> bool:
-        """When the bot should proactively search instead of guessing.
-
-        Fires on explicit lookup intent and current-event / fresh-topic
-        signals. Does not fire on banter like "lol" even if a glued reply
-        blob mentions a model drop. A fresh-topic hit also needs its AI-topic
-        word in the same sentence, so a status request that happens to name a
-        "model" column and mention "no new jobs" is not read as asking about a
-        model release. Not a prompt instruction - runtime logic.
-        """
-        if not text:
-            return False
-        t = DameCurieBot._plain_user_text(text).lower()
-        if not t or DameCurieBot._CASUAL_ONLY_RE.match(t):
-            return False
-        if DameCurieBot._EXPLICIT_LOOKUP_RE.search(t):
-            return True
-        if any(s in t for s in DameCurieBot._CURRENT_INFO_PHRASES):
-            return True
-        # `_plain_user_text` already collapsed the whitespace, so punctuation is
-        # the only clause boundary left to split on. One sentence that mixes
-        # both signals still fires: this separates unrelated clauses, it is not
-        # an intent classifier.
-        return any(
-            any(k in sentence for k in DameCurieBot._AI_TOPIC_WORDS)
-            and any(r in sentence for r in DameCurieBot._RECENCY_WORDS)
-            for sentence in re.split(r"[.!?;]+\s+", t)
-        )
-
-    @staticmethod
-    def _plain_user_text(text: str) -> str:
-        """User words only - strip reply-context blobs glued onto the turn."""
-        t = str(text or "")
-        t = re.sub(r"\[Latest message replies to[^\]]*\]", " ", t, flags=re.IGNORECASE)
-        t = re.split(
-            r"\n?\[Latest message replies to", t, maxsplit=1, flags=re.IGNORECASE
-        )[0]
-        t = re.sub(r"\[RESPOND TO THIS\]\s*", "", t, flags=re.IGNORECASE)
-        return " ".join(t.split()).strip()
-
-    @staticmethod
-    def _extract_search_query(text: str) -> str:
-        """Turn user question into a good search query for up-to-date info."""
-        t = DameCurieBot._plain_user_text(text)
-        t = DameCurieBot._LOOKUP_PREFIX_RE.sub("", t).strip()
-        if len(t) > 120:
-            cut = t[:120]
-            t = cut.rsplit(" ", 1)[0] or cut
-        year = str(datetime.now(timezone.utc).year)
-        markers = DameCurieBot._RECENCY_WORDS + (year,)
-        if t and not any(w in t.lower() for w in markers):
-            t += f" {year}"
-        return t
 
     @staticmethod
     def _message_content_chars(message: dict) -> int:

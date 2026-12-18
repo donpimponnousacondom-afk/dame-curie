@@ -110,6 +110,7 @@ How to revert one change:
 | #77 | `git log --grep '(#77)'` | 18 December 2026. Chat memory keeps distinct message IDs. The prompt uses brief notes for completed calls and shorter previews for older chat. Search can recover the matching passage. Recall leaves room for corrections. Casual chat has brief reply guidance. | Missing details in older messages, stale facts, or a reply that repeats a tool receipt. |
 | #78 | `git log --grep '(#78)'` | 18 December 2026. Chat ranks eligible shared notes before the item limit. A mention can recall the account's latest post here. Discord search accepts an author ID and an earlier page. A miss shows the scope of the search. | Missing memories about someone else or a claim that someone never spoke. |
 | #79 | `git log --grep '(#79)'` | 18 December 2026. A typed name or ID can retrieve the speaker's earlier replies in this channel. Chat follows reply links within the five existing message slots. | Missing context for old exchanges or a post attributed to the wrong speaker. |
+| #80 | `git log --grep '(#80)'` | 18 December 2026. The model chooses web search. Adding a fact keeps existing long-term memory above 999 rows. | Unrequested searches or loss of old facts after a write. |
 
 ### Known open items
 
@@ -141,10 +142,9 @@ How to revert one change:
   only from streamed responses. It is off while native calls are on.
 - **Word triggers that remain.** An inventory on 1 November 2026 found
   9 places that act on words in her output and 13 that act on words in
-  user input. #75 removed the sticker word match, so 8 remain in her
-  output. Root decides each one. Examples:
-  - `_needs_up_to_date_info` runs a web search before the model call on
-    words in the user message.
+  user input. #75 removed the sticker word match. #80 removed automatic
+  web search. That leaves 8 output and 12 input entries from that inventory.
+  Root decides each one. Two examples follow.
   - `VISUAL_REFERENCE_RE` attaches earlier images on words such as
     "image" or "look at".
   - `_sensitive_context_text` marks a stored fact private on words such
