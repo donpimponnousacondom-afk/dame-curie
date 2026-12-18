@@ -510,8 +510,65 @@ def test_topic_recall_finds_the_matching_passage_after_154_posts(
         assert "[...]" in text
         assert (
             text.index("cracked teapot")
-            < text.index("Recent relevant messages (background):") + 400
+            < text.index("Related posts (selected excerpts):") + 400
         )
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+@pytest.mark.parametrize("elsewhere", [False, True])
+@pytest.mark.parametrize("busy", [False, True])
+def test_speaker_words_beat_newer_paraphrases_after_a_topic_change(
+    archive: rag.RAGMemoryManager, by_id: bool, elsewhere: bool, busy: bool,
+) -> None:
+    """A speaker plus a topic can find the original outside the recent transcript."""
+    from test_channel_search import room
+
+    msg = _message()
+    msg.guild = SimpleNamespace(id=20, me=object())
+    forum = room(32)
+    msg.guild.text_channels = [forum]
+    msg.channel_mentions = [forum] if elsewhere else []
+    msg.mentions = [SimpleNamespace(id=84, display_name="Fern")] if by_id else []
+    bot = _bot(archive, {
+        "entity_memory_enabled": False, "long_term_memory_enabled": True, "memory_history_messages": 5,
+    })
+    bot.config = SimpleNamespace(RAG_WEB_STORE_ENABLED=False)
+    bot._in_blacklisted_place = lambda place: False
+    bot._store_warm_query_vector = DameCurieBot._store_warm_query_vector.__get__(bot)
+    raw = np.eye(8, dtype=np.float32)
+    target = "32" if elsewhere else "123"
+    rows = [("410", "84", "Fern", "I'll bring the mug with the chip.", 1)]
+    rows.extend((str(i), "1", "Queen", "Fern promised a chipped mug. A chip.", 0) for i in range(411, 423))
+    rows.append(("423", "84", "Fern", "Can we go sailing?", 1))
+    if busy:
+        rows.extend((str(i), "45", "Joy", "A different topic.", 0) for i in range(424, 490))
+    archive._db.executemany(
+        "INSERT INTO vectors (id,kind,content,embedding,embedding_backend,timestamp,created_at,"
+        "guild_id,channel_id,author,author_id,source,metadata) "
+        "VALUES (?,'bot_output',?,?,?,'2026-10-12T12:00:00Z',?,'20',?,?,?,'bot',?)",
+        [(mid, text, raw[axis].tobytes(), archive.embedding_backend, int(mid), target, name, uid,
+          json.dumps({"author_is_bot": True})) for mid, uid, name, text, axis in rows],
+    )
+    source = "<@84>" if by_id else "Fern"
+    prompt = asyncio.run(DameCurieBot._build_messages(bot, msg, f"What did {source} say about the chip?"))
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    asyncio.run(provider.generate_response(prompt))
+    payload = json.loads(json.dumps(provider._session.payloads[0]))
+    assert payload == {"model": "model", "messages": prompt, **settings}
+    text = "\n".join(row["content"] for row in payload["messages"])
+    assert text.count("I'll bring the mug with the chip.") == 1
+    line = next(line for line in text.splitlines() if "the mug with the chip" in line)
+    assert "Fern(84) [bot]" in line and "post 410" in line
+    assert ("in <#32>" in line) is elsewhere
+    if elsewhere:
+        for rooms, blocked in (([], False), ([forum, room(33)], False), ([forum], True)):
+            msg.channel_mentions = rooms
+            bot._in_blacklisted_place = lambda place, blocked=blocked: blocked
+            another = asyncio.run(DameCurieBot._build_messages(bot, msg, f"What did {source} say about the chip?"))
+            assert "the mug with the chip" not in str(another)
 
 
 def test_new_text_cannot_contaminate_other_rooms(archive: rag.RAGMemoryManager) -> None:
@@ -722,3 +779,45 @@ def test_late_retry_cannot_put_older_evidence_first(
     )
     hits = archive.find_global_notes("Marigold")
     assert [row["id"] for row in hits] == ["n2", "n1", "n0"]
+
+
+@pytest.mark.parametrize("reason", ["ambiguous", "rename", "downvote", "blocked", "feedback", "ordinary"])
+def test_speaker_match_requires_current_independent_evidence(
+    archive: rag.RAGMemoryManager, reason: str,
+) -> None:
+    """An ID can disambiguate a speaker. It cannot restore a disallowed or downvoted source."""
+    from note_recall import NoteQuery
+
+    uid = "180000000000000031"
+    db = archive._db
+    vector = np.eye(8, dtype=np.float32)[1].tobytes()
+    db.execute(
+        "UPDATE vectors SET author='Will',embedding=?,embedding_backend=?, content='The seagull flew away.' WHERE id='50'",
+        (vector, archive.embedding_backend),
+    )
+    if reason in {"ambiguous", "rename"}:
+        db.execute(
+            "INSERT INTO vectors (id,kind,author_id,author,guild_id,channel_id,content,timestamp,created_at) "
+            "VALUES('51','bot_output',?,?,'20','32','Another sentence.','2026-10-13T12:00:00Z',2)",
+            (uid, "Cashew") if reason == "rename" else ("876", "Will"),
+        )
+    if reason == "blocked":
+        archive._summary_input_allowed = lambda g, c, u, mid: mid != "50"
+    if reason == "downvote":
+        db.execute("UPDATE vectors SET downvotes=1 WHERE id='50'")
+    if reason == "feedback":
+        db.execute(
+            "INSERT INTO vectors (id,kind,content,timestamp,created_at,embedding_backend,embedding) VALUES ('n','negative','example','',3,?,?)",
+            (archive.embedding_backend, vector),
+        )
+
+    def find(text: str) -> list[dict]:
+        """Run the same literal ranking and feedback filter as the Discord turn."""
+        return asyncio.run(archive.rag_search(
+            "python", kinds=["message", "bot_output"], guild_id="20", channel_id="123", exact_guild=True,
+            min_similarity=0.8, note_query=NoteQuery(text, set(), set(), "32"),
+        ))
+
+    name = "I will feed a seagull" if reason == "ordinary" else "Ask Will about the seagull"
+    assert not find(name)
+    assert bool(find(f"Ask {uid} about the seagull")) is (reason in {"ambiguous", "rename", "ordinary"})

@@ -22,6 +22,7 @@ class NoteQuery:
     text: str
     mentions: set[str]
     excluded: set[str]
+    room: str = ""
 
     def aliases(self, people: list[dict]) -> dict[str, set[str]]:
         """A bare display name can stand for one account only. Prefer explicit IDs."""
@@ -40,6 +41,20 @@ class NoteQuery:
             if len(ids) == 1 and (uid := next(iter(ids))) in aliases:
                 aliases[uid].add(name)
         return aliases
+
+    def subjects(self, aliases: dict[str, set[str]], terms: set[str]) -> set[str]:
+        """Distinguish a named account from a short common word inside a sentence."""
+        wording = "".join(c if c.isalnum() else " " for c in self.text).split()
+        proper_names = {word.casefold() for word in wording[1:] if word[0].isupper()}
+        return {
+            uid
+            for uid, group in aliases.items()
+            if uid in self.mentions or uid in terms
+            or any(
+                name != uid and (len(name) >= 5 or name in proper_names or terms == {name})
+                for name in group
+            )
+        }
 
 
 def note_words(text: str) -> list[str]:
@@ -67,18 +82,7 @@ def rank_subject_notes(
     if not aliases:
         return []
     terms = set(note_words(query.text))
-    wording = "".join(c if c.isalnum() else " " for c in query.text).split()
-    proper_names = {word.casefold() for word in wording[1:] if word[0].isupper()}
-    # A short word in a sentence needs another clue. A name on its own is a useful query.
-    subjects = query.mentions | {
-        uid
-        for uid, group in aliases.items()
-        if uid in terms
-        or any(
-            name != uid and (len(name) >= 5 or name in proper_names or terms == {name})
-            for name in group
-        )
-    }
+    subjects = query.subjects(aliases, terms)
     topics = {word for word in terms if len(word) >= 4} - COMMON_TERMS
     anchors = {name.split()[0] for group in aliases.values() for name in group}
     topics.difference_update(
@@ -184,17 +188,28 @@ def rank_room_posts(
     rows: list[sqlite3.Row],
     channel: str,
     excluded: set[str],
-    live: str,
+    query: NoteQuery,
+    people: list[dict],
+    allowed: Callable[[str, str, str, str], bool] | None,
 ) -> dict[str, str]:
-    """Find older posts in this room by distinctive words in the current question."""
-    terms = {word for word in note_words(live) if len(word) >= 4} - COMMON_TERMS
-    if len(terms) < 2:
+    """Prefer a speaker's own post about a topic over later messages repeating it."""
+    words = set(note_words(query.text))
+    terms = {word for word in words if len(word) >= 4} - COMMON_TERMS
+    aliases = query.aliases(people)
+    speakers = query.subjects(aliases, words)
+    room = query.room or channel
+    terms.discard(room)
+    terms.difference_update(
+        word for group in aliases.values() for name in group for word in name.split()
+    )
+    if not terms or (not speakers and (room != channel or len(terms) < 2)):
         return {}
     frequency: Counter[str] = Counter()
+    attributed: Counter[str] = Counter()
     candidates = []
     total = 0
     for row in rows:
-        if row["channel_id"] != channel or row["id"] in excluded or row["downvotes"]:
+        if row["channel_id"] != room or row["id"] in excluded or row["downvotes"]:
             continue
         total += 1
         content = row["content"].casefold()
@@ -202,21 +217,27 @@ def rank_room_posts(
             continue
         hits = terms.intersection(note_words(content))
         frequency.update(hits)
-        if len(hits) >= 2:
-            candidates.append((row["id"], row["timestamp"], hits))
+        speaker = row["author_id"] in speakers
+        if not hits or not (speaker or (room == channel and len(hits) >= 2)):
+            continue
+        if speaker and allowed and not allowed(row["guild_id"], room, row["author_id"], row["id"]):
+            continue
+        if speaker:
+            attributed.update(hits)
+        candidates.append((row["id"], row["timestamp"], hits, speaker))
     ranked = []
-    for mid, when, hits in candidates:
-        # Repeated labels and boilerplate provide little evidence of the topic.
+    for mid, when, hits, speaker in candidates:
+        # Other speakers can repeat one original in a quiet room.
         distinct = sorted(
             (frequency[word], word)
             for word in hits
-            if frequency[word] <= max(1, total // 4)
+            if frequency[word] <= max(1, total // 4) or (speaker and attributed[word] == 1)
         )
-        if len(distinct) >= 2:
+        if len(distinct) >= (1 if speaker else 2):
             score = sum(math.log((total + 1) / count) for count, _ in distinct)
-            ranked.append((score, when, mid, distinct[0][1]))
+            ranked.append((speaker, score, when, mid, distinct[0][1]))
     ranked.sort(reverse=True)
-    return {mid: anchor for _, _, mid, anchor in ranked}
+    return {mid: anchor for _, _, _, mid, anchor in ranked}
 
 
 def topic_excerpt(text: str, anchor: str, limit: int) -> str:

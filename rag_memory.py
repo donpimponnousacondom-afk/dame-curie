@@ -4126,7 +4126,8 @@ class RAGMemoryManager:
         results = []
         direct_ids = []
         anchors = {}
-        if note_query and kinds == ["ltm"] and guild_id:
+        people = []
+        if note_query and guild_id and kinds in (["ltm"], ["message", "bot_output"]):
             # Read one current display name per account. The last inserted row wins an exact time tie.
             latest = self._db.execute(
                 "SELECT person.author_id, (SELECT author FROM vectors "
@@ -4137,9 +4138,12 @@ class RAGMemoryManager:
                 (str(guild_id), str(guild_id)),
             )
             people = [{"author_id": uid, "author": name} for uid, name in latest]
+        if note_query and kinds == ["ltm"] and guild_id:
             direct_ids = rank_subject_notes(rows, people, note_query, guild_id, _report_search_error)
         elif note_query and kinds == ["message", "bot_output"] and channel_id:
-            anchors = rank_room_posts(rows, channel_id, exclude_ids or set(), note_query.text)
+            anchors = rank_room_posts(
+                rows, channel_id, exclude_ids or set(), note_query, people, self._summary_input_allowed,
+            )
             direct_ids = list(anchors)
         # Bound feedback checks for literal matches just as for semantic matches.
         direct_ids = direct_ids[:MAX_SUBJECT_NOTES * over_fetch]

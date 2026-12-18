@@ -408,7 +408,7 @@ from rag_memory import (  # noqa: E402
 from job_routing import JobProvider, create_job_provider, parse_background_request, resolve_job_endpoint  # noqa: E402
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
-from discord_history import ListChannelsTool  # noqa: E402 - load after the voice patch
+from discord_history import ListChannelsTool, _history_error  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
 from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool  # noqa: E402 - load after the voice patch
 from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
@@ -15377,7 +15377,16 @@ class DameCurieBot(commands.Bot):
                 if semantic:
                     # Rank a wider pool on warm turns. The final cap still applies.
                     candidates = WARM_CANDIDATES if warm_recall else 8
-                    live_query = NoteQuery(user_message, mentioned_ids, {self_user_id, str(message.author.id)})
+                    # A Discord room mention can disambiguate which speaker's post to rank.
+                    rooms = getattr(message, "channel_mentions", ())
+                    target = ""
+                    if (
+                        message.guild and len(rooms) == 1
+                        and rooms[0] in message.guild.text_channels
+                        and not _history_error(self, rooms[0], message.guild)
+                    ):
+                        target = str(rooms[0].id)
+                    live_query = NoteQuery(user_message, mentioned_ids, {self_user_id, str(message.author.id)}, target)
                     rag_results = await self.memory.rag_search(
                         query,
                         kinds=["ltm"],
@@ -15549,7 +15558,8 @@ class DameCurieBot(commands.Bot):
                             text = _stored_chat_text(r)
                             body = (topic_excerpt(text, r["topic_anchor"], RECALLED_CHARS)
                                     if r.get("topic_anchor") else DameCurieBot._trim_middle(text, RECALLED_CHARS))
-                            rec_lines.append(f"- [{who}{where}{stamp}]{note} {body}")
+                            source = f", post {r['id']}" if r.get("topic_anchor") else ""
+                            rec_lines.append(f"- [{who}{where}{stamp}{source}]{note} {body}")
                         # Same tier as the facts above - recalled chat and
                         # recalled facts are both "things looked up about this
                         # topic", so they share one budget rather than each
@@ -15565,7 +15575,7 @@ class DameCurieBot(commands.Bot):
                             ))
                         if other:
                             dynamic_parts.append(Lookup.render(
-                                "related posts", len(other), "Recent relevant messages (background):\n" + "\n".join(other)
+                                "related posts", len(other), "Related posts (selected excerpts):\n" + "\n".join(other)
                             ))
                         if exchange or other:
                             body = "\n".join(exchange + other)
