@@ -127,6 +127,15 @@ def test_profile_preserves_important_facts_and_skips_duplicate_or_large_rows(tmp
     asyncio.run(run())
 
 
+def test_empty_profile_facts_cannot_fill_a_zero_budget(tmp_path: Path) -> None:
+    """An empty fact has no value even if it costs no characters."""
+    manager = RAGMemoryManager(str(tmp_path))
+    manager.rag_search = AsyncMock(return_value=[
+        {"id": "empty", "content": "  ", "similarity": 1.0, "importance": 1},
+    ])
+    assert asyncio.run(manager.get_entity_facts("111", query="lunch", budget=0)) == []
+
+
 def test_the_budget_trims_from_the_tail(tmp_path):
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))

@@ -214,8 +214,8 @@ def test_finished_tool_notes_do_not_replay_commands_or_multiline_payloads() -> N
         {"is_tool": True, "tool_name": "more_tools", "tool_result": "Tool more_tools: Error: catalog unavailable",
          "content": "Called more_tools with {} -> Error: catalog unavailable"},
         {"is_tool": True, "tool_name": "send_message", "tool_result": "Tool send_message: __MESSAGE_SENT__\nChecking now",
-         "content": "Called send_message with ... -> Checking now"},
-        {"author": "Curie", "author_id": "1", "content": "Checking now"},
+         "tool_message_ids": ["98"], "content": "Called send_message with ... -> Checking now"},
+        {"author": "Curie", "author_id": "1", "message_id": "98", "content": "Checking now"},
     ]
     bot = _bot(FakeMemory(rows))
     messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "what happened?"))
@@ -228,6 +228,26 @@ def test_finished_tool_notes_do_not_replay_commands_or_multiline_payloads() -> N
     assert all(len(line) <= 290 for line in history.splitlines() if "[Tool]" in line)
     assert "\nfield=value" not in history and len(history) < 600
     assert rows[1]["tool_result"] == f"Tool shell: {output}"
+
+
+def test_repeated_send_and_other_destinations_stay_in_history() -> None:
+    """Same text alone cannot establish that the Discord delivery is already visible."""
+    send = {
+        "is_tool": True, "tool_name": "send_message",
+        "tool_result": "Tool send_message: __MESSAGE_SENT__\nDone",
+    }
+    rows = [
+        {"author": "Curie", "author_id": "1", "message_id": "20", "content": "Done"},
+        {**send, "tool_message_ids": ["21"]},
+        {**send, "tool_message_ids": ["20", "22"]},
+        {**send, "tool_params": {"channel_id": "505"}},
+        {**send, "tool_params": {"user_id": "172"}},
+        send,
+    ]
+    messages = asyncio.run(DameCurieBot._build_messages(_bot(FakeMemory(rows)), _message(), "what arrived?"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert history.count("[Tool] send_message") == 5
+    assert "channel_id=505" in history and "user_id=172" in history
 
 
 def test_missing_gateway_copy_keeps_the_sent_text_without_claiming_full_delivery() -> None:

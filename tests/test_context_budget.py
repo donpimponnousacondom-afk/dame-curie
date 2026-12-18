@@ -19,6 +19,15 @@ from context_budget import (  # noqa: E402
 )
 
 
+def test_weak_word_overlap_cannot_replace_a_stronger_memory() -> None:
+    """A few shared words can resolve a close match without overruling a clear lead."""
+    from context_budget import rank_warm_matches
+
+    close = {"similarity": 0.9, "content": "Alice picked Friday."}
+    weak = {"similarity": 0.73, "content": "what about her old plan from the meeting before the last one"}
+    assert rank_warm_matches([weak, close], "what about her?") == [close, weak]
+
+
 def _total(plan):
     return sum(t.budget for t in plan.tiers.values())
 

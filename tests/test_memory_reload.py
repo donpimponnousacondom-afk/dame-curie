@@ -161,6 +161,49 @@ def test_message_dedup(tmp_path):
     _run(run())
 
 
+def test_each_send_keeps_its_own_discord_delivery_ids(tmp_path: Path) -> None:
+    """Confirm that returned Discord IDs survive dispatch and a memory reload."""
+    from unittest.mock import AsyncMock
+
+    from bot_tools import SendMessageTool
+    from test_prompt_cache import _bot, _message
+
+    async def run() -> None:
+        """Send identical text twice. Only one copy has arrived through the gateway."""
+        manager = RAGMemoryManager(str(tmp_path))
+        bot = _bot(manager)
+        bot._control.update(tools_enabled=True, typing_indicator=False)
+        bot.tools = {"send_message": SendMessageTool(bot)}
+        bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+        bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+        bot._message_tool_platform = DameCurieBot._message_tool_platform.__get__(bot)
+        bot._record_llm_trace = AsyncMock()
+        message = _message()
+        message.suppress_typing = True
+        message.channel.send = AsyncMock(side_effect=[SimpleNamespace(id=80), SimpleNamespace(id=81)])
+        calls = [
+            {"id": str(i), "type": "function",
+             "function": {"name": "send_message", "arguments": '{"content":"Done","reply":false}'}}
+            for i in range(2)
+        ]
+        _, results = await DameCurieBot._process_native_tool_calls(bot, message, "", calls)
+        assert results == ["Tool send_message: __MESSAGE_SENT__\nDone"] * 2
+        await manager.add_to_channel_memory("123", {
+            "author": "Curie", "author_id": "1", "message_id": "80", "content": "Done",
+        })
+        manager._db.close()
+        bot.memory = RAGMemoryManager(str(tmp_path))
+        rows = await bot.memory.get_channel_memory("123")
+        assert [row["tool_message_ids"] for row in rows if row.get("is_tool")] == [["80"], ["81"]]
+        bot._control.update(tools_enabled=False, entity_memory_enabled=False)
+        prompt = await DameCurieBot._build_messages(bot, message, "what arrived?")
+        history = next(m["content"] for m in prompt if m["content"].startswith("<previous_conversation>"))
+        assert history.count("Done") == 2 and history.count("[Tool] send_message") == 1
+        bot.memory._db.close()
+
+    asyncio.run(run())
+
+
 def test_repeated_tool_calls_keep_their_own_timestamps(tmp_path: Path) -> None:
     """An identical discovery call can occur before and after the same chat message."""
     async def run() -> None:

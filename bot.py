@@ -31,6 +31,7 @@ from urllib.parse import urljoin, urlparse
 from response_observability import (
     DeliveryMeasurements,
     FOOTER_MARKER,
+    TOOL_MESSAGE_IDS,
     capture_running_build,
     clean_message_content,
     footer_template_error,
@@ -13227,7 +13228,9 @@ class DameCurieBot(commands.Bot):
         )
         return f"Tool {name}: {result_text}"
 
-    async def _remember_tool_call(self, message, name: str, params: dict, result: str):
+    async def _remember_tool_call(
+        self, message, name: str, params: dict, result: str, *, delivery_ids: list[str] | None = None,
+    ) -> None:
         if not self._control.get("store_memory", True):
             return
         channel = getattr(message, "channel", None)
@@ -13352,6 +13355,7 @@ class DameCurieBot(commands.Bot):
                 "tool_name": name,
                 "tool_params": mem_params,
                 "tool_result": stored_result,
+                "tool_message_ids": delivery_ids or None,
             },
         )
 
@@ -13633,6 +13637,8 @@ class DameCurieBot(commands.Bot):
                 self._current_progress_by_channel = per_chan
             prev_progress = per_chan.get(chan_key)
             per_chan[chan_key] = progress
+            delivery_ids = [] if name == "send_message" else None
+            delivery_token = TOOL_MESSAGE_IDS.set(delivery_ids)
             try:
                 line = await DameCurieBot._execute_tool_by_name(
                     self,
@@ -13644,6 +13650,7 @@ class DameCurieBot(commands.Bot):
                     response_metrics=response_metrics,
                 )
             finally:
+                TOOL_MESSAGE_IDS.reset(delivery_token)
                 # Restore the prior value (not blindly pop - a nested
                 # run_one inside the same channel would otherwise wipe
                 # the outer progress). If no one was there before,
@@ -13667,7 +13674,7 @@ class DameCurieBot(commands.Bot):
                 # the conversation log on every tool call.
                 mem_params = {k: v for k, v in params.items() if k != "explanation"}
                 await DameCurieBot._remember_tool_call(
-                    self, message, name, mem_params, line
+                    self, message, name, mem_params, line, delivery_ids=delivery_ids
                 )
             except Exception as e:
                 failure = (
@@ -14916,12 +14923,7 @@ class DameCurieBot(commands.Bot):
             (i for i, item in enumerate(out[:live_input]) if isinstance(item.get("content"), Transcript)),
             None,
         )
-        history_limit = max(
-            1000, min(_safe_int(self._control.get("memory_context_budget"), 48000), 96000)
-        )
-        if total <= budget and (
-            history_index is None or len(out[history_index]["content"]) <= history_limit
-        ):
+        if total <= budget:
             return out
 
         protected_messages = {id(out[0])} if out else set()
@@ -14971,13 +14973,7 @@ class DameCurieBot(commands.Bot):
 
         if history_index is not None:
             history = out[history_index]["content"]
-            available = min(history_limit, len(history) + budget - total)
-            fitted = history.fit(available)
-            if fitted.rows and len(fitted) > history_limit:
-                # Only the newest chat row remains. Include the wrapper in its cap.
-                _, line = fitted.rows[0]
-                limit = history_limit - (len(fitted) - len(line))
-                fitted = Transcript.render([(False, DameCurieBot._trim_middle(line, limit))], fitted.block)
+            fitted = history.fit(len(history) + budget - total)
             if not fitted.rows:
                 del out[history_index]
                 history_index = None
@@ -15074,8 +15070,11 @@ class DameCurieBot(commands.Bot):
         chat = [memory[i] for i in chat_indices]
         self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
         parent = self._reply_parent(message)
+        parent_text = ""
+        if parent is not None and not ignore_operator_message(self, parent):
+            parent_text = clean_message_content(self, parent)
         query = recall_query(
-            user_message, str(getattr(parent, "content", "") or ""),
+            user_message, parent_text,
             [(str(r.get("author_id") or ""), _stored_chat_text(r)) for r in chat[-4:]],
             str(message.author.id), self_user_id,
         )
@@ -15220,6 +15219,116 @@ class DameCurieBot(commands.Bot):
             len(tool_prompt) + len(server_prompt_text) + len(server_prompt_diagnostic),
             schema_chars,
         )
+        history = None
+        if chat_indices or tool_indices:
+            # Move the preview boundary by whole blocks for a stable prefix.
+            older = max(0, len(chat_indices) - Transcript.FRESH_MESSAGES) // history_block * history_block
+            fresh = set(chat_indices[older:])
+            by_id = {str(r["message_id"]): r for r in chat if r.get("message_id")}
+            replies = {
+                mid for mid, row in by_id.items()
+                if self_user_id and str(row.get("author_id")) == self_user_id
+            }
+            history_rows: list[tuple[bool, str]] = []
+            for index in sorted(chat_indices + tool_indices):
+                msg = memory[index]
+                stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
+                header = f"[{stamp}] " if stamp else ""
+                if msg.get("is_tool"):
+                    note = Transcript.tool_note(msg, replies)
+                    if note is None:
+                        continue
+                    preview = " ".join(DameCurieBot._trim_middle(note, Transcript.TOOL_NOTE_CHARS).splitlines())
+                    history_rows.append((True, f"{header}[Tool] {preview}"))
+                    continue
+                author = str(msg.get("author", "?"))
+                author_id = str(msg.get("author_id") or "")
+                # 2026-07-22: name-only is_self fallback now checks against
+                # BOTH self.user.display_name and self.bot_name. Storage
+                # sites are inconsistent - some write bot_name, some write
+                # the live display_name - and only one was checked before,
+                # so the bot's own replies (labelled with bot_name) could be
+                # mis-detected as a user turn and rendered as "Dame Curie: <bot
+                # words>", which the model then read as a user statement.
+                self_display = self.user.display_name if self.user else self.bot_name
+                live_self, _src = _live_self_name(
+                    self.user,
+                    getattr(message, "guild", None),
+                    self.bot_name,
+                )
+                self_names = {n for n in (self_display, self.bot_name, live_self) if n}
+                is_self = bool(self_user_id and author_id == self_user_id) or (
+                    not author_id and author in self_names
+                )
+                if not is_self:
+                    if author_id:
+                        author_label = f"{author}({author_id})"
+                    else:
+                        author_label = author
+                    if msg.get("author_is_bot"):
+                        author_label += " [bot]"
+                relation_bits = []
+                parent_id = str(msg.get("reply_to_message_id") or "")
+                if parent_id:
+                    # An edited parent supersedes the quote recorded at reply time.
+                    msg = {**msg, "reply_to_content": _stored_chat_text(by_id.get(parent_id, {}))}
+                reply_bit = _reply_relation_bit(msg)
+                if reply_bit:
+                    relation_bits.append(reply_bit)
+                mentions = (
+                    msg.get("mentions") if isinstance(msg.get("mentions"), list) else []
+                )
+                mention_bits = [
+                    f"@{str(item.get('name', 'unknown')).replace(chr(34), chr(39))}"
+                    f"({item.get('id', 'unknown')})"
+                    for item in mentions[:10]
+                    if isinstance(item, dict)
+                ]
+                if mention_bits:
+                    relation_bits.append('mentions="' + ", ".join(mention_bits) + '"')
+                relation = (
+                    " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
+                )
+                limit = Transcript.FRESH_CHARS if index in fresh else Transcript.OLDER_CHARS
+                content_str = DameCurieBot._trim_middle(_stored_chat_text(msg), limit)
+                # User lines get a 'Name(id) {notes}:' prefix so the model
+                # knows who is speaking. Your own lines get your text, then
+                # the reply note in braces: in a busy channel it shows which
+                # message each reply answered. Your mentions are already in
+                # your text. Root, 1 November 2026: braces, not square
+                # brackets; the model copied "[reply_to=@SirRooT]" before.
+                if is_self:
+                    line = f"[Dame Curie] {header}{content_str}"
+                    if reply_bit:
+                        line += " {" + reply_bit + "}"
+                else:
+                    line = (
+                        f"{header}{author_label}{relation}: {content_str}"
+                    )
+                annotate = getattr(self, "_reactions_annotation_for", None)
+                reactions = annotate(msg) if callable(annotate) else ""
+                if reactions:
+                    line = f"{line} {reactions}"
+                history_rows.append((False, line))
+            # Fit before recall. Rows that leave the transcript can still win a lookup slot.
+            history = Transcript.render(history_rows, history_block)
+            history_limit = max(
+                1000, min(_safe_int(self._control.get("memory_context_budget"), 48000), 96000)
+            )
+            if len(history) > ctx_plan.total and ctx_plan.budget_for("recent"):
+                history_limit = min(history_limit, ctx_plan.budget_for("recent"))
+            history = history.fit(history_limit)
+            if history.rows and len(history) > history_limit:
+                # Only the newest chat row remains. Include the wrapper in its cap.
+                _, line = history.rows[0]
+                limit = history_limit - (len(history) - len(line))
+                history = Transcript.render([(False, DameCurieBot._trim_middle(line, limit))], history.block)
+            kept = sum(not is_tool for is_tool, _ in history.rows)
+            chat = chat[len(chat) - kept:]
+            if len(history.rows) != len(history_rows):
+                logger.info("Prompt budget kept %d of %d transcript entries", len(history.rows), len(history_rows))
+        _mark("history")
+
         # Characters a lookup tier declined to spend, offered to the tiers that
         # come after it. Without this, a turn with no web results and no
         # entity profile would leave that budget unspent while cross-context
@@ -15419,7 +15528,8 @@ class DameCurieBot(commands.Bot):
                                 if row_channel and row_channel != str(message.channel.id)
                                 else ""
                             )
-                            relation = _reply_relation_bit(r)
+                            # Stored quotes can predate an edit. Keep the attribution.
+                            relation = _reply_relation_bit({**r, "reply_to_content": ""})
                             note = f" {{{relation}}}" if relation else ""
                             body = DameCurieBot._trim_middle(_stored_chat_text(r), 300)
                             rec_lines.append(f"- [{who}{where}{stamp}]{note} {body}")
@@ -15654,93 +15764,8 @@ class DameCurieBot(commands.Bot):
             messages.append({"role": "system", "content": server_prompt_diagnostic})
         if tool_prompt:
             messages.append({"role": "system", "content": tool_prompt})
-        if chat_indices or tool_indices:
-            # Move the preview boundary by whole blocks for a stable prefix.
-            older = max(0, len(chat_indices) - Transcript.FRESH_MESSAGES) // history_block * history_block
-            fresh = set(chat_indices[older:])
-            replies = {
-                _stored_chat_text(r) for r in chat
-                if self_user_id and str(r.get("author_id")) == self_user_id
-            }
-            history_rows: list[tuple[bool, str]] = []
-            for index in sorted(chat_indices + tool_indices):
-                msg = memory[index]
-                stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
-                header = f"[{stamp}] " if stamp else ""
-                if msg.get("is_tool"):
-                    note = Transcript.tool_note(msg, replies)
-                    if note is None:
-                        continue
-                    preview = " ".join(DameCurieBot._trim_middle(note, Transcript.TOOL_NOTE_CHARS).splitlines())
-                    history_rows.append((True, f"{header}[Tool] {preview}"))
-                    continue
-                author = str(msg.get("author", "?"))
-                author_id = str(msg.get("author_id") or "")
-                # 2026-07-22: name-only is_self fallback now checks against
-                # BOTH self.user.display_name and self.bot_name. Storage
-                # sites are inconsistent - some write bot_name, some write
-                # the live display_name - and only one was checked before,
-                # so the bot's own replies (labelled with bot_name) could be
-                # mis-detected as a user turn and rendered as "Dame Curie: <bot
-                # words>", which the model then read as a user statement.
-                self_display = self.user.display_name if self.user else self.bot_name
-                live_self, _src = _live_self_name(
-                    self.user,
-                    getattr(message, "guild", None),
-                    self.bot_name,
-                )
-                self_names = {n for n in (self_display, self.bot_name, live_self) if n}
-                is_self = bool(self_user_id and author_id == self_user_id) or (
-                    not author_id and author in self_names
-                )
-                if not is_self:
-                    if author_id:
-                        author_label = f"{author}({author_id})"
-                    else:
-                        author_label = author
-                    if msg.get("author_is_bot"):
-                        author_label += " [bot]"
-                relation_bits = []
-                reply_bit = _reply_relation_bit(msg)
-                if reply_bit:
-                    relation_bits.append(reply_bit)
-                mentions = (
-                    msg.get("mentions") if isinstance(msg.get("mentions"), list) else []
-                )
-                mention_bits = [
-                    f"@{str(item.get('name', 'unknown')).replace(chr(34), chr(39))}"
-                    f"({item.get('id', 'unknown')})"
-                    for item in mentions[:10]
-                    if isinstance(item, dict)
-                ]
-                if mention_bits:
-                    relation_bits.append('mentions="' + ", ".join(mention_bits) + '"')
-                relation = (
-                    " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
-                )
-                limit = Transcript.FRESH_CHARS if index in fresh else Transcript.OLDER_CHARS
-                content_str = DameCurieBot._trim_middle(_stored_chat_text(msg), limit)
-                # User lines get a 'Name(id) {notes}:' prefix so the model
-                # knows who is speaking. Your own lines get your text, then
-                # the reply note in braces: in a busy channel it shows which
-                # message each reply answered. Your mentions are already in
-                # your text. Root, 1 November 2026: braces, not square
-                # brackets; the model copied "[reply_to=@SirRooT]" before.
-                if is_self:
-                    line = f"[Dame Curie] {header}{content_str}"
-                    if reply_bit:
-                        line += " {" + reply_bit + "}"
-                else:
-                    line = (
-                        f"{header}{author_label}{relation}: {content_str}"
-                    )
-                annotate = getattr(self, "_reactions_annotation_for", None)
-                reactions = annotate(msg) if callable(annotate) else ""
-                if reactions:
-                    line = f"{line} {reactions}"
-                history_rows.append((False, line))
-            messages.append({"role": "user", "content": Transcript.render(history_rows, history_block)})
-        _mark("history")
+        if history is not None and history.rows:
+            messages.append({"role": "user", "content": history})
         # Self-repetition across turns: the last six messages can all open
         # with the same "jajaja". That pattern is only visible over the
         # transcript, and the model fails to notice it in its own history.

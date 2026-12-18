@@ -147,7 +147,7 @@ def test_what_the_bot_knows_about_a_person_reaches_the_prompt():
 
 
 def test_recall_uses_one_snapshot_and_finds_the_older_reply() -> None:
-    """Keep the live turn and recent window out of older evidence. Retain the answer's parent."""
+    """Keep the live turn and recent window out of older evidence. Retain the parent attribution."""
     memory = _Memory(entity={"user_id": "456"})
     memory.get_channel_memory = AsyncMock(return_value=[
         {"message_id": "first", "author": "alice", "author_id": "456", "content": "The two options are teak and pine."},
@@ -158,7 +158,8 @@ def test_recall_uses_one_snapshot_and_finds_the_older_reply() -> None:
         "id": "older", "kind": "message", "author": "bob", "author_id": "321",
         "channel_id": "123", "content": "The second one won.", "similarity": 0.94,
         "timestamp": "2026-11-01T10:00:00+00:00",
-        "reply_to_author": "alice", "reply_to_author_id": "456", "reply_to_content": "Teak or pine?",
+        "reply_to_author": "alice", "reply_to_author_id": "456",
+        "reply_to_message_id": "first", "reply_to_content": "Obsolete: spruce or pine?",
     }
     memory.rag_search = AsyncMock(side_effect=[[], [old]])
     bot = _bot(memory, {"long_term_memory_enabled": True})
@@ -169,8 +170,69 @@ def test_recall_uses_one_snapshot_and_finds_the_older_reply() -> None:
     assert "And the second one?" in lookup.args[0] and "teak and pine" in lookup.args[0]
     assert "already stored live question" not in lookup.args[0]
     assert lookup.kwargs["exclude_ids"] == {"first", "second", "789"}
-    assert "The second one won." in prompt and "Teak or pine?" in prompt
+    assert "The second one won." in prompt and 'replying to="alice(456)"' in prompt
+    assert "Obsolete" not in prompt
     assert "94% match" not in prompt
+
+
+def test_recall_includes_a_correction_evicted_by_the_transcript_limit() -> None:
+    """Only chat that survives the cap can count as evidence already in the prompt."""
+    memory = _Memory()
+    correction = {
+        "message_id": "update", "author": "alice", "author_id": "456",
+        "content": "The pickup moved to Friday.", "timestamp": "2026-11-01T10:00:00+00:00",
+    }
+    memory.get_channel_memory = AsyncMock(return_value=[
+        correction, {"message_id": "last", "author": "bob", "author_id": "222", "content": "x" * 1400},
+    ])
+
+    async def lookup(
+        query: str, *, kinds: list[str], exclude_ids: set[str] | None = None, **kwargs: object,
+    ) -> list[dict]:
+        """Return the matching correction only if this search permits it."""
+        if "message" not in kinds or (exclude_ids and "update" in exclude_ids):
+            return []
+        return [{**correction, "id": "update", "similarity": 0.96}]
+
+    memory.rag_search = AsyncMock(side_effect=lookup)
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_context_budget": 1000})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What day is pickup?")
+    assert memory.rag_search.await_args_list[-1].kwargs["exclude_ids"] == {"last", "789"}
+    assert prompt.count("The pickup moved to Friday.") == 1
+    assert "bob(222)" in prompt and "prompt budget trimmed" in prompt
+
+
+def test_recall_excludes_only_the_visible_rows_in_a_small_prompt() -> None:
+    """The entire prompt can fill up before the transcript reaches its own cap."""
+    memory = _Memory()
+    rows = [
+        {"message_id": str(i), "author": "bob", "author_id": "222", "content": f"entry {i:02} " + "x" * 2300}
+        for i in range(20)
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    memory.rag_search = AsyncMock(return_value=[])
+    bot = _bot(memory, {
+        "long_term_memory_enabled": True, "prompt_context_budget": 32000, "memory_context_budget": 96000,
+    })
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What happened?")
+    visible = {str(i) for i in range(20) if f"entry {i:02} " in prompt}
+    assert 0 < len(visible) < len(rows)
+    assert memory.rag_search.await_args_list[-1].kwargs["exclude_ids"] == visible | {"789"}
+
+
+def test_reply_in_chat_uses_the_current_parent_after_an_edit() -> None:
+    """An old quote must not contradict a correction that we can see now."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "first", "author": "alice", "author_id": "456", "content": "Red."},
+        {"message_id": "next", "author": "bob", "content": "Agreed.", "reply_to_author": "alice",
+         "reply_to_message_id": "first", "reply_to_content": "Blue."},
+    ])
+    prompt = _prompt(_bot(memory), "Which colour?")
+    assert 'replying to="alice"' in prompt and "Red." in prompt
+    assert "Blue." not in prompt
 
 
 def test_a_successful_empty_search_never_injects_unrelated_facts() -> None:

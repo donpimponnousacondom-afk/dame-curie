@@ -34,6 +34,7 @@ CHARS_PER_TOKEN = 4
 
 # Rank a larger pool when the live embedding is still in flight.
 WARM_CANDIDATES = 24
+WARM_OVERLAP_WEIGHT = 0.25
 DEFAULT_PASSIVE_FACTS = 5
 QUERY_MAX_CONTEXT = 320
 QUERY_LIVE_CUTOFF = 240
@@ -104,7 +105,7 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
         """Use cosine similarity of word sets so a long message gets no length bonus."""
         words = {word.strip(string.punctuation) for word in row["content"].casefold().split()} - {""}
         overlap = len(terms & words) / math.sqrt(max(1, len(terms) * len(words)))
-        return row.get("score", row["similarity"]) + overlap
+        return row.get("score", row["similarity"]) + WARM_OVERLAP_WEIGHT * overlap
 
     return sorted(matches, key=score, reverse=True)
 
@@ -132,9 +133,15 @@ class Transcript(str):
         if name == "send_message" and result.startswith("__MESSAGE_SENT__\n"):
             # The acknowledgement can also cover a partial send.
             result = result.removeprefix("__MESSAGE_SENT__\n")
-            params = row.get("tool_params") or {}
-            if result in replies and not params.get("channel_id") and not params.get("user_id"):
+            ids = row.get("tool_message_ids")
+            if ids and replies.issuperset(ids):
                 return None
+        if name == "send_message":
+            params = row.get("tool_params") or {}
+            for key in ("channel_id", "user_id", "recipient_id"):
+                if params.get(key):
+                    name = f"{name} ({key}={params[key]})"
+                    break
         return f"{name}: {result}"
 
     @classmethod

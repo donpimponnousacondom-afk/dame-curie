@@ -2696,8 +2696,9 @@ class SearchMessagesTool(Tool):
 
             # A failed history read must reach the caller as a search error.
             if chan and hasattr(chan, "history"):
+                current_id = str(getattr(message, "id", "") or "")
                 async for msg in chan.history(limit=100):
-                    if msg.id == message.id:
+                    if str(msg.id) == current_id:
                         continue
                     content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
                     if clean_query in content.lower():
@@ -2715,7 +2716,9 @@ class SearchMessagesTool(Tool):
                     c
                     for c in getattr(guild, "text_channels", [])
                     if c.id != getattr(chan, "id", None)
-                    and c.permissions_for(guild.me).read_messages
+                    and not self.bot._in_blacklisted_place(c)
+                    and (permissions := c.permissions_for(guild.me)).read_messages
+                    and permissions.read_message_history
                 ][:8]
                 for c in channels_to_check:
                     if len(results) >= search_limit:
@@ -2723,7 +2726,7 @@ class SearchMessagesTool(Tool):
                     async for msg in c.history(limit=50):
                         content = str(getattr(msg, "content", "") or "").replace(FOOTER_MARKER, "")
                         if clean_query in content.lower():
-                            snippet = discord_message_excerpt(msg, query=clean_query)
+                            snippet = discord_message_excerpt(msg)
                             results.append(
                                 f"[#{c.name} - {msg.id}] {msg.author.display_name}: {snippet}"
                             )

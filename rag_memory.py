@@ -1925,6 +1925,7 @@ class RAGMemoryManager:
             "tool_name",
             "tool_params",
             "tool_result",
+            "tool_message_ids",
             "tool_error",
             "tool_cost",
             "channel_name",
@@ -2503,7 +2504,7 @@ class RAGMemoryManager:
         kept: dict[str, dict] = {}
         for entry in priority + results:
             content = str(entry["content"]).strip()
-            if content in kept:
+            if not content or content in kept:
                 continue
             if remaining is not None:
                 if len(content) > remaining:
