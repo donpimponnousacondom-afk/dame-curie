@@ -27,7 +27,9 @@ from __future__ import annotations
 import math
 import string
 from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 # The ratio the bot's own budget math already assumes. English prose sits
 # near 4; code and IDs sit lower. Only used for reporting.
@@ -37,6 +39,8 @@ CHARS_PER_TOKEN = 4
 WARM_CANDIDATES = 24
 WARM_OVERLAP_WEIGHT = 0.25
 DEFAULT_PASSIVE_FACTS = 5
+SHARED_NOTE_CACHE_ROWS = 8192
+SHARED_NOTE_CACHE_CHARS = 1024
 QUERY_MAX_CONTEXT = 320
 QUERY_LIVE_CUTOFF = 240
 WORD_BREAKS = str.maketrans(dict.fromkeys(string.punctuation + "“”‘’…¿¡", " "))
@@ -121,6 +125,16 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
     return sorted(matches, key=score, reverse=True)
 
 
+@lru_cache(maxsize=SHARED_NOTE_CACHE_ROWS)
+def _shared_terms(
+    content: str, tags: tuple[str, ...],
+) -> tuple[frozenset[str], frozenset[str], str]:
+    """Reuse a note's words across questions. The exact text and tags form the key."""
+    topics = " ".join(tags).casefold().translate(WORD_BREAKS).split()
+    document = content.casefold().translate(WORD_BREAKS).split() + topics
+    return frozenset(document), frozenset(topics), " " + " ".join(document) + " "
+
+
 def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> list[dict]:
     """Rank eligible notes by Discord references and distinctive words before taking the item limit."""
     terms = {word for word in query.casefold().translate(WORD_BREAKS).split() if len(word) >= 4} - COMMON_TERMS
@@ -135,16 +149,16 @@ def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> li
         if not content or content in seen:
             continue
         seen.add(content)
-        tags = " ".join(fact.get("tags") or []).casefold().translate(WORD_BREAKS).split()
-        document = content.casefold().translate(WORD_BREAKS).split() + tags
-        words = set(document)
+        labels = tuple(fact.get("tags") or ())
+        size = len(content) + len(labels) + sum(map(len, labels))
+        terms_for_note = _shared_terms if size <= SHARED_NOTE_CACHE_CHARS else _shared_terms.__wrapped__
+        words, tags, text = terms_for_note(content, labels)
         matches = terms & words
-        frequencies.update(matches)
         direct = len(aliases & words)
         if phrases:
-            text = " " + " ".join(document) + " "
             direct += sum(phrase in text for phrase in phrases)
         if direct or matches:
+            frequencies.update(matches)
             candidates.append((fact, direct, len(matches.intersection(tags)), matches, len(words)))
         elif fact["scope"].startswith(("user:", "dm:", "channel:")):
             background.append(fact)
@@ -191,6 +205,7 @@ def named_speakers(memory: list[dict], query: str, excluded: set[str]) -> set[st
 
 def mentioned_posts(
     memory: list[dict], visible: set[str], mentioned_ids: set[str], live_id: str,
+    *, load: Callable[[list[dict]], None] | None = None,
 ) -> list[dict]:
     """Find a speaker's latest Discord post and its reply chain in the current room."""
     if not mentioned_ids:
@@ -218,6 +233,8 @@ def mentioned_posts(
             continue
         visited.add(mid)
         row = by_id[str(mid)]
+        if load and "content" not in row:
+            load([row])
         parent = str(row.get("reply_to_message_id") or "")
         if parent in by_id and int(parent) < mid:
             expected = str(row.get("reply_to_author_id") or "")

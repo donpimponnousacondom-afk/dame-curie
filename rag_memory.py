@@ -22,21 +22,26 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
 import uuid
-from collections import deque
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict, deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from sys import getsizeof
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 import numpy as np
 
-from context_budget import rank_shared_facts
+from context_budget import SHARED_NOTE_CACHE_CHARS, SHARED_NOTE_CACHE_ROWS, rank_shared_facts
 from note_recall import MAX_SUBJECT_NOTES, NoteQuery, note_time, rank_room_posts, rank_subject_notes
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
@@ -455,10 +460,114 @@ def _blob_to_embedding(blob: bytes) -> np.ndarray:
     return np.frombuffer(blob, dtype=np.float32)
 
 
+# Keep at most one moderate server's current vectors. The database still selects every candidate.
+_RECALL_CACHE_BYTES = 48 * 1024 * 1024
+_RECALL_CACHE_ROWS = 8192
+_RECALL_COLUMNS = (
+    "rowid, id, kind, channel_id, guild_id, author, author_id, source, content, "
+    "embedding, metadata, scope, importance, parent_id, downvotes, timestamp"
+)
+
+
+@dataclass(slots=True)
+class _RecallRow:
+    """The squared norm is valid only for this exact immutable blob."""
+
+    row: sqlite3.Row
+    cost: int = 0
+    square: float | None = None
+
+
+class _RecallRows:
+    """Reuse immutable SQLite rows. Never cache access decisions, result lists or query vectors."""
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        """Invalidate only the affected rows on this connection, including writes inside other triggers."""
+        self.rows: OrderedDict[int, _RecallRow] = OrderedDict()
+        self.size = 0
+        self.version = -1
+        db.create_function("invalidate_recall", -1, self._discard)
+        for event, keys in (
+            ("INSERT", "NEW.rowid"),
+            ("UPDATE", "OLD.rowid, NEW.rowid"),
+            ("DELETE", "OLD.rowid"),
+        ):
+            db.execute(
+                f"CREATE TEMP TRIGGER invalidate_recall_{event} AFTER {event} ON main.vectors "
+                f"BEGIN SELECT invalidate_recall({keys}); END"
+            )
+
+    def _discard(self, *positions: int) -> None:
+        """A rollback can evict a valid entry. It can never leave an uncommitted entry in the cache."""
+        for position in positions:
+            previous = self.rows.pop(position, None)
+            if previous is not None:
+                self.size -= previous.cost
+
+    def _remember(self, row: sqlite3.Row) -> _RecallRow:
+        """Account for text and blobs. Cap entry count separately for the mapping overhead."""
+        item = _RecallRow(row)
+        item.cost = getsizeof(item) + getsizeof(row) + getsizeof(tuple(row)) + sum(map(getsizeof, row))
+        if item.cost > _RECALL_CACHE_BYTES:
+            return item
+        while self.size + item.cost > _RECALL_CACHE_BYTES or len(self.rows) >= _RECALL_CACHE_ROWS:
+            _, oldest = self.rows.popitem(last=False)
+            self.size -= oldest.cost
+        self.rows[row["rowid"]] = item
+        self.size += item.cost
+        return item
+
+    def read(self, db: sqlite3.Connection, where: str, params: list, dimension: int) -> list[_RecallRow]:
+        """Resolve eligibility and missing rows in one snapshot. Never retain a caller's uncommitted data."""
+        sql = f"SELECT {_RECALL_COLUMNS} FROM vectors WHERE "
+        if db.in_transaction:
+            return [_RecallRow(row) for row in db.execute(sql + where, params)]
+        with db:
+            db.execute("BEGIN")
+            # The first read pins the snapshot before we check for writes from other connections.
+            count = db.execute("SELECT COUNT(*) FROM vectors WHERE " + where, params).fetchone()[0]
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+            if version != self.version:
+                self.rows.clear()
+                self.size = 0
+                self.version = version
+            # Keep large scans from evicting each other. Include measured text costs once the cache is warm.
+            row_bytes = max(4 * dimension, self.size // max(1, len(self.rows)))
+            if count > _RECALL_CACHE_ROWS or count * row_bytes > _RECALL_CACHE_BYTES:
+                return [_RecallRow(row) for row in db.execute(sql + where, params)]
+            if not self.rows:
+                return [self._remember(row) for row in db.execute(sql + where, params)]
+            positions = db.execute("SELECT rowid, id FROM vectors WHERE " + where, params).fetchall()
+            found = {}
+            missing = []
+            for position, mid in positions:
+                cached = self.rows.get(position)
+                if cached is None or cached.row["id"] != mid:
+                    missing.append(position)
+                    if cached is not None:
+                        self._discard(position)
+                else:
+                    self.rows.move_to_end(position)
+                    found[position] = cached
+            if missing:
+                # A bulk read is cheaper than thousands of key lookups on a cold search.
+                if not found:
+                    batch = db.execute(sql + where, params)
+                    if len(self.rows) + count > _RECALL_CACHE_ROWS or self.size + count * row_bytes > _RECALL_CACHE_BYTES:
+                        return [_RecallRow(row) for row in batch]
+                else:
+                    batch = db.execute(sql + "rowid IN (SELECT value FROM json_each(?))", (json.dumps(missing),))
+                for row in batch:
+                    found[row["rowid"]] = self._remember(row)
+            return [found[key] for key, _ in positions]
+
+
 _COSINE_BATCH_ROWS = 128
 
 
-def _stored_similarities(blobs: list, query_norm: np.ndarray, dimension: int) -> np.ndarray:
+def _stored_similarities(
+    blobs: list, query_norm: np.ndarray, dimension: int, records: list[_RecallRow] | None = None,
+) -> np.ndarray:
     """Cosine of each stored blob against the unit query vector, in one pass.
 
     Returns one float32 per blob. NaN marks a blob that is missing, has the
@@ -477,7 +586,14 @@ def _stored_similarities(blobs: list, query_norm: np.ndarray, dimension: int) ->
             b"".join(blobs[index] for index in indices), dtype=np.float32
         ).reshape(len(indices), dimension)
         with np.errstate(invalid="ignore"):
-            squares = np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64)
+            # Recompute at most one block per changed row. The dot product always uses the live query.
+            if records is not None and all(records[i].square is not None for i in indices):
+                squares = np.asarray([records[i].square for i in indices], dtype=np.float64)
+            else:
+                squares = np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64)
+                if records is not None:
+                    for i, square in zip(indices, squares.tolist()):
+                        records[i].square = square
             products = np.einsum("ij,j->i", matrix, query_norm, dtype=np.float64)
         valid = np.isfinite(squares) & (squares > 0)
         out[np.asarray(indices)[valid]] = products[valid] / np.sqrt(squares[valid])
@@ -601,6 +717,17 @@ def shared_note_tags(value: object) -> list[str]:
     if not all(isinstance(item, (str, int, float)) for item in tags):
         raise ValueError("tags must contain text or numbers")
     return [str(item) for item in tags]
+
+
+@lru_cache(maxsize=SHARED_NOTE_CACHE_ROWS)
+def _shared_metadata(raw: str) -> dict:
+    """Parse each distinct JSON value once. Visibility and expiry still apply on every read."""
+    meta = json.loads(raw)
+    if not isinstance(meta, dict):
+        raise ValueError("metadata must be an object")
+    if "tags" in meta:
+        meta["tags"] = shared_note_tags(meta["tags"])
+    return meta
 
 
 def _detect_source(message: dict) -> str:
@@ -783,6 +910,14 @@ class RemEventLog:
             await self._do_save()
 
 
+# Keep the query and the SQLite expression index identical.
+# NULL in the tool column identifies a row that needs a metadata diagnostic.
+_CHANNEL_FLAGS = (
+    "CASE WHEN json_valid(metadata) THEN CASE WHEN json_type(metadata)='object' "
+    "THEN coalesce(json_extract(metadata,'$.is_tool'),0) END END, "
+    "CASE WHEN json_valid(metadata) THEN json_extract(metadata,'$.author_is_bot') END"
+)
+
 # ─── RAGMemoryManager ────────────────────────────────────────────────
 
 
@@ -884,6 +1019,7 @@ class RAGMemoryManager:
         self._refusal_streak = 0
         self._embed_suppressed_failures = 0
         self._init_db()
+        self._recall_rows = _RecallRows(self._db)
 
     def pop_deferred_embeds(self) -> int:
         """Return the count of embeds deferred since the last call, and reset it."""
@@ -1133,9 +1269,23 @@ class RAGMemoryManager:
             "CREATE INDEX IF NOT EXISTS idx_kind_channel ON vectors(kind, channel_id)"
         )
         self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_headers ON vectors("
+            f"channel_id, created_at DESC, kind, id, author, author_id, {_CHANNEL_FLAGS}) "
+            "WHERE kind IN ('message', 'bot_output')"
+        )
+        self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_timestamp ON vectors(timestamp)"
         )
         # NEW indices for the new retrieval paths
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shared_read ON vectors("
+            "scope, importance DESC, created_at DESC, id, content, timestamp, metadata) "
+            "WHERE kind='shared_context'"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_speaker_posts ON vectors(guild_id, author_id, timestamp, created_at) "
+            "WHERE kind IN ('message','bot_output') AND author_id!=''"
+        )
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_guild ON vectors(guild_id)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_source ON vectors(source)")
         self._db.execute(
@@ -1167,6 +1317,13 @@ class RAGMemoryManager:
             )
 
         self._init_embedding_schema()
+        # Repeated lookups need these fields even when the embedding blob has not changed.
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_visible_vectors ON vectors("
+            "kind, embedding_backend, guild_id, channel_id, author_id, source, id) "
+            "WHERE embedding IS NOT NULL AND kind!='ltm_revision' "
+            "AND NOT (kind='bot_output' AND COALESCE(author_id,'')='')"
+        )
 
         # ─── global user entity memory ─────────────────────────────────
         # One row per Discord user id, independent of guild. Discord ids are
@@ -1917,6 +2074,54 @@ class RAGMemoryManager:
         ).fetchall()
         return [str(row["channel_id"]) for row in rows if row["channel_id"]]
 
+    @contextlib.asynccontextmanager
+    async def prompt_snapshot(
+        self, channel_id: str, gaps: list[str],
+    ) -> AsyncIterator[tuple[list[dict], Callable[[list[dict]], None]]]:
+        """Read channel headers and selected details together. Finish before the next await."""
+        def load(entries: list[dict]) -> None:
+            """Load each selected post once, even when several prompt sections need it."""
+            selected = {r["message_id"]: r for r in entries if "content" not in r}
+            if not selected:
+                return
+            details = self._db.execute(
+                "SELECT vectors.id, content, timestamp, metadata FROM json_each(?) AS picked "
+                "CROSS JOIN vectors ON vectors.id=picked.value "
+                "WHERE channel_id=? AND kind IN ('message', 'bot_output')",
+                (json.dumps(list(selected)), channel_id),
+            )
+            for mid, content, stamp, metadata in details:
+                entry = selected[mid]
+                entry.update(content=content, timestamp=stamp)
+                try:
+                    parsed = json.loads(metadata or "{}")
+                    if not isinstance(parsed, dict):
+                        raise ValueError("metadata must be an object")
+                    entry.update(parsed)
+                except (TypeError, ValueError) as exc:
+                    cause = f"memory row {mid} has unreadable metadata ({describe_failure(exc)})"
+                    logger.error("%s", cause)
+                    gaps.append(cause)
+
+        nested = self._db.in_transaction
+        with contextlib.nullcontext() if nested else self._db:
+            if not nested:
+                self._db.execute("BEGIN")
+            rows = self._db.execute(
+                f"SELECT id, author, author_id, {_CHANNEL_FLAGS} FROM vectors "
+                "WHERE kind IN ('message', 'bot_output') AND channel_id=? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (channel_id, self.max_messages),
+            )
+            memory = [
+                {"message_id": mid, "author": name, "author_id": uid,
+                 "is_tool": tool, "author_is_bot": bot}
+                for mid, name, uid, tool, bot in rows
+            ]
+            memory.reverse()
+            load([entry for entry in memory if entry["is_tool"] is None])
+            yield memory, load
+
     async def get_channel_memory(self, channel_id: str) -> list[dict]:
         """Return recent messages for a channel, oldest first.
 
@@ -1930,7 +2135,7 @@ class RAGMemoryManager:
         "what did i say" question).
         """
         rows = self._db.execute(
-            "SELECT id, author, author_id, content, timestamp, metadata FROM vectors WHERE kind IN ('message', 'bot_output') AND channel_id=? ORDER BY created_at DESC LIMIT ?",
+            "SELECT id, author, author_id, content, timestamp, metadata FROM vectors WHERE kind IN ('message', 'bot_output') AND channel_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (str(channel_id), self.max_messages),
         ).fetchall()
         # Reverse to oldest-first, and build dict entries matching old format
@@ -2087,7 +2292,7 @@ class RAGMemoryManager:
             self._db.execute(
                 "DELETE FROM vectors WHERE id IN ("
                 "SELECT id FROM vectors WHERE kind IN ('message','bot_output') AND channel_id=? "
-                "ORDER BY created_at ASC LIMIT ?)",
+                "ORDER BY created_at ASC, rowid ASC LIMIT ?)",
                 (channel_id, excess),
             )
 
@@ -2976,12 +3181,9 @@ class RAGMemoryManager:
                 "timestamp": row["timestamp"],
             }
             try:
-                meta = json.loads(row["metadata"] or "{}")
-                if not isinstance(meta, dict):
-                    raise ValueError("metadata must be an object")
-                if "tags" in meta:
-                    meta["tags"] = shared_note_tags(meta["tags"])
-                entry.update(meta)
+                raw = row["metadata"] or "{}"
+                parse = _shared_metadata if len(raw) <= SHARED_NOTE_CACHE_CHARS else _shared_metadata.__wrapped__
+                entry.update(parse(raw))
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"shared fact {row['id']} metadata: {type(exc).__name__}: {exc}") from exc
             result.append(entry)
@@ -3015,7 +3217,8 @@ class RAGMemoryManager:
                     kept.append(entry)
                     used += len(piece)
                 result = kept
-        return result
+        # Copy only the selected notes. Callers may edit nested metadata independently.
+        return [deepcopy(entry) for entry in result]
 
     # ─── Tier 3: feedback + summarization ────────────────────────────
 
@@ -3860,8 +4063,6 @@ class RAGMemoryManager:
         # caller's value rather than the module-level constant.
         if recency_tau_days is not None:
             _tau_seconds = float(recency_tau_days) * 86400.0
-            # Re-bind locally so the score function uses this tau
-            import math
 
             def _decay(ts_str):
                 if not ts_str:
@@ -3914,30 +4115,29 @@ class RAGMemoryManager:
             where_parts.append("author_id=?")
             params.append(str(author_id))
 
-        where_clause = " AND ".join(where_parts)
-        rows = self._db.execute(
-            f"SELECT id, kind, channel_id, guild_id, author, author_id, source, "
-            f"content, embedding, metadata, scope, importance, parent_id, "
-            f"downvotes, timestamp FROM vectors WHERE {where_clause}",
-            params,
-        ).fetchall()
-
-        if not rows:
+        records = self._recall_rows.read(self._db, " AND ".join(where_parts), params, self.embed_dim)
+        if not records:
             return []
+        # An index scan can visit equal scores in a different order than a full read.
+        records.sort(key=lambda item: item.row["rowid"])
+        rows = [item.row for item in records]
 
         # ─── score ───────────────────────────────────────────────────
         results = []
         direct_ids = []
         anchors = {}
         if note_query and kinds == ["ltm"] and guild_id:
-            people = self._db.execute(
-                "SELECT author_id,author FROM (SELECT author_id,author,ROW_NUMBER() OVER ("
-                "PARTITION BY author_id ORDER BY timestamp DESC,created_at DESC,rowid DESC) AS position "
-                "FROM vectors WHERE guild_id=? AND kind IN ('message','bot_output') AND author_id!='') "
-                "WHERE position=1",
-                (str(guild_id),),
+            # Read one current display name per account. The last inserted row wins an exact time tie.
+            latest = self._db.execute(
+                "SELECT person.author_id, (SELECT author FROM vectors "
+                "WHERE guild_id=? AND author_id=person.author_id AND author_id!='' "
+                "AND kind IN ('message','bot_output') ORDER BY timestamp DESC,created_at DESC,rowid DESC LIMIT 1) "
+                "FROM vectors AS person WHERE guild_id=? AND kind IN ('message','bot_output') "
+                "AND author_id!='' GROUP BY author_id",
+                (str(guild_id), str(guild_id)),
             )
-            direct_ids = rank_subject_notes(rows, [dict(row) for row in people], note_query, guild_id, _report_search_error)
+            people = [{"author_id": uid, "author": name} for uid, name in latest]
+            direct_ids = rank_subject_notes(rows, people, note_query, guild_id, _report_search_error)
         elif note_query and kinds == ["message", "bot_output"] and channel_id:
             anchors = rank_room_posts(rows, channel_id, exclude_ids or set(), note_query.text)
             direct_ids = list(anchors)
@@ -3950,15 +4150,15 @@ class RAGMemoryManager:
         # call iterated 1024 values in Python per row and blocked the event
         # loop for about 1 s per 5,000 rows (measured 2026-10-07).
         similarities = _stored_similarities(
-            [row["embedding"] for row in rows], query_norm, self.embed_dim
+            [row["embedding"] for row in rows], query_norm, self.embed_dim, records
         )
-        for row, raw_sim in zip(rows, similarities):
+        # Convert the scalar values together. The ranking loop needs Python floats.
+        for row, sim in zip(rows, similarities.tolist()):
             if exclude_ids and row["id"] in exclude_ids:
                 continue
-            if not np.isfinite(raw_sim):
+            if not math.isfinite(sim):
                 continue  # NaN marks a missing, malformed or zero vector
             try:
-                sim = float(raw_sim)
                 semantic = sim >= min_similarity
                 if not semantic and row["id"] not in direct_set:
                     continue
@@ -3990,8 +4190,8 @@ class RAGMemoryManager:
                     "downvotes": row["downvotes"],
                 }
                 try:
-                    meta = json.loads(row["metadata"] or "{}")
-                    entry.update(meta)
+                    if row["metadata"] and row["metadata"] != "{}":
+                        entry.update(json.loads(row["metadata"]))
                 except Exception as e:
                     _report_search_error(
                         f"memory row {row['id']} has unreadable metadata ({type(e).__name__}: {e}); "

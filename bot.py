@@ -14371,7 +14371,9 @@ class DameCurieBot(commands.Bot):
         r"^\s*\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[^\]]*\]\s*"
     )
 
-    def _self_repetition_note(self, memory: list[dict] | None) -> str:
+    def _self_repetition_note(
+        self, memory: list[dict] | None, *, load: Callable[[list[dict]], None] | None = None,
+    ) -> str:
         """Tell him when he has been opening every message the same way.
 
         Repetition inside one message reaches Discord as written (root,
@@ -14409,6 +14411,8 @@ class DameCurieBot(commands.Bot):
             )
             if not is_self:
                 continue
+            if load and "content" not in entry:
+                load([entry])
             # Stored rows start with "[2026-11-01 02:30:00 CET] ". That time
             # is not her opening word; the note read it as "2026".
             text = DameCurieBot._ECHO_STORED_STAMP_RE.sub(
@@ -14917,11 +14921,11 @@ class DameCurieBot(commands.Bot):
         if settings_error is not None:
             logger.warning("Short-turn gate off for this turn: %s", settings_error)
             memory_gaps.append(f"the short-turn gate is off for this turn ({settings_error})")
-        # Use the same snapshot for names, recall and the transcript.
-        memory = await self.memory.get_channel_memory(channel_id)
-        _mark("channel_memory")
         count = max(0, min(_safe_int(self._control.get("memory_history_messages"), 40), 2000))
         short_turn = self._is_short_live_turn(message, user_message)
+        # Keep the header read and its consumers on the same settings across awaits.
+        long_term = self._control.get("long_term_memory_enabled", True) and not short_turn
+        profiles = self._control.get("entity_memory_enabled", True)
         if short_turn:
             count = min(count, 40)
         tool_limit = max(0, min(_safe_int(self._control.get("tool_history_messages"), 8), 50))
@@ -14930,17 +14934,6 @@ class DameCurieBot(commands.Bot):
         reply_lines = self._reply_parent_context_lines(message, reply_ids)
         if live_id:
             reply_ids.add(live_id)
-        chat_indices = []
-        tool_indices = []
-        for index, msg in enumerate(memory):
-            if str(msg.get("message_id")) in reply_ids:
-                continue
-            if msg.get("is_tool"):
-                tool_indices.append(index)
-            else:
-                chat_indices.append(index)
-        # Count chat separately so a tool batch cannot move the chat window.
-        available_chat, available_tools = len(chat_indices), len(tool_indices)
         shortened = []
         echoes = 0
         eligible_points = None
@@ -14950,7 +14943,7 @@ class DameCurieBot(commands.Bot):
             compaction = "DMs are outside server compaction."
         elif short_turn:
             compaction = "This short turn skips long-term lookup and room recap."
-        elif not self._control.get("long_term_memory_enabled", True):
+        elif not long_term:
             compaction = "Long-term recall is off."
         elif not count:
             compaction = "The history limit is zero."
@@ -14961,9 +14954,6 @@ class DameCurieBot(commands.Bot):
         history_block = max(1, min(16, count // 8))
         if not hasattr(self, "_chat_window"):
             self._chat_window = ChatWindow()
-        chat_indices = self._chat_window.select(channel_id, memory, chat_indices, count, history_block)
-        tool_indices = tool_indices[-tool_limit:] if tool_limit else []
-        chat = [memory[i] for i in chat_indices]
         self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
         parent = self._reply_parent(message)
         parent_text = ""
@@ -14974,6 +14964,34 @@ class DameCurieBot(commands.Bot):
             if str(user.id) not in {self_user_id, str(message.author.id)}
         ]
         mentioned_ids = {str(user.id) for user in people}
+        # Use one snapshot for names, recall and the transcript.
+        async with self.memory.prompt_snapshot(channel_id, memory_gaps) as (memory, load):
+            chat_indices = []
+            tool_indices = []
+            for index, msg in enumerate(memory):
+                if str(msg.get("message_id")) in reply_ids:
+                    continue
+                if msg.get("is_tool"):
+                    tool_indices.append(index)
+                else:
+                    chat_indices.append(index)
+            # Count chat separately so a tool batch cannot move the chat window.
+            available_chat, available_tools = len(chat_indices), len(tool_indices)
+            chat_indices = self._chat_window.select(channel_id, memory, chat_indices, count, history_block)
+            tool_indices = tool_indices[-tool_limit:] if tool_limit else []
+            chat = [memory[i] for i in chat_indices]
+            load(memory[-50:] + chat + [memory[i] for i in tool_indices])
+            speakers = mentioned_ids
+            if long_term:
+                speakers = speakers or named_speakers(
+                    memory, user_message, {self_user_id, str(message.author.id)}
+                )
+                if speakers:
+                    # A later budget cut can expose a shorter prefix of the same reply chains.
+                    visible = reply_ids | {str(r["message_id"]) for r in chat}
+                    mentioned_posts(memory, visible, speakers, live_id, load=load)
+            echo_note = DameCurieBot._self_repetition_note(self, memory, load=load)
+        _mark("channel_memory")
         references = mentioned_ids | {
             str(name).casefold()
             for user in people
@@ -15259,10 +15277,7 @@ class DameCurieBot(commands.Bot):
 
         search_errors_token = SEARCH_ERRORS.set(memory_gaps)
         warm_recall = None
-        if self._control.get("entity_memory_enabled", True) or (
-            self._control.get("long_term_memory_enabled", True)
-            and not short_turn
-        ):
+        if profiles or long_term:
             # Only when a memory search below will run.
             warm_recall = await DameCurieBot._prepare_turn_query_vector(
                 self, message, query, gaps=memory_gaps
@@ -15277,7 +15292,7 @@ class DameCurieBot(commands.Bot):
 
         entity_facts: list[dict] = []
         entity_row: dict | None = None
-        if self._control.get("entity_memory_enabled", True):
+        if profiles:
             try:
                 entity_row, entity_facts = await DameCurieBot._entity_profile_for(
                     self,
@@ -15311,7 +15326,7 @@ class DameCurieBot(commands.Bot):
             dynamic_parts.append(Lookup.render("graph block", 1, graph_block))
             ctx_spare = max(0, ctx_spare - len(graph_block))
 
-        if self._control.get("long_term_memory_enabled", True) and not short_turn:
+        if long_term:
             try:
                 rag_context = []
                 rag_recent = []
@@ -15422,9 +15437,6 @@ class DameCurieBot(commands.Bot):
                         row for row in reversed(recent_ltm)
                         if str(row["content"]).strip() not in shown_facts
                     ]
-                speakers = mentioned_ids or named_speakers(
-                    memory, user_message, {self_user_id, str(message.author.id)}
-                )
                 posts = mentioned_posts(memory, in_prompt, speakers, live_id)
                 taken = in_prompt | {str(row["message_id"]) for row in posts}
                 other_hits = [row for row in rag_recent if str(row.get("id")) not in taken]
@@ -15444,7 +15456,6 @@ class DameCurieBot(commands.Bot):
                 rag_web: list[dict] = []
                 if (
                     hasattr(self.memory, "recall_web_results")
-                    and self._control.get("long_term_memory_enabled", True)
                     and bool(getattr(self.config, "RAG_WEB_STORE_ENABLED", True))
                 ):
                     try:
@@ -15753,7 +15764,6 @@ class DameCurieBot(commands.Bot):
         # with the same "jajaja". That pattern is only visible over the
         # transcript, and the model fails to notice it in its own history.
         # So it gets told.
-        echo_note = DameCurieBot._self_repetition_note(self, memory)
         if echo_note:
             dynamic_parts.append(echo_note)
         # Volatile per-turn context goes here: after the static system block

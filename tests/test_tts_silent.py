@@ -2,6 +2,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from error_reporting import FailureNotices
+from test_prompt_tiers import PromptRows
 
 import pytest
 
@@ -29,7 +30,7 @@ class FakeTool:
         return self.result
 
 
-class FakeMemory:
+class FakeMemory(PromptRows):
     def __init__(self, messages=None):
         self.messages = list(messages or [])
         self.added = []

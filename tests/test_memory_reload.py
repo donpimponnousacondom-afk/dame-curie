@@ -1,8 +1,11 @@
 """Tests for RAGMemoryManager (replaces old MemoryManager tests)."""
 import asyncio
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 from bot import DameCurieBot
 from rag_memory import RAGMemoryManager
@@ -136,6 +139,182 @@ def test_edit_of_an_old_message_keeps_its_place(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_prompt_reads_selected_rows_and_follows_parent_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Count complete rows returned by SQLite. Include the old exchange outside the name hints."""
+    from test_prompt_tiers import _bot, _prompt
+
+    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", False)
+    manager = RAGMemoryManager(str(tmp_path))
+    bot = _bot(manager, {
+        "entity_memory_enabled": False, "long_term_memory_enabled": True,
+        "memory_history_messages": 8, "tool_history_messages": 1,
+    })
+    bot.config = SimpleNamespace(RAG_WEB_STORE_ENABLED=False)
+    parent = {"message_id": "80", "author": "Alice", "author_id": "456", "content": "Old plan"}
+    asyncio.run(manager.add_to_channel_memory("123", parent))
+    asyncio.run(manager.add_to_channel_memory("123", {
+        "message_id": "81", "author": "Hazel", "author_id": "321", "content": "Agreed",
+        "reply_to_message_id": "80", "reply_to_author_id": "456",
+    }))
+    for i in range(120):
+        asyncio.run(manager.add_to_channel_memory("123", {
+            "message_id": str(100 + i), "author": "Sam", "author_id": "222",
+            "content": f"entry {i}", "is_tool": bool(i % 2),
+            "mentions": [{"name": "Quinn", "id": "900"}] if i == 70 else [],
+        }))
+    bodies = []
+
+    def observe(cursor: sqlite3.Cursor, row: tuple) -> sqlite3.Row:
+        """Measure data transfer at the SQLite boundary without a wall clock threshold."""
+        result = sqlite3.Row(cursor, row)
+        if "content" in result.keys():
+            bodies.append(result["content"])
+        return result
+
+    manager._db.row_factory = observe
+    before = _prompt(bot, "What did Hazel say?")
+    assert "Old plan" in before and "Agreed" in before and "Quinn (ID 900)" in before
+    assert 0 < len(bodies) <= 52 and "entry 0" not in bodies and "entry 1" not in bodies
+    assert not manager._db.in_transaction
+    asyncio.run(manager.add_to_channel_memory("123", {**parent, "content": "New plan"}))
+    edited = _prompt(bot, "What did Hazel say?")
+    assert "New plan" in edited and "Old plan" not in edited
+    manager._db.execute("DELETE FROM vectors WHERE id='80'")
+    deleted = _prompt(bot, "What did Hazel say?")
+    assert "Agreed" in deleted and "New plan" not in deleted and "reply to 80" not in deleted
+    manager._db.close()
+
+
+def test_prompt_keeps_the_anchor_and_sparse_bot_posts_across_pruning(tmp_path: Path) -> None:
+    """The oldest tool can leave the snapshot without moving the start of the chat block."""
+    from test_prompt_tiers import _bot, _prompt
+
+    manager = RAGMemoryManager(str(tmp_path), max_messages=69)
+    bot = _bot(manager, {"entity_memory_enabled": False, "memory_history_messages": 16})
+    asyncio.run(manager.add_to_channel_memory("123", {"content": "early tool", "is_tool": True}))
+    for i in range(3):
+        asyncio.run(manager.add_to_channel_memory("123", {
+            "author_id": "1", "author_is_bot": True, "content": f"Exactly {i}",
+        }))
+    for i in range(65):
+        asyncio.run(manager.add_to_channel_memory("123", {"content": f"chat {i}"}))
+    first = _prompt(bot)
+    assert "Posts 16/68" in first and "[Tool] early tool" in first
+    assert "chat 49" in first and "chat 48" not in first
+    assert 'opened 3 of your last 3 messages with "exactly"' in first
+    asyncio.run(manager.add_to_channel_memory("123", {"content": "chat 65"}))
+    second = _prompt(bot)
+    assert "Posts 17/69" in second and "early tool" not in second
+    assert "chat 49" in second and "chat 65" in second
+    manager._db.close()
+
+
+def test_lookup_setting_stays_consistent_with_the_preloaded_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A settings reload during profile retrieval can take effect on the next prompt."""
+    from test_prompt_tiers import _bot, _message
+
+    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", False)
+    manager = RAGMemoryManager(str(tmp_path))
+    bot = _bot(manager, {
+        "entity_memory_enabled": True, "long_term_memory_enabled": False, "memory_history_messages": 5,
+    })
+    bot.config = SimpleNamespace(RAG_WEB_STORE_ENABLED=False)
+    message = _message()
+    message.mentions = [SimpleNamespace(id=321, bot=False, display_name="Hazel")]
+    asyncio.run(manager.add_to_channel_memory("123", {
+        "message_id": "80", "author": "Alex", "author_id": "42", "content": "The original boarding pass",
+    }))
+    asyncio.run(manager.add_to_channel_memory("123", {
+        "message_id": "81", "author": "Hazel", "author_id": "321", "content": "At the east gate",
+        "reply_to_message_id": "80", "reply_to_author_id": "42",
+    }))
+    for mid in range(90, 150):
+        asyncio.run(manager.add_to_channel_memory("123", {
+            "message_id": str(mid), "author": "Sam", "author_id": "88", "content": f"entry {mid}",
+        }))
+
+    async def reload(*args: object, **kwargs: object) -> dict:
+        """Simulate a settings update between the room snapshot and long-term recall."""
+        bot._control["long_term_memory_enabled"] = True
+        return {}
+
+    manager.get_user_profile = reload
+    first = asyncio.run(DameCurieBot._build_messages(bot, message, "What did Hazel say?"))
+    assert "Earlier messages in this channel" not in str(first)
+    second = asyncio.run(DameCurieBot._build_messages(bot, message, "What did Hazel say?"))
+    assert "The original boarding pass" in str(second) and "At the east gate" in str(second)
+    manager._db.close()
+
+
+def test_prompt_snapshot_closes_before_another_task_can_write(tmp_path: Path) -> None:
+    """A second task cannot share a transaction while the prompt selects channel details."""
+    from test_prompt_tiers import _bot, _prompt
+
+    manager = RAGMemoryManager(str(tmp_path))
+    db = manager._db
+    seen: list[bool] = []
+
+    def next_task() -> None:
+        """Observe the connection on the next event loop turn."""
+        seen.append(db.in_transaction)
+
+    def at_begin(statement: str) -> None:
+        """Schedule the other task exactly when the snapshot starts."""
+        if statement == "BEGIN":
+            asyncio.get_running_loop().call_soon(next_task)
+
+    db.set_trace_callback(at_begin)
+    try:
+        _prompt(_bot(manager, {"entity_memory_enabled": False}))
+        assert seen == [False]
+    finally:
+        db.close()
+
+
+def test_header_reads_preserve_timestamp_ties_and_the_callers_transaction(tmp_path: Path) -> None:
+    """Prompt selection and the complete read must agree even at one timestamp."""
+    manager = RAGMemoryManager(str(tmp_path))
+    db = manager._db
+    for mid in ("92", "110", "111"):
+        asyncio.run(manager.add_to_channel_memory("123", {"message_id": mid, "content": mid}))
+    db.execute("UPDATE vectors SET created_at=1 WHERE channel_id='123'")
+    db.execute("BEGIN")
+    db.execute("UPDATE vectors SET content='uncommitted' WHERE id='110'")
+
+    async def read_both() -> None:
+        """Observe the caller's row version without publishing it."""
+        async with manager.prompt_snapshot("123", []) as (rows, load):
+            load(rows)
+        full = await manager.get_channel_memory("123")
+        assert [r["message_id"] for r in rows] == [r["message_id"] for r in full] == ["92", "110", "111"]
+        assert rows[1]["content"] == "uncommitted"
+
+    asyncio.run(read_both())
+    assert db.in_transaction
+    db.rollback()
+    assert db.execute("SELECT content FROM vectors WHERE id='110'").fetchone()[0] == "110"
+    db.close()
+
+
+@pytest.mark.parametrize(("broken", "kind"), [("{", "JSONDecodeError"), ("[]", "ValueError")])
+def test_prompt_reports_unreadable_channel_metadata(tmp_path: Path, broken: str, kind: str) -> None:
+    """A bad tool flag must still identify the row and cause in the prompt."""
+    from test_prompt_tiers import _bot, _prompt
+
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(manager.add_to_channel_memory("123", {"message_id": "81", "content": "Coffee?"}))
+    for mid in range(100, 160):
+        asyncio.run(manager.add_to_channel_memory("123", {"message_id": str(mid), "content": "Next"}))
+    manager._db.execute("UPDATE vectors SET metadata=? WHERE id='81'", (broken,))
+    text = _prompt(_bot(manager, {"entity_memory_enabled": False}))
+    assert f"memory row 81 has unreadable metadata ({kind}:" in text
+    manager._db.close()
+
+
 def test_message_dedup(tmp_path):
     """Adding a message with the same ID should replace, not duplicate."""
     async def run():
@@ -232,9 +411,10 @@ def test_chat_uses_subject_tags_and_dates_without_reciting_rank(tmp_path: Path) 
         await manager.add_shared_context({
             "content": "Do you remember what we agreed about the motor?", "scope": "guild:22", "importance": 9,
         })
-        manager.get_channel_memory = AsyncMock(return_value=[
-            {"message_id": "71", "author": "alice", "author_id": "456", "content": "I just spoke to Hazel."},
-        ])
+        await manager.add_to_channel_memory("123", {
+            "message_id": "71", "author": "alice", "author_id": "456",
+            "guild_id": "22", "content": "I just spoke to Hazel.",
+        })
         bot = _bot(manager, {
             "cross_context_enabled": True, "cross_context_max_items": 1, "entity_memory_enabled": False,
         })

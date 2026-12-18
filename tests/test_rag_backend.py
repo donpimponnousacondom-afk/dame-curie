@@ -148,6 +148,7 @@ def test_legacy_vectors_and_cache_are_never_adopted(tmp_path, monkeypatch):
     content = "a durable synthetic fact"
     blob = rag._embedding_to_blob(np.array(vector(), dtype=np.float32))
     insert(memory, text=content, blob=blob)
+    memory._db.execute("DROP INDEX idx_visible_vectors")
     memory._db.execute("ALTER TABLE vectors DROP COLUMN embedding_backend")
     memory._db.execute("ALTER TABLE embed_cache DROP COLUMN backend")
     memory._db.execute(
@@ -489,6 +490,7 @@ def test_cli_status_is_read_only_secret_free_and_requires_explicit_db(
     memory, capsys, tmp_path
 ):
     insert(memory, text="PRIVATE SYNTHETIC FACT MUST NEVER APPEAR")
+    memory._db.execute("DROP INDEX idx_visible_vectors")
     memory._db.execute("ALTER TABLE vectors DROP COLUMN embedding_backend")
     columns_before = list(memory._db.execute("PRAGMA table_info(vectors)"))
     assert rag_maintenance.main(["status", "--db", str(memory.db_path)]) == 0
@@ -508,6 +510,7 @@ def test_disabled_cli_backfill_does_not_even_migrate_schema(
     memory, monkeypatch, capsys
 ):
     insert(memory)
+    memory._db.execute("DROP INDEX idx_visible_vectors")
     memory._db.execute("ALTER TABLE vectors DROP COLUMN embedding_backend")
     monkeypatch.setattr(rag_maintenance, "EMBEDDINGS_ENABLED", False)
     assert rag_maintenance.main(["backfill", "--db", str(memory.db_path)]) == 0

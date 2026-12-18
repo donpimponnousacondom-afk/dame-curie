@@ -1,5 +1,6 @@
 """Hybrid knowledge graph: site routes + 1-hop facts next to vector RAG."""
 
+from pathlib import Path
 
 from knowledge_graph import (
     extract_python_routes,
@@ -125,3 +126,28 @@ def test_refresh_site_noops_without_memory():
 
     bot = SimpleNamespace(_sites={}, config=SimpleNamespace())
     assert refresh_site(bot, "demo") == ""
+
+
+def test_exact_name_anchor_does_not_scan_each_node_for_every_word(tmp_path: Path) -> None:
+    """Check indexed name lookups and preserve insertion order when two labels match."""
+    manager = RAGMemoryManager(str(tmp_path))
+    db = manager._db
+    with db:
+        db.execute("BEGIN")
+        db.executemany(
+            "INSERT INTO graph_nodes(id,kind,name,updated_at) VALUES (?, 'thing',?,1)",
+            ((f"thing:{i}", f"Unused name {i}") for i in range(3000)),
+        )
+    manager.graph.upsert_node("thing:first", "thing", "Marigold")
+    manager.graph.upsert_node("site:marigold", "site", "Other title")
+    steps = []
+    db.set_progress_handler(lambda: steps.append(1), 1000)
+    try:
+        words = " ".join(f"unlisted{i}" for i in range(75))
+        hits = manager.graph.find_anchors(words + " MARIGOLD", "42")
+    finally:
+        db.set_progress_handler(None, 0)
+        db.close()
+    assert hits == ["user:42", "thing:first"]
+    # Eight substring scans remain. The exact lookups must not scan once per token.
+    assert len(steps) < 200

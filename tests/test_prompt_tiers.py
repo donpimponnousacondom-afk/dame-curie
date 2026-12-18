@@ -10,6 +10,8 @@ conversation.
 """
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,7 +21,18 @@ from bot import DameCurieBot, ToolCircuitBreaker
 from error_reporting import FailureNotices
 
 
-class _Memory:
+class PromptRows:
+    """Expose the complete rows of an in-memory fixture through the prompt snapshot contract."""
+
+    @asynccontextmanager
+    async def prompt_snapshot(
+        self, channel_id: str, gaps: list[str]
+    ) -> AsyncIterator[tuple[list[dict], Callable[[list[dict]], None]]]:
+        """Test rows arrive with all fields, so no additional read is necessary."""
+        yield await self.get_channel_memory(channel_id), Mock()
+
+
+class _Memory(PromptRows):
     def __init__(self, entity=None, facts=(), ltm=()):
         self.entity = entity
         self.facts = list(facts)
