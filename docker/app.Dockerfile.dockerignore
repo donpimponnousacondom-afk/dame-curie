@@ -72,4 +72,6 @@ assets/**
 assets/tokenizers/**
 !assets/tokenizers/cl100k_base.tiktoken
 !assets/tokenizers/LICENSE
+!assets/tokenizers/deepseek-v4.1-1214.json.gz
+!assets/tokenizers/LICENSE.deepseek
 !assets/tokenizers/README.md
