@@ -2484,24 +2484,35 @@ class RAGMemoryManager:
                 str(r.get("timestamp") or ""),
             ),
             reverse=True,
-        )[:top_k]
-
+        )
+        # Reserve a small part of a mixed profile for the most important
+        # identity facts. A topic match cannot replace the person's name.
+        priority = []
+        if query and top_k > 1:
+            priority = sorted(
+                (row for row in results if row["origin"] == "entity"),
+                key=lambda row: int(row.get("importance") or 0),
+                reverse=True,
+            )[:max(1, top_k // 4)]
+        remaining = None
         if budget is not None:
             try:
-                budget_i = max(0, int(budget))
+                remaining = max(0, int(budget))
             except (TypeError, ValueError):
-                budget_i = 0
-            if budget_i <= 0:
                 return []
-            kept, used = [], 0
-            for entry in results:
-                cost = len(str(entry.get("content") or ""))
-                if kept and used + cost > budget_i:
-                    break
-                kept.append(entry)
-                used += cost
-            results = kept
-        return results
+        kept: dict[str, dict] = {}
+        for entry in priority + results:
+            content = str(entry["content"]).strip()
+            if content in kept:
+                continue
+            if remaining is not None:
+                if len(content) > remaining:
+                    continue
+                remaining -= len(content)
+            kept[content] = entry
+            if len(kept) == top_k:
+                break
+        return list(kept.values())
 
     def get_user_entity(self, user_id: str) -> dict | None:
         """The identity row for one person, or None if never seen."""

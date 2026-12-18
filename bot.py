@@ -352,6 +352,7 @@ from context_budget import (  # noqa: E402
     Transcript,
     allocate,
     fit_lines,
+    rank_warm_matches,
     recall_query,
     weights_from_control,
 )
@@ -14618,7 +14619,6 @@ class DameCurieBot(commands.Bot):
         system_parts: list[str],
         extra_chars: int = 0,
         schema_chars: int = 0,
-        newest_tool_group_chars: int = 0,
     ) -> BudgetPlan:
         """Divide the prompt's memory characters across the memory tiers.
 
@@ -14638,7 +14638,6 @@ class DameCurieBot(commands.Bot):
             + extra_chars
             + len(JAILBREAK_PROMPT)
             + schema_chars
-            + newest_tool_group_chars
             + 4000  # live user turn, media summary, music context
         )
         total = max(0, DameCurieBot._prompt_budget_chars(self) - overhead)
@@ -15202,9 +15201,8 @@ class DameCurieBot(commands.Bot):
             message,
             user_message,
             system_parts,
-            len(tool_prompt),
+            len(tool_prompt) + len(server_prompt_text) + len(server_prompt_diagnostic),
             schema_chars,
-            24000 if tool_prompt else 0,
         )
         # Characters a lookup tier declined to spend, offered to the tiers that
         # come after it. Without this, a turn with no web results and no
@@ -15225,8 +15223,8 @@ class DameCurieBot(commands.Bot):
         if warm_recall is not None:
             dynamic_parts.append(
                 "Memory recall in this prompt is ranked for an earlier message of "
-                f"this person in this channel ({warm_recall[0]:.0f}s ago). It "
-                "refreshes in the background for the next message."
+                f"this person in this channel ({warm_recall[0]:.0f}s ago). "
+                "Current wording helps rank chat and facts. Ignore unrelated matches."
             )
 
         entity_facts: list[dict] = []
@@ -15253,6 +15251,7 @@ class DameCurieBot(commands.Bot):
                 ctx_plan.note_usage("entity", len(block), items=len(entity_facts))
             ctx_spare = ctx_plan.spare_after("entity")
 
+        shown_facts = {str(fact["content"]).strip() for fact in entity_facts if fact.get("content")}
         graph_block = DameCurieBot._graph_prompt_block(
             self,
             user_message,
@@ -15274,8 +15273,9 @@ class DameCurieBot(commands.Bot):
                 )
                 rag_context = []
                 rag_recent = []
+                ltm_cap = max(0, min(_safe_int(self._control.get("long_term_memory_max_items"), 5), 100))
                 if semantic:
-                    # LTM + shared_context for durable facts (don't decay).
+                    # Rank a wider pool on warm turns. The final cap still applies.
                     rag_results = await self.memory.rag_search(
                         query,
                         kinds=["ltm"],
@@ -15283,24 +15283,17 @@ class DameCurieBot(commands.Bot):
                         channel_id=str(getattr(message.channel, "id", "") or ""),
                         min_similarity=Config.RAG_FACT_MIN_SIMILARITY,
                         apply_recency=False,
-                        top_k=max(
-                            5,
-                            min(
-                                _safe_int(
-                                    self._control.get("long_term_memory_max_items", 50)
-                                    or 50,
-                                    50,
-                                ),
-                                100,
-                            ),
-                        ),
+                        top_k=max(24 if warm_recall else 8, ltm_cap + len(shown_facts)),
                     )
                     _mark("rag_ltm")
                     rag_context = [
                         r
                         for r in rag_results
                         if r.get("similarity", 0) >= Config.RAG_FACT_MIN_SIMILARITY
+                        and str(r["content"]).strip() not in shown_facts
                     ]
+                    if warm_recall:
+                        rag_context = rank_warm_matches(rag_context, user_message)
                     # Past messages that match this message: from people, from
                     # other bots and her own (root, 2 November 2026). Tool
                     # records have no vector, so they never come back. In a
@@ -15322,14 +15315,17 @@ class DameCurieBot(commands.Bot):
                         min_similarity=Config.RAG_MESSAGE_MIN_SIMILARITY,
                         apply_recency=True,
                         recency_tau_days=3.0,  # tight tau - recent chat
-                        top_k=8,
+                        top_k=24 if warm_recall else 8,
                     )
                     _mark("rag_recent")
                     rag_recent = [
                         r
                         for r in recent_results
                         if r.get("similarity", 0) >= Config.RAG_MESSAGE_MIN_SIMILARITY
-                    ][:5]  # cap to 5 recent messages
+                    ]
+                    if warm_recall:
+                        rag_recent = rank_warm_matches(rag_recent, user_message)
+                    rag_recent = rag_recent[:5]
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
                 # are semantically related to the current message. Only
@@ -15365,20 +15361,19 @@ class DameCurieBot(commands.Bot):
                     # (LTM/shared_context - they don't decay), then recent
                     # user messages from the same channel/guild. The bot
                     # sees both: the curated truths and the live context.
-                    if rag_context:
-                        rag_lines = []
-                        for r in rag_context:
-                            kind_label = "fact" if r["kind"] == "ltm" else "context"
-                            sim_pct = int(r.get("similarity", 0) * 100)
-                            rag_lines.append(
-                                f"- [{kind_label}, {sim_pct}% match] {r['content']}"
-                            )
-                        # Results arrive similarity-ranked, so trimming from
-                        # the tail drops the weakest matches first.
+                    if rag_context and ltm_cap:
+                        # Leave space for the original conversation, including corrections.
+                        allowance = ctx_plan.budget_for("ltm") + ctx_spare
+                        if rag_recent:
+                            allowance //= 2
+                        rag_lines = list(dict.fromkeys(f"- {str(r['content']).strip()}" for r in rag_context))
                         rag_lines, rag_dropped = fit_lines(
-                            rag_lines, ctx_plan.budget_for("ltm") + ctx_spare
+                            rag_lines, allowance
                         )
+                        rag_dropped += max(0, len(rag_lines) - ltm_cap)
+                        rag_lines = rag_lines[:ltm_cap]
                         if rag_lines:
+                            shown_facts.update(line.removeprefix("- ") for line in rag_lines)
                             body = "\n".join(rag_lines)
                             dynamic_parts.append(
                                 "Relevant memories (background, don't recite):\n" + body
@@ -15466,26 +15461,17 @@ class DameCurieBot(commands.Bot):
                                 items=len(web_lines),
                                 dropped=web_dropped,
                             )
-                elif not semantic:
+                elif not semantic and ltm_cap:
                     # In non-semantic mode only, show recent facts.
                     ltm = self.memory.get_long_term_memory()
-                    ltm_cap = max(
-                        1,
-                        min(
-                            _safe_int(
-                                self._control.get("long_term_memory_max_items", 50)
-                                or 50,
-                                50,
-                            ),
-                            200,
-                        ),
-                    )
                     recent_ltm = ltm[-ltm_cap:] if len(ltm) > ltm_cap else ltm
                     fallback_lines, fb_dropped = fit_lines(
-                        [str(e["content"]) for e in reversed(recent_ltm)],
+                        [str(e["content"]).strip() for e in reversed(recent_ltm)
+                         if str(e["content"]).strip() not in shown_facts],
                         ctx_plan.budget_for("ltm") + ctx_spare,
                     )
                     if fallback_lines:
+                        shown_facts.update(fallback_lines)
                         body = "\n".join(fallback_lines)
                         dynamic_parts.append(
                             "Long-term memory (background, newest first):\n" + body
@@ -15533,6 +15519,8 @@ class DameCurieBot(commands.Bot):
                 if facts:
                     lines = []
                     for fact in facts:
+                        if str(fact.get("content", "")).strip() in shown_facts:
+                            continue
                         if not self._shared_fact_relevant(user_message, fact):
                             continue
                         lines.append(

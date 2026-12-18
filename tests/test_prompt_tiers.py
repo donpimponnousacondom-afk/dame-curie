@@ -201,6 +201,51 @@ def test_recall_prefers_a_direct_reply_and_avoids_another_speakers_topic() -> No
     assert memory.profile_calls[-1]["query"] == "What about that?\nthe cherry desk"
 
 
+def test_passive_facts_are_short_unique_and_leave_space_for_older_chat() -> None:
+    """Reserve room for a recent correction and avoid repeating profile facts."""
+    fact = "keeps a blue notebook"
+    memory = _Memory(entity={"user_id": "456"}, facts=[{"content": fact}])
+    facts = [
+        {"kind": "ltm", "content": body, "similarity": 0.9}
+        for body in [fact] + [f"project {i} " + "x" * 800 for i in range(20)]
+    ]
+    reply = {"kind": "message", "author": "sam", "content": "The notebook is now red.",
+             "timestamp": "2026-11-01T10:00:00+00:00", "similarity": 0.8}
+    memory.rag_search = AsyncMock(side_effect=[facts, [reply], facts, [reply]])
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot)
+    assert prompt.count(fact) == 1
+    assert 1 <= prompt.count("project ") <= 5
+    assert "The notebook is now red." in prompt and "90% match" not in prompt
+    bot._control["long_term_memory_max_items"] = 2
+    assert _prompt(bot).count("project ") == 2
+
+
+def test_warm_recall_ranks_the_live_topic_ahead_of_the_previous_one() -> None:
+    """The warm vector still supplies candidates. The current text helps order them."""
+    import time
+    from collections import OrderedDict
+
+    memory = _Memory()
+    memory.cached_embedding = Mock(return_value=None)
+    memory.embeddings_enabled = Mock(return_value=True)
+    memory._embed_for_query = AsyncMock(return_value=object())
+    old = [
+        {"kind": "message", "content": f"previous conversation about sailboats {index}",
+         "author": "bob", "timestamp": "2026-11-01T10:00:00+00:00", "score": 0.83, "similarity": 0.85}
+        for index in range(8)
+    ]
+    new = {**old[0], "content": "Our ticket for Cobalt Quay.", "score": 0.72, "similarity": 0.76}
+    memory.rag_search = AsyncMock(side_effect=[[], old + [new]])
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    bot._warm_query_vectors = OrderedDict({("123", "456"): (object(), time.monotonic())})
+    prompt = _prompt(bot, "Cobalt Quay ticket?")
+    assert prompt.index(new["content"]) < prompt.index(old[0]["content"])
+    assert memory.rag_search.await_args_list[-1].kwargs["top_k"] >= 9
+
+
 def test_the_tier_is_asked_about_the_current_message():
     memory = _Memory(entity={"user_id": "456"}, facts=[{"content": "a fact"}])
     _prompt(_bot(memory), "do I still have that deploy tomorrow")

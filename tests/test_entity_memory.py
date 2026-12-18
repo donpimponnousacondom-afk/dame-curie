@@ -10,6 +10,8 @@ reported as a failure.
 """
 
 import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 from rag_memory import MAX_ENTITY_ALIASES, RAGMemoryManager
 
@@ -105,6 +107,24 @@ def test_existing_user_scoped_shared_context_is_folded_in(tmp_path):
         assert excluded == []
 
     _run(run())
+
+
+def test_profile_preserves_important_facts_and_skips_duplicate_or_large_rows(tmp_path: Path) -> None:
+    """Repeated copies and large matches cannot crowd out the identity fact."""
+    async def run() -> None:
+        """Check size and item limits against a profile with more semantic hits than slots."""
+        mgr = RAGMemoryManager(str(tmp_path))
+        await mgr.add_entity_fact("111", "prefers Ada", importance=10)
+        mgr.rag_search = AsyncMock(return_value=[
+            {"id": str(i), "content": body, "similarity": 0.8, "importance": 4}
+            for i, body in enumerate(["x" * 500, "likes tea", "likes tea", "likes cake", "likes art"])
+        ])
+        facts = await mgr.get_entity_facts("111", query="lunch", budget=40, top_k=3)
+        assert {fact["content"] for fact in facts} == {"prefers Ada", "likes tea", "likes cake"}
+        wide = await mgr.get_entity_facts("111", query="lunch", budget=2000, top_k=3)
+        assert "prefers Ada" in {fact["content"] for fact in wide}
+
+    asyncio.run(run())
 
 
 def test_the_budget_trims_from_the_tail(tmp_path):

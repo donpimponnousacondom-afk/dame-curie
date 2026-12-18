@@ -24,6 +24,8 @@ assumes; it is exposed for callers that need to report in tokens.
 
 from __future__ import annotations
 
+import math
+import string
 from dataclasses import dataclass, field
 
 # The ratio the bot's own budget math already assumes. English prose sits
@@ -88,6 +90,19 @@ def recall_query(
         if not reply:
             reply = text
     return live
+
+
+def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
+    """Blend current text similarity with the earlier vector's score without waiting for a refresh."""
+    terms = {word.strip(string.punctuation) for word in live.casefold().split()} - {""}
+
+    def score(row: dict) -> float:
+        """Use cosine similarity of word sets so a long message gets no length bonus."""
+        words = {word.strip(string.punctuation) for word in row["content"].casefold().split()} - {""}
+        overlap = len(terms & words) / math.sqrt(max(1, len(terms) * len(words)))
+        return row.get("score", row["similarity"]) + overlap
+
+    return sorted(matches, key=score, reverse=True)
 
 
 class Transcript(str):
