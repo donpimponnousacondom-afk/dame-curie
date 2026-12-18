@@ -500,6 +500,7 @@ def test_history_tool_exposes_author_and_cursor_at_the_http_boundary() -> None:
     payload = json.loads(json.dumps(session.payloads[0]))
     assert payload == {"model": "model", "tools": schemas, "messages": messages, **settings}
     parameters = payload["tools"][0]["function"]["parameters"]
+    assert parameters["properties"]["channel_id"]["type"] == "string"
     assert parameters["properties"]["author_id"]["type"] == "string"
     assert parameters["properties"]["before_id"]["type"] == "string"
     assert "query" not in parameters["required"]

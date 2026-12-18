@@ -405,6 +405,7 @@ from rag_memory import (  # noqa: E402
 from job_routing import JobProvider, create_job_provider, parse_background_request, resolve_job_endpoint  # noqa: E402
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
+from discord_history import ListChannelsTool  # noqa: E402 - load after the voice patch
 from memory_tools import ContextStatusTool, SearchNotesTool  # noqa: E402 - load after the voice patch
 from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
@@ -2221,6 +2222,7 @@ class DameCurieBot(commands.Bot):
         self.tools["context_status"] = ContextStatusTool(self)
         self.tools["search_notes"] = SearchNotesTool(self)
         self.tools["search_messages"] = SearchMessagesTool(self)
+        self.tools["list_channels"] = ListChannelsTool(self)
         self.tools["set_nickname"] = SetNicknameTool(self)
         self.tools["forward_message"] = ForwardMessageTool(self)
         self.tools["typing"] = TypingTool(self)
@@ -15697,21 +15699,14 @@ class DameCurieBot(commands.Bot):
             await append_inbox(dynamic_parts, gaps=memory_gaps)
             _mark("inbox")
         SEARCH_ERRORS.reset(search_errors_token)
-        # 2026-07-21: explicit memory-scope reminder. Short-term (the
-        # user/assistant turns that follow the system message) is
-        # scoped to THIS channel only - you do NOT share per-channel
-        # context with other channels. Long-term memory and
-        # cross-context facts above ARE global. If a user references
-        # something from a different channel, treat it as something
-        # THEY remember, not something you remember.
         scope_channel_label = (
             f"DM with {message.author.display_name}"
             if isinstance(message.channel, discord.DMChannel)
             else f"#{channel_name}"
         )
         dynamic_parts.append(
-            f"Memory scope: transcript and recap cover {scope_channel_label} ({channel_id}) only. "
-            "Selected notes can come from other conversations. A gap in these excerpts does not prove absence."
+            f"Memory scope: the transcript and recap here cover {scope_channel_label} ({channel_id}). "
+            "Selected notes and older posts may come from other rooms. A gap in these excerpts does not prove absence."
         )
         watch_prompt = getattr(self, "_conversation_watch_prompt", None)
         if callable(watch_prompt):

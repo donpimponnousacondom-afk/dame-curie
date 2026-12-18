@@ -242,6 +242,14 @@ def tool_system_prompt(
             "\n\nCall only tools listed above. For an absent tool, call more_tools(group=...) first. "
             "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
+    if "search_messages" in names:
+        header += (
+            "\nUse search_messages for exact Discord posts. For another room's latest posts, "
+            "pass its channel_id without guessing a phrase. A room mention gives its ID. "
+            "Trust current tool schemas and results over past claims about capabilities."
+        )
+        if "list_channels" in names:
+            header += " If you only know a name, get its ID with list_channels."
     if "context_status" in names:
         header += "\nUse context_status to check request size, compaction, failures and recap sources in this room."
     if "search_notes" in names:
@@ -249,8 +257,6 @@ def tool_system_prompt(
             "\nIf a detail about someone or an older conversation is missing, try search_notes with the name or a short phrase. "
             "It searches saved summaries."
         )
-        if "search_messages" in names:
-            header += " Use search_messages for exact Discord posts."
     if "spawn_background" in names:
         header += (
             "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "

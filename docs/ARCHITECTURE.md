@@ -49,9 +49,9 @@ The five older message previews share 1,500 characters of text. Up to five linke
 
 Chat checks the visibility and expiry of shared notes before it ranks them. Discord references, topic tags and distinctive words in the question determine the order. Other personal and room notes follow in importance order. The item limit applies after ranking. Each note shows its scope and when the system saved it. Other callers keep their importance order.
 
-Discord `search_messages` accepts a literal phrase in the message text, an `author_id` or both. Footers can match. Use the Discord ID to find posts that do not name their author. A search reads up to 100 posts here. Its count excludes the current request. Use `before_id` for an earlier page in this channel. An author or cursor search stays here.
+Discord `list_channels` finds readable text channels and active threads by name in this server. Use `search_messages(channel_id=...)` for the latest posts in a channel or thread, including an archived thread with a known ID. An author, phrase or earlier page can use that same target. Without a target, an `author_id` or `before_id` keeps the search here. A direct message has no server directory.
 
-A phrase alone can also check up to 50 posts in each of eight other server channels. In this channel, the excerpt shows the matching passage. In other channels it keeps the original prefix preview. It skips channels on the blacklist and channels where the bot cannot read history. A failed scan returns the cause. A miss does not establish that someone never spoke.
+A phrase alone checks up to 100 posts here and 50 in each other readable server text channel. Each search reads at most three rooms at once. The newest matches show the source channel, author, message ID and matching passage. Footers can match. The counts exclude the current request. The bot checks its own history permissions and the blacklist. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
 The model decides when to call web search. Its search instructions use the current catalog. The harness no longer searches the web before the first model call because of words in a message. The separate YouTube link handler stays active, including explicit YouTube results links. Configured search memory can still save results from a tool call.
 

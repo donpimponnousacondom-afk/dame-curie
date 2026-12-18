@@ -38,7 +38,8 @@ from turn_budget import current_tool_groups
 from tools import Tool
 from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text, register_secrets
 from image_media import ImageMediaError, image_mime, normalize_image
-from response_observability import FOOTER_MARKER, clean_message_content, discord_message_excerpt, harness_block, prepare_delivery, record_delivery, strip_footer
+from discord_history import SearchMessagesTool as SearchMessagesTool
+from response_observability import clean_message_content, harness_block, prepare_delivery, record_delivery, strip_footer
 from control_defaults import parse_bool
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
@@ -2659,102 +2660,6 @@ class LookupUserTool(Tool):
         except Exception as e:
             capture_incident(f"tool.{type(self).__name__}", str(e), exception=e, details=str(getattr(e, "text", "") or ""))
             return f"Error looking up user: {e}"
-
-
-class SearchMessagesTool(Tool):
-    """Read a bounded page of Discord history with the scope visible in the result."""
-
-    def get_description(self) -> str:
-        return (
-            "Search recent Discord messages. To find what someone said, set author_id to their Discord ID. "
-            "A query matches literal message text, including the footer. It does not match the author. "
-            "Check up to 100 posts here. Use before_id for older posts here. A phrase alone can also check "
-            "50 posts each in up to eight other channels. A miss says nothing about unsearched history. "
-            "Omit all filters to read the latest messages here. Default limit is 5."
-        )
-
-    async def _other_matches(self, message: Message, query: str, limit: int) -> tuple[list[str], int]:
-        """Keep the original prefix previews and room limit on a server phrase search."""
-        results = []
-        scanned = rooms = 0
-        guild = message.guild
-        for channel in guild.text_channels:
-            if channel.id == message.channel.id or self.bot._in_blacklisted_place(channel):
-                continue
-            permissions = channel.permissions_for(guild.me)
-            if not (permissions.read_messages and permissions.read_message_history):
-                continue
-            rooms += 1
-            async for msg in channel.history(limit=50):
-                scanned += 1
-                content = str(msg.content or "").replace(FOOTER_MARKER, "")
-                if query in content.lower():
-                    snippet = discord_message_excerpt(msg)
-                    results.append(f"[#{channel.name} - {msg.id}] {msg.author.display_name}: {snippet}")
-                    if len(results) >= limit:
-                        return results, scanned
-            if rooms == 8:
-                break
-        return results, scanned
-
-    async def execute(
-        self, message: Message, query: str | None = None, limit: str = "5",
-        author_id: str | None = None, before_id: str | None = None, **kwargs: object,
-    ) -> str:
-        """Search the current page. An author or a cursor always refers to this channel."""
-        chan = getattr(message, "channel", None)
-        if not hasattr(chan, "history"):
-            return "Error: Discord history is unavailable in this channel"
-        for key, value in (("author_id", author_id), ("before_id", before_id)):
-            if value is not None and not (
-                str(value).isascii() and str(value).isdigit() and 0 < _safe_int(value) < 2**64
-            ):
-                return f"Error: {key} must be a positive Discord ID"
-        try:
-            search_limit = max(1, min(int(limit), 25))
-            results = []
-            phrase = str(query or "").strip().lower()
-            recent = not phrase and author_id is None and before_id is None
-            page_size = search_limit + 1 if recent else 100
-            current_id = str(getattr(message, "id", "") or "")
-            options = {"before": discord.Object(id=int(before_id))} if before_id is not None else {}
-            author = str(int(author_id)) if author_id is not None else None
-            scanned = 0
-            skipped_request = False
-            oldest_id = ""
-            async for msg in chan.history(limit=page_size, **options):
-                scanned += 1
-                oldest_id = str(msg.id)
-                if oldest_id == current_id:
-                    skipped_request = True
-                    continue
-                if author is not None and str(msg.author.id) != author:
-                    continue
-                content = str(msg.content or "").replace(FOOTER_MARKER, "")
-                if phrase in content.lower():
-                    snippet = discord_message_excerpt(msg, query=phrase)
-                    source = str(msg.id) if recent else f"#{getattr(chan, 'name', 'chat')} - {msg.id}"
-                    results.append(f"[{source}] {msg.author.display_name}: {snippet}")
-                    if len(results) >= search_limit:
-                        break
-            if recent:
-                if not results:
-                    return "No recent messages found in this channel"
-                return f"Recent messages ({len(results)}):\n" + "\n".join(results)
-            coverage = f"Read {scanned - int(skipped_request)} here"
-            if scanned == page_size or len(results) == search_limit:
-                coverage += f" (older: before_id={oldest_id})"
-            if author_id is None and before_id is None and len(results) < search_limit and message.guild:
-                other, count = await self._other_matches(message, phrase, search_limit - len(results))
-                results.extend(other)
-                if count:
-                    coverage += f", {count} elsewhere"
-            if not results:
-                return f"{coverage}. No matches in these messages. Older history was not checked."
-            return coverage + ":\n" + "\n".join(results)
-        except Exception as e:
-            capture_incident(f"tool.{type(self).__name__}", str(e), exception=e, details=str(getattr(e, "text", "") or ""))
-            return f"Error searching messages: {type(e).__name__}: {e}"
 
 
 class SetNicknameTool(Tool):

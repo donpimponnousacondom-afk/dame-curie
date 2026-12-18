@@ -324,6 +324,7 @@ KNOWN_TOOLS = [
     "context_status",
     "search_notes",
     "search_messages",
+    "list_channels",
     "set_nickname",
     "forward_message",
     "typing",

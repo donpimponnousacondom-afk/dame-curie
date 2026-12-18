@@ -53,7 +53,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 # parameter schemas only - descriptions are attached from tool.get_description()
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "send_message", "post_update", "react", "search_messages", "context_status", "search_notes", "lookup_user", "web_search",
+        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "lookup_user", "web_search",
         "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
@@ -221,12 +221,19 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         },
         ["query"],
     ),
+    "list_channels": _obj(
+        {
+            "query": _str("Optional part of a channel or active thread name."),
+            "offset": _int("Start at this result, counting from 0. Pages contain up to 50 rooms."),
+        },
+    ),
     "search_messages": _obj(
         {
-            "query": _str("Optional literal phrase in the message text, including the footer. Omit to match any text."),
-            "author_id": _str("Discord account ID of the person or bot who wrote the messages. This channel only."),
-            "before_id": _str("Search this channel before this Discord message ID. Use the cursor from an earlier page."),
-            "limit": _int("Max results (default 5)"),
+            "channel_id": _str("Channel or thread ID in this server. Use alone for its latest posts. Omit for here."),
+            "query": _str("Literal phrase, including footer. On its own, search recent posts here and across this server."),
+            "author_id": _str("Discord author ID in the selected channel, or here when channel_id is absent."),
+            "before_id": _str("Earlier page in the selected channel. Keep channel_id and other filters when paging."),
+            "limit": _int("Number of results, 1 to 25 (default 5)"),
         },
     ),
     "set_nickname": _obj(
@@ -689,6 +696,7 @@ RESULT_TOOL_NAMES: frozenset[str] = frozenset(
         "context_status",
         "search_notes",
         "search_messages",
+        "list_channels",
         "create_invite",
         "join_server",
         "leave_server",
