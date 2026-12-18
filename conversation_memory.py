@@ -24,9 +24,9 @@ SUMMARY_MAX_WAIT_MINUTES = 10
 SUMMARY_SPLIT_MINUTES = 10
 SUMMARY_BACKOFF_MINUTES = 60
 MAX_RECAP_NEW = 3
-MAX_RECAP_POINTS = 8
+MAX_RECAP_POINTS = 16
 MAX_PRIOR_FACTS = 4
-MAX_RECAP_CHARS = 1400
+MAX_RECAP_CHARS = 4_000
 type SourceAllowed = Callable[[str, str, str, str], bool]
 type Activity = dict[str, tuple[float, float]]
 

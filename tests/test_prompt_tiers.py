@@ -487,6 +487,29 @@ def test_a_matching_name_leaves_space_for_the_actual_topic(mention: bool) -> Non
     assert "old post 54" in prompt and prompt.count("old post ") <= 2
 
 
+@pytest.mark.parametrize("topics", [0, 3, 10])
+def test_short_linked_posts_share_the_ten_post_limit(topics: int) -> None:
+    """Keep the freshest connected replies and leave room for independent matches."""
+    memory = _Memory()
+    rows = [
+        {"message_id": str(i), "author_id": "321", "author": "Fern", "content": f"linked line {i}",
+         "reply_to_message_id": str(i - 1)} for i in range(50, 62)
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=[
+        *rows, {"message_id": "62", "author_id": "456", "content": "next conversation"},
+    ])
+    memory.rag_search = AsyncMock(side_effect=[[], [
+        {"id": str(i), "author_id": "222", "content": f"earlier subject {i}", "similarity": 0.9}
+        for i in range(topics)
+    ]])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What did Fern say?")
+    assert prompt.count("earlier subject ") == min(8, topics)
+    assert prompt.count("linked line ") == 10 - min(8, topics)
+    assert "linked line 61" in prompt and "linked line 51" not in prompt
+
+
 def test_an_exchange_with_both_speakers_keeps_all_five_realistic_lengths() -> None:
     """Keep the original question even when an unrelated earlier vector returns several topic matches."""
     lens = (114, 553, 156, 281, 165)
