@@ -109,6 +109,7 @@ How to revert one change:
 | #76 | `git log --grep '(#76)'` | 18 December 2026. Chat and past calls have separate limits. Prompt sizing includes tool schemas and drops whole entries. Repeated calls keep their own times. The tool directory lists group members. A catalog that cannot fit stops the turn. The prompt tool defaults to the current server or DM and requires text. | History that starts inside a message. A tool group that appears to load but has no tools. |
 | #77 | `git log --grep '(#77)'` | 18 December 2026. Chat memory keeps distinct message IDs. The prompt uses brief notes for completed calls and shorter previews for older chat. Search can recover the matching passage. Recall leaves room for corrections. Casual chat has brief reply guidance. | Missing details in older messages, stale facts, or a reply that repeats a tool receipt. |
 | #78 | `git log --grep '(#78)'` | 18 December 2026. Chat ranks eligible shared notes before the item limit. A mention can recall the account's latest post here. Discord search accepts an author ID and an earlier page. A miss shows the scope of the search. | Missing memories about someone else or a claim that someone never spoke. |
+| #79 | `git log --grep '(#79)'` | 18 December 2026. A typed name or ID can retrieve the speaker's earlier replies in this channel. Chat follows reply links within the five existing message slots. | Missing context for old exchanges or a post attributed to the wrong speaker. |
 
 ### Known open items
 

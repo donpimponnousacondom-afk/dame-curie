@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 import string
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 # The ratio the bot's own budget math already assumes. English prose sits
@@ -46,6 +46,8 @@ COMMON_TERMS = frozenset({
     "have", "just", "like", "about",
 })
 MENTION_POSTS = 2
+RECALLED_POSTS = 5
+MIN_AUTHOR_CHARS = 3
 
 # Tier order is the order they are filled and, on a tie, the order in which
 # leftover characters are offered. Transcript first: losing the running
@@ -157,23 +159,65 @@ def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> li
     return [fact for _, fact in ranked] + background
 
 
+def named_speakers(memory: list[dict], query: str, excluded: set[str]) -> set[str]:
+    """Match complete author names in this channel. Only a Discord ID can resolve a shared nickname."""
+    phrase = " " + " ".join(query.casefold().translate(WORD_BREAKS).split()) + " "
+    people = {
+        (str(row["author_id"]), str(row.get("author") or ""))
+        for row in memory if row.get("author_id") and not row.get("is_tool")
+    }
+    names: dict[str, set[str]] = {}
+    ids = set()
+    for uid, author in people:
+        if uid.isdecimal() and f" {uid} " in phrase:
+            ids.add(uid)
+        name = " ".join(author.casefold().translate(WORD_BREAKS).split())
+        if len(name) >= MIN_AUTHOR_CHARS and f" {name} " in phrase:
+            names.setdefault(name, set()).add(uid)
+    matches = {uid for group in names.values() if len(group) == 1 for uid in group}
+    return (ids | matches) - excluded
+
+
 def mentioned_posts(
     memory: list[dict], chat: list[dict], mentioned_ids: set[str], live_id: str,
 ) -> list[dict]:
-    """Find a missing speaker's last post in this room even when it does not contain their name."""
-    missing = mentioned_ids - {str(row.get("author_id")) for row in chat}
-    if not missing:
+    """Find a speaker's latest Discord post and its reply chain in the current room."""
+    if not mentioned_ids:
         return []
     # Discord IDs contain the creation time. An edit can reach storage out of order.
-    latest: dict[str, dict] = {}
+    by_id = {}
+    latest: dict[str, int] = {}
     for row in memory:
-        uid = str(row.get("author_id") or "")
-        if uid not in missing or row.get("is_tool"):
-            continue
         mid = str(row.get("message_id") or "")
-        if mid != live_id and mid.isdecimal() and (uid not in latest or int(mid) > int(latest[uid]["message_id"])):
-            latest[uid] = row
-    return sorted(latest.values(), key=lambda post: int(post["message_id"]), reverse=True)[:MENTION_POSTS]
+        if row.get("is_tool") or mid == live_id or not mid.isdecimal():
+            continue
+        by_id[mid] = row
+        uid = str(row.get("author_id") or "")
+        if uid in mentioned_ids:
+            latest[uid] = max(int(mid), latest.get(uid, 0))
+
+    # Visit one level at a time so both speakers have room. Use the actual
+    # parent rows, since the text quoted at reply time can predate an edit.
+    visible = {str(row.get("message_id")) for row in chat}
+    pending = deque(sorted(latest.values(), reverse=True)[:MENTION_POSTS])
+    selected = {}
+    visited = set()
+    while pending:
+        mid = pending.popleft()
+        if mid in visited:
+            continue
+        visited.add(mid)
+        row = by_id[str(mid)]
+        if str(mid) not in visible:
+            selected[mid] = row
+            if len(selected) == RECALLED_POSTS:
+                break
+        parent = str(row.get("reply_to_message_id") or "")
+        if parent in by_id and int(parent) < mid:
+            expected = str(row.get("reply_to_author_id") or "")
+            if not expected or expected == str(by_id[parent].get("author_id")):
+                pending.append(int(parent))
+    return [selected[key] for key in sorted(selected, reverse=True)]
 
 
 class Transcript(str):

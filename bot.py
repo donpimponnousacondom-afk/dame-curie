@@ -350,12 +350,14 @@ from operator_commands import (  # noqa: E402
 from prompt_storage import PromptStorageError, get_prompt_store  # noqa: E402
 from context_budget import (  # noqa: E402
     DEFAULT_PASSIVE_FACTS,
+    RECALLED_POSTS,
     WARM_CANDIDATES,
     BudgetPlan,
     Transcript,
     allocate,
     fit_lines,
     mentioned_posts,
+    named_speakers,
     rank_warm_matches,
     recall_query,
     weights_from_control,
@@ -15423,9 +15425,13 @@ class DameCurieBot(commands.Bot):
                         row for row in reversed(recent_ltm)
                         if str(row["content"]).strip() not in shown_facts
                     ]
-                posts = mentioned_posts(memory, chat, mentioned_ids, live_id)
+                speakers = mentioned_ids or named_speakers(
+                    memory, user_message, {self_user_id, str(message.author.id)}
+                )
+                posts = mentioned_posts(memory, chat, speakers, live_id)
                 post_ids = {str(row["message_id"]) for row in posts}
-                rag_recent = (posts + [row for row in rag_recent if str(row.get("id")) not in post_ids])[:5]
+                other_hits = [row for row in rag_recent if str(row.get("id")) not in post_ids]
+                rag_recent = (posts + other_hits)[:RECALLED_POSTS]
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
                 # are semantically related to the current message. Only
@@ -15488,7 +15494,7 @@ class DameCurieBot(commands.Bot):
                             )
                     if rag_recent:
                         rec_lines = []
-                        for r in rag_recent:
+                        for index, r in enumerate(rag_recent):
                             who = _recalled_author_label(
                                 r, str(getattr(getattr(self, "user", None), "id", "") or "")
                             )
@@ -15496,6 +15502,8 @@ class DameCurieBot(commands.Bot):
                             stamp = _recall_age_label(
                                 when, f"a recalled message from {who}", memory_gaps
                             )
+                            if index < len(posts) and stamp:
+                                stamp = " " + _format_context_timestamp(when, relative=False)
                             row_channel = str(r.get("channel_id") or "")
                             where = (
                                 f" in <#{row_channel}>"
@@ -15511,24 +15519,28 @@ class DameCurieBot(commands.Bot):
                         # recalled facts are both "things looked up about this
                         # topic", so they share one budget rather than each
                         # getting an unbounded item count.
-                        rec_lines, rec_dropped = fit_lines(
-                            rec_lines,
-                            max(
-                                0,
-                                ctx_plan.budget_for("ltm")
-                                + ctx_spare
-                                - ctx_plan.tiers["ltm"].used,
-                            ),
+                        # Fit the newest posts first. Read the exchange in the order it happened.
+                        allowance = ctx_plan.budget_for("ltm") + ctx_spare - ctx_plan.tiers["ltm"].used
+                        exchange, dropped = fit_lines(rec_lines[:len(posts)], allowance)
+                        other, rec_dropped = fit_lines(
+                            rec_lines[len(posts):], allowance - sum(len(line) + 1 for line in exchange)
                         )
-                        if rec_lines:
-                            body = "\n".join(rec_lines)
+                        rec_dropped += dropped
+                        if exchange:
                             dynamic_parts.append(
-                                "Recent relevant messages (background):\n" + body
+                                "Earlier exchange in this channel (past messages, oldest first):\n"
+                                + "\n".join(reversed(exchange))
                             )
+                        if other:
+                            dynamic_parts.append(
+                                "Recent relevant messages (background):\n" + "\n".join(other)
+                            )
+                        if exchange or other:
+                            body = "\n".join(exchange + other)
                             ctx_plan.note_usage(
                                 "ltm",
                                 ctx_plan.tiers["ltm"].used + len(body),
-                                items=ctx_plan.tiers["ltm"].items + len(rec_lines),
+                                items=ctx_plan.tiers["ltm"].items + len(exchange) + len(other),
                                 dropped=ctx_plan.tiers["ltm"].dropped + rec_dropped,
                             )
                     if rag_web:

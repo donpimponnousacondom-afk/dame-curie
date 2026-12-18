@@ -262,6 +262,107 @@ def test_two_authors_with_the_same_name_use_the_mentioned_discord_id() -> None:
     assert sum(str(m["content"]).count("I run the ferry quiz.") for m in result) == 1
 
 
+@pytest.mark.parametrize("name", ["hazel", "HAZEL?", "1546111222333444555", "<@1546111222333444555>"])
+def test_recall_restores_the_exchange_after_154_other_messages(name: str) -> None:
+    """A stored author and the reply links identify a discussion even when no post contains the name."""
+    subject = "1546111222333444555"
+    authors = {"456": "alice", "1": "Curie", subject: "Hazel"}
+    discussion = [
+        ("456", "Who had the brass key?"),
+        ("1", "I thought it was the owl."),
+        (subject, "I gave it to the fox."),
+        ("1", "Was that the one for the shed?"),
+        (subject, "No, the boat house."),
+    ]
+    rows = []
+    for i, (uid, text) in enumerate(discussion):
+        row = {"message_id": str(100 + i), "author_id": uid, "author": authors[uid],
+               "author_is_bot": uid != "456", "content": text}
+        if i:
+            row.update(reply_to_message_id=str(99 + i), reply_to_author_id=discussion[i-1][0],
+                       reply_to_content="obsolete quotation")
+        rows.append(row)
+    rows.extend({"message_id": str(105+i), "author_id": "567", "author": "sam",
+                 "content": f"other discussion {i}"} for i in range(154))
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    memory.rag_search = AsyncMock(return_value=[])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 40})
+    bot.config = SimpleNamespace()
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    msg.mentions = [bot.user]
+    if name.startswith("<"):
+        msg.mentions.append(SimpleNamespace(id=int(subject), display_name="Hazel"))
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, f"What did {name} say half an hour ago?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert all(prompt.count(text) == 1 for _, text in discussion)
+    assert prompt.index("Who had the brass key?") < prompt.index("No, the boat house.")
+    assert "obsolete quotation" not in prompt
+    assert prompt.count("other discussion ") in range(40, 45)
+    assert f"Hazel({subject}) [bot]" in prompt
+    assert {call["user_id"] for call in memory.profile_calls} == {"456"}
+
+
+def test_two_mentioned_accounts_keep_their_own_parents_despite_repeated_semantic_hits() -> None:
+    """The exchange bridges the transcript boundary without replaying visible text or stale quotes."""
+    rows = [
+        {"message_id": "85", "author_id": "456", "content": "Which cake?"},
+        {"message_id": "86", "author_id": "456", "content": "What time?"},
+        {"message_id": "87", "author_id": "321", "author": "Hazel", "content": "Blueberry!",
+         "reply_to_message_id": "85", "reply_to_author_id": "456"},
+        {"message_id": "88", "author_id": "323", "author": "Basil", "content": "At six.",
+         "reply_to_message_id": "86", "reply_to_author_id": "456"},
+    ]
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    memory.rag_search = AsyncMock(side_effect=[[], [{**row, "id": row["message_id"], "similarity": 0.9}
+                                                    for row in rows[:2]]])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    bot.config = SimpleNamespace()
+    msg = _message()
+    msg.mentions = [SimpleNamespace(id=321, display_name="Hazel"), SimpleNamespace(id=323, display_name="Basil")]
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What were we discussing?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert all(prompt.count(row["content"]) == 1 for row in rows)
+    assert prompt.index("Which cake?") < prompt.index("Blueberry!")
+
+
+def test_typed_names_use_full_names_and_discard_ambiguous_matches() -> None:
+    """Names contribute retrieval evidence. A substring or an ambiguous nickname does not identify a speaker."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "51", "author": "Ash", "author_id": "201", "content": "the blue badge"},
+        {"message_id": "52", "author": "ASH", "author_id": "202", "content": "the green badge"},
+        {"message_id": "53", "author": "Luna", "author_id": "203", "content": "the orange badge"},
+        {"message_id": "54", "author": "Møøn Fox", "author_id": "204", "content": "the white badge"},
+        {"message_id": "55", "author": "sam", "author_id": "205", "content": "chat in progress"},
+    ])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    prompt = _prompt(bot, "Did Ash say anything about the lunar eclipse or MØØN Fox?")
+    assert "the white badge" in prompt
+    assert "the blue badge" not in prompt and "the green badge" not in prompt
+    assert "the orange badge" not in prompt
+
+
+def test_reply_links_never_follow_tool_records_or_the_wrong_author() -> None:
+    """Use only the original chat rows by ID. Tool results and stale embedded quotes are unreliable evidence."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "61", "is_tool": True, "content": "long shell output"},
+        {"message_id": "62", "author": "sam", "author_id": "123", "content": "unrelated text"},
+        {"message_id": "63", "author": "Hazel", "author_id": "321", "content": "the brass key",
+         "reply_to_message_id": "61", "reply_to_content": "stale quote"},
+        {"message_id": "64", "author": "Basil", "author_id": "322", "content": "the blue key",
+         "reply_to_message_id": "62", "reply_to_author_id": "777"},
+        {"message_id": "65", "author": "alice", "author_id": "456", "content": "recent line"},
+    ])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1, "tool_history_messages": 0})
+    prompt = _prompt(bot, "What did Hazel and Basil say?")
+    assert "the brass key" in prompt and "the blue key" in prompt
+    assert "long shell output" not in prompt and "unrelated text" not in prompt and "stale quote" not in prompt
+
+
 def test_mention_recall_preserves_recent_facts_with_embeddings_off() -> None:
     """A Discord ID does not need a vector. It shares the existing lookup budget."""
     memory = _Memory(ltm=[{"content": "The last ferry leaves at six."}])
