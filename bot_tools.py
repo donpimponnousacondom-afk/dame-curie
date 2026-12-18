@@ -2257,7 +2257,7 @@ class JoinServerTool(Tool):
                 f"Error joining {gname}: CAPTCHA REQUIRED: {_format_captcha(e)}"
                 + _solver_status(self.bot)
                 + (
-                    f"\nAuto-solver failed: {describe_failure(e.__cause__)}"
+                    f"\nAuto-solver failed: {redact_sensitive_text(str(e.__cause__))}"
                     if e.__cause__ is not None
                     else ""
                 )

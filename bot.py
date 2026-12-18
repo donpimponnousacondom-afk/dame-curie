@@ -316,7 +316,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     _read_response_limited,
     close_shared_session,
 )
-from captcha_solver import build_solver  # noqa: E402
+from captcha_solver import CaptchaSolveError, build_solver  # noqa: E402
 from config import Config, ENV_FILE, INHERITED_ENVIRONMENT  # noqa: E402
 from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
@@ -7626,9 +7626,11 @@ class DameCurieBot(commands.Bot):
                     invisible=getattr(exception, "should_serve_invisible", False),
                 )
             except Exception as e:
-                logger.error("auto captcha solve failed: %s", describe_failure(e))
-                # The tool reports the challenge and names this cause.
-                raise exception from e
+                failure = describe_failure(e)
+                logger.error("auto captcha solve failed: %s", failure)
+                # The cause holds only the redacted text. The raw error can hold the
+                # solver key in a URL, so no traceback may show it.
+                raise exception from CaptchaSolveError(failure)
         # Surface the original challenge to the caller (tool reports it).
         raise exception
 

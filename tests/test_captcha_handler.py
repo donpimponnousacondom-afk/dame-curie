@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -50,17 +51,57 @@ def test_without_a_solver_the_library_gets_the_original_challenge():
     assert raised.value is challenge
 
 
-def test_a_failed_solver_is_the_cause_of_the_raised_challenge():
-    failure = CaptchaSolveError("solver timed out after 120 s")
-    solver = SimpleNamespace(solve=AsyncMock(side_effect=failure))
-    client = _client_with_handler(solver)
-    challenge = Challenge()
+def _captcha_required():
+    return discord.CaptchaRequired(
+        SimpleNamespace(status=400, reason="Bad Request"),
+        {
+            "captcha_key": ["captcha-required"],
+            "captcha_sitekey": "site",
+            "captcha_service": "hcaptcha",
+        },
+    )
 
-    with pytest.raises(Challenge) as raised:
+
+def _challenge_after_solver_failure(failure):
+    client = _client_with_handler(SimpleNamespace(solve=AsyncMock(side_effect=failure)))
+    challenge = _captcha_required()
+    with pytest.raises(discord.CaptchaRequired) as raised:
         asyncio.run(discord.Client.handle_captcha(client, challenge))
-
     assert raised.value is challenge
-    assert raised.value.__cause__ is failure
+    return challenge
+
+
+def _failure_with_key_in_url(key):
+    failure = CaptchaSolveError(
+        "2captcha: request failed: 302, message='Too many redirects', "
+        f"url='https://2captcha.com/in.php?key={key}'"
+    )
+    failure.__cause__ = RuntimeError(
+        f"redirect to https://2captcha.com/in.php?key={key}"
+    )
+    return failure
+
+
+def test_a_failed_solver_is_the_redacted_cause_of_the_raised_challenge():
+    failure = CaptchaSolveError("solver timed out after 120 s")
+
+    challenge = _challenge_after_solver_failure(failure)
+
+    assert isinstance(challenge.__cause__, CaptchaSolveError)
+    assert challenge.__cause__ is not failure
+    assert str(challenge.__cause__) == "CaptchaSolveError: solver timed out after 120 s"
+
+
+def test_the_challenge_traceback_does_not_show_the_solver_key():
+    register_secrets(["synthetic-solver-key-5555555555"])
+
+    challenge = _challenge_after_solver_failure(
+        _failure_with_key_in_url("synthetic-solver-key-5555555555")
+    )
+
+    text = "".join(traceback.format_exception(challenge))
+    assert "CaptchaSolveError: CaptchaSolveError: 2captcha: request failed" in text
+    assert "synthetic-solver-key-5555555555" not in text
 
 
 def _join_bot(challenge):
@@ -87,21 +128,15 @@ def _join_bot(challenge):
 
 
 def test_join_server_names_the_solver_failure():
-    challenge = discord.CaptchaRequired(
-        SimpleNamespace(status=400, reason="Bad Request"),
-        {
-            "captcha_key": ["captcha-required"],
-            "captcha_sitekey": "site",
-            "captcha_service": "hcaptcha",
-        },
+    challenge = _challenge_after_solver_failure(
+        CaptchaSolveError("solver timed out after 120 s")
     )
-    challenge.__cause__ = CaptchaSolveError("solver timed out after 120 s")
-
-    bot = _join_bot(challenge)
     message = SimpleNamespace(author=SimpleNamespace(id=1))
 
     result = asyncio.run(
-        JoinServerTool(bot).execute(message, invite="https://discord.gg/target")
+        JoinServerTool(_join_bot(challenge)).execute(
+            message, invite="https://discord.gg/target"
+        )
     )
 
     assert result.startswith("Error joining Target: CAPTCHA REQUIRED")
@@ -112,14 +147,10 @@ def test_join_server_names_the_solver_failure():
 
 def test_join_server_redacts_the_solver_key_in_the_failure():
     register_secrets(["synthetic-solver-key-0123456789"])
-    challenge = discord.CaptchaRequired(
-        SimpleNamespace(status=400, reason="Bad Request"),
-        {"captcha_key": ["captcha-required"], "captcha_sitekey": "site"},
+    challenge = _challenge_after_solver_failure(
+        _failure_with_key_in_url("synthetic-solver-key-0123456789")
     )
-    challenge.__cause__ = CaptchaSolveError(
-        "2captcha: request failed: 302, message='Too many redirects', "
-        "url='https://2captcha.com/in.php?key=synthetic-solver-key-0123456789'"
-    )
+
     result = asyncio.run(
         JoinServerTool(_join_bot(challenge)).execute(
             SimpleNamespace(author=SimpleNamespace(id=1)),
@@ -133,14 +164,11 @@ def test_join_server_redacts_the_solver_key_in_the_failure():
 
 def test_a_failed_solver_is_logged_without_its_key(caplog):
     register_secrets(["synthetic-solver-key-9876543210"])
-    failure = CaptchaSolveError(
-        "2captcha: request failed: 302, message='Too many redirects', "
-        "url='https://2captcha.com/in.php?key=synthetic-solver-key-9876543210'"
-    )
-    client = _client_with_handler(SimpleNamespace(solve=AsyncMock(side_effect=failure)))
 
-    with caplog.at_level(logging.ERROR), pytest.raises(Challenge):
-        asyncio.run(discord.Client.handle_captcha(client, Challenge()))
+    with caplog.at_level(logging.ERROR):
+        _challenge_after_solver_failure(
+            _failure_with_key_in_url("synthetic-solver-key-9876543210")
+        )
 
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert "auto captcha solve failed: CaptchaSolveError: 2captcha" in logged
