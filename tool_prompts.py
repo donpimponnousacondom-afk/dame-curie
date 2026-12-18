@@ -257,6 +257,14 @@ def tool_system_prompt(
             "\nIf a detail about someone or an older conversation is missing, try search_notes with the name or a short phrase. "
             "It searches saved summaries."
         )
+    if "manage_note" in names:
+        header += (
+            "\nUse manage_note for a lasting fact an admin asks you to save or correct. "
+            "A saved global note can surface in other conversations. "
+            "For a change, search first and check the exact match. Keep the latest wording. "
+            "Your previous answers do not prove a claim. Use current tools for capabilities. "
+            "Confirm a successful change briefly. Do not recite IDs unless asked."
+        )
     if "spawn_background" in names:
         header += (
             "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "

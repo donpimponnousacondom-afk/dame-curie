@@ -53,7 +53,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 # parameter schemas only - descriptions are attached from tool.get_description()
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "lookup_user", "web_search",
+        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "manage_note", "lookup_user", "web_search",
         "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
@@ -213,6 +213,14 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         ["action"],
     ),
     "context_status": _obj({}),
+    "manage_note": _obj(
+        {
+            "action": _str("Save a new global note, replace its wording or retire it from recall.", enum=["save", "replace", "retire"]),
+            "note_id": _str("For replace or retire only. Copy the full note_id from search_notes."),
+            "content": _str("For save or replace only. One complete current fact, up to 320 characters."),
+        },
+        ["action"],
+    ),
     "search_notes": _obj(
         {
             "query": _str("Name or literal phrase from a saved note. Case insensitive."),
@@ -695,6 +703,7 @@ RESULT_TOOL_NAMES: frozenset[str] = frozenset(
         "manage_plugin",
         "context_status",
         "search_notes",
+        "manage_note",
         "search_messages",
         "list_channels",
         "create_invite",

@@ -78,7 +78,7 @@ def test_scope_and_tone_fit_the_current_memory_capabilities() -> None:
     )
     system = " ".join(m["content"] for m in messages if m["role"] == "system")
     assert "selected excerpts" in system
-    assert "no chat tool to write or replace those notes" in system
+    assert "Only claim a note change after a tool confirms it" in system
     assert "Don't invent a human life" in system
     assert "Skip recaps, work plans" not in system
     assert "LTM and cross-context facts are global" not in system
@@ -674,3 +674,56 @@ def test_status_follows_live_display_and_tool_mode(
     asyncio.run(DameCurieBot._handle_message(bot, message))
     assert timers == ([True, True] if mode == "custom" else [False])
     assert message.channel.sent[-1].content == "817"
+
+
+def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
+    """Expose the write contract to the admin. Leave routing and generation settings alone."""
+    from memory_tools import ManageNoteTool, SearchNotesTool
+
+    work_bot.tools = {
+        "search_notes": SearchNotesTool(work_bot),
+        "manage_note": ManageNoteTool(work_bot),
+    }
+    settings = {
+        "provider": {"only": ["example"], "allow_fallbacks": False},
+        "reasoning": {"effort": "max"},
+    }
+    provider = OpenAICompatibleProvider(
+        "https://provider.invalid/v1", "model", extra_body=settings
+    )
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    request = Message()
+    tools = work_bot._build_openai_tools(message=request)
+    messages = [
+        {"role": "system", "content": work_bot._tool_system_prompt(message=request)},
+        {"role": "user", "content": "Please change the name in your notes."},
+    ]
+    asyncio.run(provider.generate_response(messages, tools=tools))
+    payload = json.loads(json.dumps(provider._session.payloads[0]))
+    assert payload == {
+        "model": "model",
+        "tools": tools,
+        "messages": messages,
+        **settings,
+    }
+    spec = next(t["function"] for t in tools if t["function"]["name"] == "manage_note")
+    assert spec["parameters"]["required"] == ["explanation", "action"]
+    assert spec["parameters"]["properties"]["action"]["enum"] == [
+        "save",
+        "replace",
+        "retire",
+    ]
+    assert "[returns output]" in spec["description"]
+    assert "Use manage_note" in messages[0]["content"]
+    work_bot._control["disabled_tools"] = ["manage_note"]
+    assert "manage_note" not in work_bot._tool_system_prompt(message=request)
+    assert [
+        t["function"]["name"] for t in work_bot._build_openai_tools(message=request)
+    ] == ["search_notes"]
+    work_bot._control["disabled_tools"] = []
+    work_bot._is_admin = lambda uid: False
+    assert "manage_note" not in work_bot._tool_system_prompt(message=request)
+    assert [
+        t["function"]["name"] for t in work_bot._build_openai_tools(message=request)
+    ] == ["search_notes"]

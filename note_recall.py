@@ -164,11 +164,15 @@ def rank_subject_notes(
     return [mid for _, _, _, mid in ranked]
 
 
-def note_line(note: dict) -> str:
+def note_line(note: dict, self_id: str = "") -> str:
     """Show when the evidence was written. Older records often have only the save time."""
     source = note.get("source_timestamp")
     value = source or note.get("timestamp")
     text = str(note["content"]).strip()
+    if self_id and set(note.get("source_author_ids") or ()) == {self_id}:
+        text = f"[your earlier reply only, unconfirmed] {text}"
+    elif note.get("source") == "manage_note":
+        text = f"[admin note] {text}"
     if not value:
         return text
     date = note_time(value).date().isoformat()

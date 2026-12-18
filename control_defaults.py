@@ -323,6 +323,7 @@ KNOWN_TOOLS = [
     "lookup_user",
     "context_status",
     "search_notes",
+    "manage_note",
     "search_messages",
     "list_channels",
     "set_nickname",

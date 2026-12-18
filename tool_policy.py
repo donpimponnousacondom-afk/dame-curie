@@ -15,7 +15,7 @@ class ToolAuthority(Protocol):
 
 def tool_authorized(bot: ToolAuthority | None, message: Message | None, name: str) -> bool:
     """Fail closed for privileged tools when the permission actor is unavailable."""
-    if name not in {"shell", "join_server", "update_base_personality", "update_server_prompt"}:
+    if name not in {"shell", "join_server", "update_base_personality", "update_server_prompt", "manage_note"}:
         return True
     actor_id = getattr(getattr(message, "author", None), "id", None)
     check_admin = getattr(bot, "_is_admin", None)

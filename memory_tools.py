@@ -1,5 +1,6 @@
-"""Read the current room's compaction status and the shared long-term archive."""
+"""Inspect compaction, search the global archive and commit deliberate revisions."""
 
+import sqlite3
 from datetime import date, datetime
 from typing import Any
 
@@ -11,8 +12,10 @@ from conversation_memory import (
     SUMMARY_INTERVAL_MINUTES,
     SUMMARY_START_MINUTES,
 )
+from error_reporting import capture_incident, describe_failure
 from jobs import JOB_TURN
 from note_recall import note_line
+from tool_policy import tool_authorized
 from tools import Tool
 from turn_budget import current_foreground_turn
 from utils import _safe_int
@@ -77,6 +80,54 @@ class ContextStatusTool(Tool):
         return "\n".join(lines)
 
 
+class ManageNoteTool(Tool):
+    """Apply a deliberate global note change using the existing administrator role."""
+
+    def get_description(self) -> str:
+        """Distinguish these durable changes from a promise to remember."""
+        return (
+            "Save, replace or retire one global note for an admin. Every chat can recall active global notes. "
+            "Get an exact current note_id from search_notes before replacing or retiring. "
+            "Keeps earlier versions. Does not edit messages, profiles or channel recaps."
+        )
+
+    async def execute(
+        self,
+        message: Message,
+        action: str = "",
+        note_id: str = "",
+        content: str = "",
+        **kwargs: Any,
+    ) -> str:
+        """Return the committed ID. Give the exact reason when the archive cannot change."""
+        if not tool_authorized(self.bot, message, "manage_note"):
+            return "Error: only an administrator can change global notes"
+        control = self.bot._control
+        if not control.get("long_term_memory_enabled", True) or (
+            _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
+            <= 0
+        ):
+            return "Error: long-term note recall is off"
+        try:
+            result, current = self.bot.memory.manage_global_note(
+                action,
+                note_id=note_id,
+                content=content,
+                actor=str(message.author.id),
+                message_id=str(message.id or ""),
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            detail = describe_failure(exc)
+            if isinstance(exc, sqlite3.Error):
+                capture_incident("tool.ManageNoteTool", detail, exception=exc)
+            return f"Error changing a global note: {detail}"
+        if result == "Retired":
+            return (
+                f"Retired global note {current}. It stays in the revision history only."
+            )
+        return f"{result}. Active global note_id={current}: {' '.join(content.split())}"
+
+
 class SearchNotesTool(Tool):
     """Read global notes privately available to the model through long-term recall."""
 
@@ -121,13 +172,17 @@ class SearchNotesTool(Tool):
             f"Saved global notes only. {len(hits)} literal {matches}. Source dates refer to cited posts. "
             "A save date alone cannot establish when something happened. A miss does not rule out an event."
         ]
+        editable = tool_authorized(
+            self.bot, message, "manage_note"
+        ) and "manage_note" not in (control.get("disabled_tools") or ())
         for hit in hits[offset : offset + cap]:
-            text = note_line(hit)
+            text = note_line(hit, self.bot.memory._summary_self_id)
             if hit["downvotes"]:
                 text = "[downvoted] " + text
             if len(text) > NOTE_PREVIEW_CHARS:
                 text = text[:NOTE_PREVIEW_CHARS] + " [shortened]"
-            lines.append("- " + text)
+            label = f"note_id={hit['id']} " if editable else ""
+            lines.append("- " + label + text)
         if offset + cap < len(hits):
             lines.append(f"More matches with the same query and offset={offset + cap}.")
         return "\n".join(lines)
