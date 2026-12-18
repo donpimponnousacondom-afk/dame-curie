@@ -244,20 +244,21 @@ def tool_system_prompt(
         )
     if "spawn_background" in names:
         header += (
-            "\n\nFor a long task that needs many tool calls, call "
-            "spawn_background(goal=...) FIRST, then send_message one short ack "
-            "naming the job ID and end the turn."
+            "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "
+            "For a background job, call spawn_background(goal=...). Wait for the ID. "
+            "Then send_message one short acknowledgement with that ID and end the turn."
         )
     elif not background and "more_tools" in names:
         header += (
-            "\n\nFor a long task that needs many calls, if spawn_background is not "
-            "listed, call more_tools(group='workflow') first. Use it only after its "
-            "schema appears on the next turn."
+            "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "
+            "For a background job, call more_tools(group='workflow') first. "
+            "Use spawn_background only after its schema appears on the next turn."
         )
     if "post_update" in names and not background:
         header += (
             "\n\n## Keep people in the loop\n"
-            "Before a site build, investigation or other slow or multi-step task, start with post_update(content=...). "
+            "For work you do in this chat, start with post_update(content=...) before a site build, "
+            "investigation or other slow or multi-step task. "
             "Say what you will do in one short, specific line. Then keep working. "
             "You can include the first tools in that batch. The update posts before they start. "
             "Send another post_update when you learn something useful, start a new stage or hit a snag. "

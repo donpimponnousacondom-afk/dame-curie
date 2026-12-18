@@ -1228,7 +1228,7 @@ def _recall_age_label(when: str, what: str, gaps: list[str]) -> str:
 # the calls (the media or the message is the reply there).
 _NO_EARLY_UPDATE_CALL_NAMES = frozenset(
     {
-        "send_message", "no_response", "sleep", "wait",
+        "post_update", "send_message", "no_response", "sleep", "wait",
         "send_file", "send_media", "send_meme", "image_generator", "tts",
     }
 )
@@ -1302,7 +1302,8 @@ def _tool_results_need_followup(tool_results: list[str]) -> bool:
     # even if the batch also contains a terminal send_message. Otherwise a
     # send_message + shell pair in one batch would short-circuit, and the
     # model would never get to react to the shell output.
-    has_followup_signal = False
+    update = False
+    finished = False
     for result in tool_results:
         # Check for error prefixes, not just the substring "Error" anywhere
         # (prevents false positives like "Error handling in Python" search results)
@@ -1312,24 +1313,21 @@ def _tool_results_need_followup(tool_results: list[str]) -> bool:
             or re.match(r"^Tool [^:\n]+: Error(?::|\s|$)", result)
         ):
             return True
-        if image_or_caption_delivered(result):
+        if result.startswith("Tool post_update:"):
+            update = True
+            continue
+        if image_or_caption_delivered(result) or result.startswith((
+            "Tool send_message: __MESSAGE_SENT__", "Tool no_response: __NO_RESPONSE__",
+            "Tool sleep:", "Tool tts: __TTS_SENT__",
+        )):
+            finished = True
             continue
         if any(result.startswith(f"Tool {name}:") for name in FOLLOWUP_TOOL_NAMES):
-            has_followup_signal = True
-        elif _plugin_result_needs_followup(result):
-            has_followup_signal = True
-    if has_followup_signal:
-        return True
-
-    # Second pass: no follow-up tool in the batch, so a terminal action
-    # (send_message or explicit no_response) ends the turn.
-    for result in tool_results:
-        if "__MESSAGE_SENT__" in result:
-            return False
-        if result.startswith("Tool no_response:") and "__NO_RESPONSE__" in result:
-            return False
-
-    return False
+            return True
+        if _plugin_result_needs_followup(result):
+            return True
+    # An update on its own keeps the turn open. A finished delivery needs no extra reply.
+    return update and not finished
 
 
 def _should_skip_plaintext_after_send(
@@ -11521,7 +11519,7 @@ class DameCurieBot(commands.Bot):
         continues to the caller.
         """
         turn = current_foreground_turn()
-        if turn:
+        if turn and not JOB_TURN.get():
             await turn.stop_status()
         replied = False
         try:
@@ -11550,8 +11548,10 @@ class DameCurieBot(commands.Bot):
                 timed_out = True
         finally:
             try:
-                await turn.stop_status()
-                await turn.cleanup()
+                try:
+                    await turn.stop_status()
+                finally:
+                    await turn.cleanup()
             finally:
                 reset_foreground_turn(token)
                 self._flush_deferred_context_extraction(str(message.channel.id))
@@ -11612,12 +11612,22 @@ class DameCurieBot(commands.Bot):
         turn.set_cleanup(_cleanup_turn_resources)
         live_typing = await self._enter_live_typing(message)
         author = getattr(message, "author", None)
+        show_live_progress = bool(message.guild) and self._progress_enabled(str(message.guild.id))
         if (
             author is not None
             and not getattr(author, "bot", False)
             and self._directly_addressed(message)
         ):
             self._arm_conversation_watch(channel_id)
+            if (
+                message.guild
+                and not show_live_progress
+                and self._control.get("tools_enabled", True)
+                and "post_update" in self.tools
+                and str(message.guild.id) not in self._progress_servers_off
+                and "post_update" in self._turn_tool_names(self._message_tool_platform(message), message)
+            ):
+                turn.status = TurnStatus(self, message)
         normal_reply_sent = False
         # Mark this channel as in-flight (bot is generating a reply) so autonomy
         # can skip posting into it and avoid racing the real reply.
@@ -12131,7 +12141,7 @@ class DameCurieBot(commands.Bot):
         # awaitable form (start()) would block the LLM call for 800ms which
         # defeats the point.
         # In DMs, disable progress messages so it doesn't spam 'working on it…' to the user
-        if message.guild and self._progress_enabled(str(message.guild.id)):
+        if show_live_progress:
             gen_progress = _make_tool_progress(message)
             with contextlib.suppress(Exception):
                 await gen_progress.start_defer()
@@ -12258,16 +12268,8 @@ class DameCurieBot(commands.Bot):
             messages = DameCurieBot._apply_prompt_budget(
                 self, messages, provider_tools
             )
-            if (
-                "post_update" in visible_tool_names
-                and self._control.get("tools_enabled", True)
-                and message.guild
-                and gen_progress is None
-                and str(message.guild.id) not in self._progress_servers_off
-                and not message.author.bot
-                and self._directly_addressed(message)
-            ):
-                turn.status = TurnStatus(self, message)
+            if turn.status:
+                turn.status.stage = "Waiting for a response."
             await self._acquire_ai_slot(
                 timeout=ai_timeout, priority="user", key=channel_id
             )
@@ -12293,8 +12295,6 @@ class DameCurieBot(commands.Bot):
             native_calls = (
                 [] if incomplete_error is not None else self._native_calls_from(response)
             )
-            if not native_calls:
-                await turn.stop_status()
             # Token usage rides on the ProviderResult or terminal error.
             response_metrics = (
                 incomplete_error.metrics
@@ -12375,7 +12375,7 @@ class DameCurieBot(commands.Bot):
             final_without_calls = False
             # Text the model writes next to tool calls, posted as a progress
             # update before those calls run, so the chat sees the work start.
-            posted_updates: list[str] = []
+            posted_updates = turn.posted_updates
             # Media from tools stays attached for the rest of the turn, in a
             # message after the tool results. The turn media cap (12 items,
             # 20 MiB) bounds tool media; the user's media has its own cap of
@@ -12396,6 +12396,7 @@ class DameCurieBot(commands.Bot):
                     break
                 last_model_text = str(response or "")
                 round_had_calls = bool(pending_native)
+                previous_updates = len(posted_updates)
                 early_update = _beside_text_is_early_update(
                     pending_native,
                     response,
@@ -12441,6 +12442,8 @@ class DameCurieBot(commands.Bot):
                     round_had_calls
                     and not early_update
                     and str(response or "").strip()
+                    and str(response).strip() not in posted_updates[previous_updates:]
+                    and not any(line.startswith("Tool post_update: Error") for line in tool_results)
                     and _tool_results_need_followup(tool_results)
                     and not any(
                         marker in result
@@ -13635,6 +13638,7 @@ class DameCurieBot(commands.Bot):
 
         async def run_all():
             nonlocal tool_results
+            turn = None if JOB_TURN.get() else current_foreground_turn()
             # Discord must accept each update before any work in this batch starts.
             for update in updates:
                 line = await run_one(update)
@@ -13646,10 +13650,11 @@ class DameCurieBot(commands.Bot):
                             result_by_id[skipped["id"]] = refusal
                             tool_results.append(refusal)
                     return
-            turn = current_foreground_turn()
+                if turn:
+                    turn.posted_updates.append(update["arguments"]["content"].strip())
             if non_terminal:
                 if turn and turn.status:
-                    turn.status.in_tools = True
+                    turn.status.stage = "Running tools."
                 if progress is not None and batch_label is not None:
                     with contextlib.suppress(Exception):
                         await progress.update(
@@ -13706,7 +13711,7 @@ class DameCurieBot(commands.Bot):
                     else:
                         tool_results.append(res)
                 if turn and turn.status:
-                    turn.status.in_tools = False
+                    turn.status.stage = "Waiting for a response."
                     turn.status.rounds += 1
             # Terminal tools run SEQUENTIALLY in declared order. The model's
             # emission order is the contract - we never reorder or skip
@@ -13717,8 +13722,6 @@ class DameCurieBot(commands.Bot):
             # dropped with an error the model sees on its next turn.
             # Likewise a send_message AFTER no_response is contradictory
             # - keep the no_response, drop the later call.
-            if terminal and turn:
-                await turn.stop_status()
             no_response_seen = False
             send_message_seen = False
             for call in terminal:
@@ -13809,7 +13812,16 @@ class DameCurieBot(commands.Bot):
                 # send_message, wait, any other terminal tool: run in
                 # declared order. await each one so the model sees the
                 # real result before the next call dispatches.
-                line = await run_one(call)
+                status = turn.status if turn and call["name"] == "send_message" else None
+                if status:
+                    status.ready.clear()
+                try:
+                    line = await run_one(call)
+                finally:
+                    if status:
+                        status.ready.set()
+                if status and line.startswith("Tool send_message: __MESSAGE_SENT__"):
+                    status.due = max(status.due, asyncio.get_running_loop().time() + TurnStatus.FIRST_DELAY)
                 tool_results.append(line)
                 if call["name"] == "send_message":
                     send_message_seen = True
@@ -14646,7 +14658,7 @@ class DameCurieBot(commands.Bot):
             if not chunk.strip():
                 continue
             sent = await self._send_with_slowmode(message.channel, content=chunk, raise_refused=True)
-            turn = current_foreground_turn()
+            turn = None if JOB_TURN.get() else current_foreground_turn()
             if turn and turn.status:
                 turn.status.due = max(turn.status.due, asyncio.get_running_loop().time() + TurnStatus.FIRST_DELAY)
             ids = TOOL_MESSAGE_IDS.get()
@@ -15490,7 +15502,7 @@ class DameCurieBot(commands.Bot):
                     if lines:
                         body = "\n".join(lines)
                         dynamic_parts.append(
-                            "Earlier notes (selected background, dates show when saved):\n"
+                            "Earlier notes (selected background, dates show when saved, don't reveal source):\n"
                             + body
                         )
                         ctx_plan.note_usage(

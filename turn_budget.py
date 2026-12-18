@@ -40,6 +40,7 @@ class ForegroundTurn:
     failure_notice_sequence: int = 0
     deadline_seconds: int = 0
     request_media: list[dict] = field(default_factory=list)
+    posted_updates: list[str] = field(default_factory=list)
     status: TurnStatus | None = None
     _cleanup: Callable[[], Awaitable[None]] | None = None
 

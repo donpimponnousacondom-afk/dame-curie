@@ -169,7 +169,10 @@ class TurnStatus:
         self.message = message
         self.started = asyncio.get_running_loop().time()
         self.due = self.started + self.FIRST_DELAY
-        self.in_tools = False
+        self.owner = asyncio.current_task()
+        self.ready = asyncio.Event()
+        self.ready.set()
+        self.stage = "Preparing the request."
         self.rounds = 0
         self.task = asyncio.create_task(self._run())
 
@@ -177,13 +180,15 @@ class TurnStatus:
         """Recheck the deadline after each wait because a model update can move it."""
         loop = asyncio.get_running_loop()
         while True:
+            await self.ready.wait()
             remaining = self.due - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
                 continue
+            if self.owner.cancelling() or self.owner.done():
+                return
             elapsed = int(loop.time() - self.started)
-            stage = "Running tools." if self.in_tools else "Waiting for a response."
-            text = f"Still working after {elapsed} s. {stage}"
+            text = f"Still working after {elapsed} s. {self.stage}"
             if self.rounds:
                 text += f" Tool rounds finished: {self.rounds}."
             try:
