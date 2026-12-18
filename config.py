@@ -2,8 +2,9 @@
 
 Design note - optional features
 -------------------------------
-Dame Curie only *requires* two things: a Discord token and an OpenAI-compatible
-model endpoint. Everything else (voice, YouTube, web search, TTS,
+Dame Curie only *requires* three things: a Discord token, the Chrome identity
+(``DISCORD_CLIENT_PLATFORM`` and ``DISCORD_CLIENT_CHROME_VERSION``) and an
+OpenAI-compatible model endpoint. Everything else (voice, YouTube, web search, TTS,
 video frames, RAG embeddings) is optional and gated behind an ``ENABLE_*``
 switch.
 
@@ -135,8 +136,12 @@ def _first_env(*names: str, default: str = "") -> str:
     return default
 
 
-# Info API platform names of the Chrome identity that Discord sees.
-CHROME_PLATFORMS = {"Windows": "windows", "macOS": "mac", "Linux": "linux"}
+# Chrome identity platforms: the info API platform and the "os" super property.
+CHROME_PLATFORMS = {
+    "Windows": ("windows", "Windows"),
+    "macOS": ("mac", "Mac OS X"),
+    "Linux": ("linux", "Linux"),
+}
 
 
 def chrome_tls_target(platform: str, version: int) -> str:

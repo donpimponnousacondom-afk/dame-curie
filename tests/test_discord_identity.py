@@ -5,6 +5,7 @@ import runpy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import curl_cffi.requests
 import discord
 import pytest
 
@@ -60,7 +61,7 @@ def test_config_stops_startup_without_a_valid_identity(
         _validate()
 
 
-def _api_response(os_name="Linux", browser="Chrome"):
+def _api_response(os_name="Linux", browser="Chrome", build=697750, extra=None):
     return {
         "properties": {
             "os": os_name,
@@ -72,9 +73,11 @@ def _api_response(os_name="Linux", browser="Chrome"):
             ),
             "browser_version": "159.0.0.0",
             "os_version": "",
-            "client_build_number": 697750,
+            "client_build_number": build,
         },
-        "extra_gateway_properties": {"is_fast_connect": False},
+        "extra_gateway_properties": {"is_fast_connect": False}
+        if extra is None
+        else extra,
         "encoded": "synthetic-encoded-for-chrome-159",
     }
 
@@ -112,18 +115,44 @@ def test_identity_is_chrome_152_on_linux(monkeypatch):
 def test_library_session_uses_the_configured_identity(monkeypatch):
     fetch = AsyncMock(return_value=_api_response())
     monkeypatch.setattr(discord.HeadersContext, "fetch_api_properties", fetch)
+    sessions = []
+    real_session = curl_cffi.requests.AsyncSession
+
+    def recording_session(*args, **kwargs):
+        sessions.append(kwargs)
+        return real_session(*args, **kwargs)
+
+    monkeypatch.setattr(curl_cffi.requests, "AsyncSession", recording_session)
     bot = _bot()
     bot.headers_context = DameCurieBot.headers_context.__get__(bot)
 
     async def start():
         bot.http = discord.http.HTTPClient(loop=asyncio.get_running_loop(), client=bot)
-        await bot.http.startup()
-        await bot.http.close()
+        try:
+            await bot.http.startup()
+        finally:
+            await bot.http.close()
 
     asyncio.run(start())
 
+    assert [kwargs["impersonate"] for kwargs in sessions] == ["chrome152"]
     assert bot.http.user_agent == ROOT_USER_AGENT
-    assert bot.http.headers.impersonate == "chrome152"
+
+
+def test_macos_identity_uses_the_mac_os_x_properties(monkeypatch):
+    response = _api_response(os_name="Mac OS X")
+    fetch = AsyncMock(return_value=response)
+    monkeypatch.setattr(discord.HeadersContext, "fetch_api_properties", fetch)
+
+    headers = asyncio.run(DameCurieBot.headers_context(_bot(platform="macOS")))
+
+    assert fetch.await_args.kwargs["platform"] == "mac"
+    assert headers.impersonate == "chrome152_macos"
+    assert headers.user_agent == (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+    )
+    assert headers.client_hints["Sec-CH-UA-Platform"] == '"macOS"'
 
 
 def test_identity_stops_when_the_info_api_returns_another_platform(monkeypatch):
@@ -136,13 +165,62 @@ def test_identity_stops_when_the_info_api_returns_another_platform(monkeypatch):
         asyncio.run(DameCurieBot.headers_context(_bot()))
 
 
-def test_info_api_failure_stops_the_login(monkeypatch):
-    fetch = AsyncMock(
-        side_effect=discord.HTTPException(
-            SimpleNamespace(status=503, reason="down"), "down"
-        )
+def _info_api_error(status):
+    return discord.HTTPException(
+        SimpleNamespace(status=status, reason="refused"), "refused"
     )
+
+
+def test_info_api_failure_stops_the_login(monkeypatch):
+    fetch = AsyncMock(side_effect=_info_api_error(503))
     monkeypatch.setattr(discord.HeadersContext, "fetch_api_properties", fetch)
 
-    with pytest.raises(discord.HTTPException):
+    with pytest.raises(
+        RuntimeError, match="Info API for the Discord identity failed: HTTP 503"
+    ) as raised:
+        asyncio.run(DameCurieBot.headers_context(_bot()))
+
+    assert isinstance(raised.value.__cause__, discord.HTTPException)
+
+
+def test_info_api_401_is_not_reported_as_a_rejected_token(monkeypatch):
+    fetch = AsyncMock(side_effect=_info_api_error(401))
+    monkeypatch.setattr(discord.HeadersContext, "fetch_api_properties", fetch)
+    bot = _bot()
+    bot.headers_context = DameCurieBot.headers_context.__get__(bot)
+
+    async def login():
+        bot.http = discord.http.HTTPClient(loop=asyncio.get_running_loop(), client=bot)
+        try:
+            await bot.http.static_login("synthetic-token")
+        finally:
+            await bot.http.close()
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        asyncio.run(login())
+
+
+@pytest.mark.parametrize("build", [None, "697750", 697750.0])
+def test_identity_stops_without_a_build_number(monkeypatch, build):
+    response = _api_response(build=build)
+    if build is None:
+        del response["properties"]["client_build_number"]
+    monkeypatch.setattr(
+        discord.HeadersContext, "fetch_api_properties", AsyncMock(return_value=response)
+    )
+
+    with pytest.raises(RuntimeError, match="no client build number"):
+        asyncio.run(DameCurieBot.headers_context(_bot()))
+
+
+@pytest.mark.parametrize(
+    "key,value", [("os", "Windows"), ("browser_version", "160.0.0.0")]
+)
+def test_identity_stops_when_gateway_properties_override_it(monkeypatch, key, value):
+    response = _api_response(extra={"is_fast_connect": False, key: value})
+    monkeypatch.setattr(
+        discord.HeadersContext, "fetch_api_properties", AsyncMock(return_value=response)
+    )
+
+    with pytest.raises(RuntimeError, match=f"override the identity: {key}"):
         asyncio.run(DameCurieBot.headers_context(_bot()))

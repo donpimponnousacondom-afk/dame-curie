@@ -83,6 +83,11 @@ def check_required_settings(cfg) -> None:
     else:
         line("bad", "DISCORD_TOKEN missing", "the bot cannot start without it")
         problems.append("set DISCORD_TOKEN in .env")
+    if cfg.DISCORD_CLIENT_PLATFORM and cfg.DISCORD_CLIENT_CHROME_VERSION:
+        line("ok", "Discord identity", f"Chrome {cfg.DISCORD_CLIENT_CHROME_VERSION} on {cfg.DISCORD_CLIENT_PLATFORM}")
+    else:
+        line("bad", "Discord identity missing", "the bot cannot start without it")
+        problems.append("set DISCORD_CLIENT_PLATFORM and DISCORD_CLIENT_CHROME_VERSION in .env")
     if cfg.OPENAI_BASE_URL and cfg.OPENAI_MODEL:
         line("ok", "model endpoint", f"{cfg.OPENAI_MODEL} @ {cfg.OPENAI_BASE_URL}")
     else:

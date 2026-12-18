@@ -7629,20 +7629,33 @@ class DameCurieBot(commands.Bot):
         """
         platform = self.config.DISCORD_CLIENT_PLATFORM
         version = int(self.config.DISCORD_CLIENT_CHROME_VERSION)
+        api_platform, os_name = CHROME_PLATFORMS[platform]
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
-            data = await discord.HeadersContext.fetch_api_properties(
-                session,
-                "web",
-                browser="chrome",
-                platform=CHROME_PLATFORMS[platform],
-                proxy=self.http.proxy,
-                proxy_auth=self.http.proxy_auth,
-            )
+            try:
+                data = await discord.HeadersContext.fetch_api_properties(
+                    session,
+                    "web",
+                    browser="chrome",
+                    platform=api_platform,
+                    proxy=self.http.proxy,
+                    proxy_auth=self.http.proxy_auth,
+                )
+            except discord.HTTPException as e:
+                # The library turns an HTTP 401 inside its login into "improper token".
+                # Discord has not seen the login here, so the cause keeps its own type.
+                raise RuntimeError(f"Info API for the Discord identity failed: HTTP {e.status} {e.text}") from e
         api = data["properties"]
-        if (api["os"], api["browser"]) != (platform, "Chrome"):
+        if (api["os"], api["browser"]) != (os_name, "Chrome"):
             raise RuntimeError(
-                f"Info API returned {api['os']} {api['browser']} properties for {platform} Chrome."
+                f"Info API returned {api['os']} {api['browser']} properties for {os_name} Chrome."
             )
+        if type(api.get("client_build_number")) is not int:
+            raise RuntimeError(f"Info API returned no client build number: {api.get('client_build_number')!r}.")
+        extra = data["extra_gateway_properties"]
+        # The library sends these after the super properties in IDENTIFY.
+        overrides = sorted(set(extra) & set(api))
+        if overrides:
+            raise RuntimeError(f"Info API gateway properties override the identity: {', '.join(overrides)}.")
         # The info API gives the current build number and Chrome version.
         # She keeps the build number and shows the configured version.
         properties = {
@@ -7655,7 +7668,7 @@ class DameCurieBot(commands.Bot):
             browser_type="chrome",
             browser_major_version=version,
             super_properties=properties,
-            extra_gateway_properties=data["extra_gateway_properties"],
+            extra_gateway_properties=extra,
         )
 
     async def _handle_captcha(self, exception, _client):
