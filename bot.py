@@ -14260,15 +14260,20 @@ class DameCurieBot(commands.Bot):
             name: tools[name].get_description() for name in names
         }
         discoverable = set()
+        has_plugins = False
         if "more_tools" in names:
             disabled = set(self._control.get("disabled_tools", []) or [])
             discoverable = {
                 name for name in self._compatible_tool_names(platform) - disabled
                 if name in tools and tool_authorized(self, message, name)
             }
+            has_plugins = any(
+                name not in self.tools and name not in disabled and tool_authorized(self, message, name)
+                for name in tools
+            )
         return tool_system_prompt(
             names, descriptions, native=native, background=JOB_TURN.get(),
-            discoverable=discoverable,
+            discoverable=discoverable, has_plugins=has_plugins,
         )
 
     @staticmethod
@@ -14950,7 +14955,12 @@ class DameCurieBot(commands.Bot):
             history = out[history_index]["content"]
             available = min(history_limit, len(history) + budget - total)
             fitted = history.fit(available)
-            if not fitted.rows or len(fitted) > history_limit:
+            if fitted.rows and len(fitted) > history_limit:
+                # Only the newest chat row remains. Include the wrapper in its cap.
+                _, line = fitted.rows[0]
+                limit = history_limit - (len(fitted) - len(line))
+                fitted = Transcript.render([(False, DameCurieBot._trim_middle(line, limit))], fitted.block)
+            if not fitted.rows:
                 del out[history_index]
                 history_index = None
                 total -= len(history)
@@ -14973,7 +14983,14 @@ class DameCurieBot(commands.Bot):
             old = item.get("content")
             if not isinstance(old, str):
                 continue
-            target = max(512, len(old) - (total - budget))
+            target = len(old) - (total - budget)
+            if target <= 200:
+                # Too short for a marked preview. Omit this optional block.
+                total -= len(old)
+                del out[index]
+                if history_index is not None and index < history_index:
+                    history_index -= 1
+                continue
             item["content"] = DameCurieBot._trim_middle(old, target)
             total -= len(old) - len(item["content"])
 
@@ -15559,11 +15576,6 @@ class DameCurieBot(commands.Bot):
             await append_inbox(dynamic_parts, gaps=memory_gaps)
             _mark("inbox")
         SEARCH_ERRORS.reset(search_errors_token)
-        if memory_gaps:
-            dynamic_parts.append(
-                "Harness failures while this prompt was built (tell root if they "
-                "matter for your answer):\n" + "\n".join(f"- {gap}" for gap in memory_gaps)
-            )
         # 2026-07-21: explicit memory-scope reminder. Short-term (the
         # user/assistant turns that follow the system message) is
         # scoped to THIS channel only - you do NOT share per-channel
@@ -15643,7 +15655,7 @@ class DameCurieBot(commands.Bot):
                 stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
                 header = f"[{stamp}] " if stamp else ""
                 if msg.get("is_tool"):
-                    recent = index in tool_indices[-2:] and (not chat_indices or index >= chat_indices[0])
+                    recent = bool(chat_indices) and index >= chat_indices[0] and index in tool_indices[-2:]
                     preview = DameCurieBot._trim_middle(msg.get("content", ""), 4000 if recent else 600)
                     if not recent:
                         preview = " ".join(preview.splitlines())
@@ -15729,6 +15741,13 @@ class DameCurieBot(commands.Bot):
         # stronger position for the time/user line and the jailbreak block.
         if dynamic_parts:
             messages.append({"role": "system", "content": "\n\n".join(dynamic_parts)})
+        if memory_gaps:
+            messages.append({
+                "role": "system",
+                "content": TURN_FAILURE_HEADER
+                + "\nHarness failures while this prompt was built (tell root if they matter for your answer):\n"
+                + "\n".join(f"- {gap}" for gap in memory_gaps),
+            })
         notice_sequence, notices = self._failure_notices.pending(channel_id)
         if notices is not None:
             messages.append({"role": "system", "content": notices})

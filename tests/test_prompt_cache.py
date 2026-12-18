@@ -203,6 +203,52 @@ def test_tool_calls_do_not_consume_chat_slots_or_bypass_their_limit() -> None:
     assert all("[Tool] Called" not in m["content"] for m in without_tools)
 
 
+def test_last_chat_has_a_labelled_preview_under_a_small_history_cap() -> None:
+    """Keep the speaker and both ends of a long final chat entry."""
+    bot = _bot(FakeMemory([{"author": "alice", "content": "start " + "x" * 1500 + " end"}]))
+    bot._control["memory_context_budget"] = 1000
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert len(history) <= 1000
+    assert "alice: start" in history and "prompt budget trimmed" in history
+    assert history.endswith(" end\n</previous_conversation>")
+
+
+def test_tool_only_window_has_no_detailed_previews() -> None:
+    """Zero chat slots leave only compact calls. Zero tool slots then remove history."""
+    bot = _bot(FakeMemory([
+        {"author": "alice", "content": "chat"},
+        {"is_tool": True, "content": "Called shell\n" + "data\n" * 600},
+    ]))
+    bot._control["memory_history_messages"] = 0
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    history = next(m["content"] for m in messages if m["content"].startswith("<previous_conversation>"))
+    assert len(history.splitlines()) == 3 and len(history) <= 670
+    assert "[Tool] Called shell" in history and "alice: chat" not in history
+    bot._control["tool_history_messages"] = 0
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    assert not any(m["content"].startswith("<previous_conversation>") for m in messages)
+
+
+def test_expansion_keeps_exact_prompt_failures_before_optional_lookups() -> None:
+    """A small remaining allowance must not hide a failure or prevent expansion."""
+    bot = _bot(FakeMemory())
+    bot._control["short_turn_max_chars"] = -9
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "live"))
+    messages.append({"role": "system", "content": "x" * 512})
+    cause = "bot_control short_turn_max_chars must be a positive integer; it is -9"
+    required = sum(len(m["content"]) for m in messages if (
+        m is messages[0] or m["role"] == "user" or cause in m["content"]
+    ))
+    schema = [{"description": ""}]
+    schema[0]["description"] = "x" * (71800 - required - len(json.dumps(schema, separators=(",", ":"))))
+    fitted = DameCurieBot._apply_prompt_budget(bot, messages, schema)
+    assert any(cause in m["content"] for m in fitted)
+    assert any(m == messages[-2] for m in fitted)
+    assert all(m["content"] for m in fitted)
+    assert sum(len(m["content"]) for m in fitted) + len(json.dumps(schema, separators=(",", ":"))) <= 72000
+
+
 def test_expanded_schemas_never_leave_the_tail_of_a_multiline_entry() -> None:
     """Grow the catalog enough to evict a tool, then a multiline chat entry."""
     call = "Called shell with {} ->\n6050-first\n6051-last"

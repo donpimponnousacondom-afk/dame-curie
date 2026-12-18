@@ -220,7 +220,7 @@ LEAN_TOOL_PROTOCOL = (
 
 def tool_system_prompt(
     names: list[str], descriptions: dict[str, str], *, native: bool, background: bool = False,
-    discoverable: set[str] | None = None,
+    discoverable: set[str] | None = None, has_plugins: bool = False,
 ) -> str:
     """Render already-selected tools without reading identity, controls or storage."""
     groups = contract_groups(names)
@@ -264,7 +264,7 @@ def tool_system_prompt(
         directory = []
         for group, members in TOOL_DISCOVERY_GROUPS.items():
             available = sorted(members.intersection(discoverable or ()))
-            if group == "plugins":
+            if group == "plugins" and has_plugins:
                 available.append("enabled plugins")
             if available:
                 directory.append(f"{group} -> {', '.join(available)}")

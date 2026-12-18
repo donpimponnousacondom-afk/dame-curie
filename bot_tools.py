@@ -4969,7 +4969,7 @@ class MoreToolsTool(Tool):
         if group == "plugins":
             members.update(visible.difference(self.bot.tools))
         if not members:
-            return f"Error: No tools in group '{group}' are available for this turn."
+            return f"No tools in group '{group}' are available for this turn."
         return f"{group} tools for the next call: {', '.join(sorted(members))}."
 
 
