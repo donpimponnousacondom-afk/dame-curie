@@ -51,6 +51,11 @@ def test_fit_lines_keeps_nothing_rather_than_half_a_line():
     assert fit_lines(["anything"], 0) == ([], 1)
 
 
+def test_fit_lines_skips_a_large_fact_without_starving_shorter_evidence() -> None:
+    """One oversized result must not remove smaller complete facts."""
+    assert fit_lines(["a long fact", "red", "too long", "tan"], 7) == (["red", "tan"], 2)
+
+
 def test_usage_reporting_and_remaining():
     plan = allocate(100_000)
     plan.note_usage("ltm", 3000, items=4, dropped=2)

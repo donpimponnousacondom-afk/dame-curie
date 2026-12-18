@@ -632,6 +632,23 @@ def test_query_vector_override_serves_only_its_own_text(memory, monkeypatch):
     assert len(transport.calls) == 1
 
 
+def test_history_ids_do_not_use_up_the_recall_slots(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Find older evidence even when the eight highest scores are already in chat."""
+    axis = np.array(vector(), dtype=np.float32)
+    monkeypatch.setattr(memory, "_embed_for_query", AsyncMock(return_value=axis))
+    visible = {f"m{index}" for index in range(40)}
+    for row_id in sorted(visible):
+        insert(memory, row_id, row_id, "message", axis.tobytes(), memory.embedding_backend)
+    other = np.array([0.8, 0.6, 0, 0, 0, 0, 0, 0], dtype=np.float32)
+    insert(memory, "old", "the original ticket", "message", other.tobytes(), memory.embedding_backend)
+    hits = asyncio.run(memory.rag_search(
+        "ticket", kinds=["message"], exclude_ids=visible, top_k=5, apply_recency=False
+    ))
+    assert [row["id"] for row in hits] == ["old"]
+
+
 def test_cached_embedding_reads_the_cache_without_a_request(memory, monkeypatch):
     transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
     assert memory.cached_embedding("cached text") is None

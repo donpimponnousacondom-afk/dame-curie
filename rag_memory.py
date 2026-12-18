@@ -3273,6 +3273,7 @@ class RAGMemoryManager:
         exclude_negatives: bool = True,
         over_fetch: int = 3,
         exact_guild: bool = False,
+        exclude_ids: set[str] | None = None,
     ) -> list[dict]:
         """Semantic search across the vector store.
 
@@ -3303,6 +3304,7 @@ class RAGMemoryManager:
                         guild matches only when it is in channel_id, so a
                         DM row never enters a server search. Needs guild_id
                         and channel_id.
+            exclude_ids: omit messages already in this turn before ranking.
 
         Returns list of dicts with: id, kind, content, author, channel_id,
             guild_id, timestamp, similarity, score (recency-decayed),
@@ -3393,6 +3395,8 @@ class RAGMemoryManager:
             [row["embedding"] for row in rows], query_norm, self.embed_dim
         )
         for row, raw_sim in zip(rows, similarities):
+            if exclude_ids and row["id"] in exclude_ids:
+                continue
             if not np.isfinite(raw_sim):
                 continue  # NaN marks a missing, malformed or zero vector
             try:

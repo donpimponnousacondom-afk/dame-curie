@@ -306,25 +306,16 @@ def weights_from_control(control: dict) -> dict[str, int]:
 
 
 def fit_lines(lines: list[str], budget: int, separator: str = "\n") -> tuple[list[str], int]:
-    """Take lines in order until the next one would blow ``budget``.
-
-    Returns ``(kept, dropped)``. Order is preserved and callers are expected
-    to sort by relevance first - this drops from the tail, which is where
-    the least relevant material already is.
-
-    A budget too small even for the first line keeps nothing: a truncated
-    first fact is worse than an absent one, since the model reads the
-    fragment as complete.
-    """
+    """Keep complete lines in relevance order. Skip any line too large for the space left."""
     if budget <= 0:
         return [], len(lines)
     kept: list[str] = []
     used = 0
     sep_len = len(separator)
-    for i, line in enumerate(lines):
+    for line in lines:
         cost = len(line) + (sep_len if kept else 0)
         if used + cost > budget:
-            return kept, len(lines) - i
+            continue
         kept.append(line)
         used += cost
-    return kept, 0
+    return kept, len(lines) - len(kept)
