@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import discord
 import pytest
 
 from bot import DameCurieBot, _message_created_at_iso
@@ -85,6 +86,39 @@ def test_readable_server_rooms_only(archive: Archive) -> None:
         channel.history.assert_not_called()
 
 
+def test_voice_channel_text_includes_the_current_room(archive: Archive) -> None:
+    """The current room need not appear in the text channel directory."""
+    tool, request = archive
+    request.channel = room(77)
+    retain(archive, 91, "catch the ferry", 77)
+    result = asyncio.run(tool.execute(request, query="ferry"))
+    assert "catch the ferry" in result and "message_id=91" in result
+
+
+def test_dm_scan_selects_the_room_in_the_index(archive: Archive) -> None:
+    """The DM lookup must not visit all the global facts or other DM messages."""
+    from transcript_search import SEARCH_SQL
+
+    tool, _ = archive
+    db = tool.bot.memory._db
+    db.create_function("fold", 1, str.casefold)
+    plan = db.execute(
+        "EXPLAIN QUERY PLAN " + SEARCH_SQL,
+        {
+            "guild": "",
+            "rooms": '["123"]',
+            "current": "",
+            "speaker": "",
+            "name": "",
+            "phrase": "",
+            "around": "",
+        },
+    ).fetchall()
+    assert any("SEARCH v " in r[3] and "channel_id=?" in r[3] for r in plan), [
+        r[3] for r in plan
+    ]
+
+
 def test_dm_never_crosses_rooms_or_servers(archive: Archive) -> None:
     """An explicit channel ID cannot move a DM search into another conversation."""
     tool, request = archive
@@ -141,8 +175,92 @@ def test_only_explicit_targets_resolve_archived_threads(archive: Archive) -> Non
     request.guild.fetch_channel = AsyncMock(return_value=old)
     result = asyncio.run(tool.execute(request, channel_id="59", around_id="91"))
     assert "retained thread" in result
-    request.guild.fetch_channel.assert_awaited_once_with(59)
+    assert [call.args for call in request.guild.fetch_channel.await_args_list] == [
+        (59,),
+        (59,),
+    ]
     old.history.assert_not_called()
+
+
+def test_current_thread_membership_applies_to_the_selected_page(
+    archive: Archive,
+) -> None:
+    """Parent room permissions cannot prove the bot still has access to a private thread."""
+    tool, request = archive
+    thread = Mock(spec=discord.Thread)
+    thread.id = 51
+    thread.name = "member thread"
+    thread.archived = False
+    thread.permissions_for = room(51).permissions_for
+    thread.is_private.return_value = True
+    request.guild.threads[:] = [thread]
+    retain(archive, 91, "private post", 51)
+    retain(archive, 92, "public post")
+    result = asyncio.run(tool.execute(request, query="public post"))
+    assert "public post" in result
+    request.guild.fetch_channel.assert_not_awaited()
+    request.guild.fetch_channel = AsyncMock(
+        side_effect=discord.InvalidData("thread access lost")
+    )
+    result = asyncio.run(tool.execute(request, query="private post"))
+    assert result.startswith("Error") and "thread access lost" in result
+    assert "private post" not in result
+    request.guild.fetch_channel = AsyncMock(return_value=thread)
+    shown = asyncio.run(tool.execute(request, channel_id="51"))
+    assert "private post" in shown
+    request.guild.fetch_channel.assert_awaited_once_with(51)
+
+
+def test_open_a_long_message_for_its_exact_final_words(archive: Archive) -> None:
+    """The search preview can clip the end. Opening the hit must recover the stored wording."""
+    tool, request = archive
+    retain(archive, 91, "Longship " + "x" * 1700 + " entire last line.")
+    preview = asyncio.run(tool.execute(request, query="Longship"))
+    assert "entire last line" not in preview and "message_id=91" in preview
+    focus = asyncio.run(tool.execute(request, around_id="91"))
+    assert "entire last line." in focus
+
+
+def test_archived_target_disappears_during_the_read(archive: Archive) -> None:
+    """An uncached target has no gateway evidence at the end of the scan."""
+    tool, request = archive
+    retain(archive, 91, "retained thread", 59)
+    old = room(59)
+    old.archived = True
+    request.guild.fetch_channel = AsyncMock(
+        side_effect=[old, discord.InvalidData("thread removed")]
+    )
+    result = asyncio.run(tool.execute(request, channel_id="59", around_id="91"))
+    assert "retained thread" not in result and "thread removed" in result
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_dm_delivery_links_do_not_create_server_work(
+    archive: Archive, replace: bool
+) -> None:
+    """Link a later chunk or edited progress post only to its own DM request."""
+    from response_observability import record_delivery
+
+    tool, request = archive
+    request.guild = request.channel.guild = None
+    retain(archive, 91, "before the pause", guild_id="")
+    retain(archive, 92, "unrelated", guild_id="")
+    retain(
+        archive, 93, "after the pause", guild_id="", author_is_bot=True, author_id="1"
+    )
+    record_delivery(
+        tool.bot,
+        request.channel,
+        SimpleNamespace(id=93),
+        None,
+        replace=replace,
+        reply_source=SimpleNamespace(id=91),
+    )
+    result = asyncio.run(tool.execute(request, around_id="93", limit=2))
+    assert "before the pause" in result and "reply_to=91" in result
+    assert "unrelated" not in result
+    assert not tool.bot.memory._summary_activity
+    assert not tool.bot.memory._summary_links_changed
 
 
 def test_blacklisted_authors_smoke_system_and_tool_rows_do_not_page(

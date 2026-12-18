@@ -376,7 +376,7 @@ def record_delivery(
         # A progress edit and later chunks do not carry a Discord reply reference.
         parent = getattr(reply_source, "id", None)
         if (
-            parent and message_id and getattr(channel, "guild", None)
+            parent and message_id and channel_id
             and getattr(bot, "_control", {}).get("store_memory", True)
             and getattr(getattr(bot, "memory", None), "record_summary_link", None) is not None
         ):

@@ -246,7 +246,8 @@ def tool_system_prompt(
     if "search_transcript" in names:
         header += (
             "\nUse search_transcript for older chat. Search by author name or ID, phrase or date. "
-            "Open the exchange around a hit with around_id. A summary is not a quotation."
+            "Open the exchange around a hit with around_id. For exact wording, find the speaker's post first."
+            " Quote only words you can see in the original message. If you only have a summary, paraphrase it."
         )
     if "search_messages" in names:
         header += (

@@ -354,6 +354,12 @@ class Transcript(str):
         """Keep the outcome of a finished call. Omit only a confirmed local echo."""
         name = row.get("tool_name")
         outcome = row.get("tool_result")
+        if name in {"search_notes", "search_messages", "search_transcript", "manage_note", "list_channels", "context_status"}:
+            # A stored lookup can outlive a correction or a change to the source room's permissions.
+            # Keep protocol errors visible. The current turn still receives the complete tool result.
+            result = str(outcome or "").removeprefix(f"Tool {name}: ")
+            if not result.startswith("Error"):
+                return f"{name} (past call). Check again for current results."
         if not name or outcome is None:
             # Chess records and older calls have only a text field.
             return str(row.get("content") or "")
@@ -368,8 +374,6 @@ class Transcript(str):
             ids = row.get("tool_message_ids")
             if ids and replies.issuperset(ids):
                 return None
-        if name in {"search_notes", "search_messages", "search_transcript", "manage_note"}:
-            name += " (past lookup, may be stale)"
         if name == "send_message":
             params = row.get("tool_params") or {}
             for key in ("channel_id", "user_id", "recipient_id"):

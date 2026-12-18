@@ -76,9 +76,9 @@ def _history_error(bot: Any, channel: Any, guild: discord.Guild) -> str:
     return ""
 
 
-async def _history_target(guild: discord.Guild, target: int) -> Any:
-    """Resolve archived threads on this server when they leave the cache."""
-    channel = guild.get_channel_or_thread(target)
+async def _history_target(guild: discord.Guild, target: int, *, refresh: bool = False) -> Any:
+    """Resolve archived threads and verify current access when a cached thread needs a fresh check."""
+    channel = None if refresh else guild.get_channel_or_thread(target)
     if channel is not None:
         return channel
     try:

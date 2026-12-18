@@ -31,6 +31,7 @@ SELECT v.id, v.channel_id, v.author_id, v.timestamp, v.updated_at,
        CASE WHEN :phrase != '' THEN v.content END
 FROM vectors v
 WHERE v.guild_id=:guild AND v.channel_id IN (SELECT value FROM json_each(:rooms))
+  AND v.kind IN ('message','bot_output')
   AND ((v.kind='message' AND v.source='user') OR (v.kind='bot_output' AND v.source='bot'))
   AND v.id != :current AND v.id GLOB '[1-9]*' AND v.id NOT GLOB '*[^0-9]*'
   AND v.author_id GLOB '[1-9]*' AND v.author_id NOT GLOB '*[^0-9]*'
@@ -119,7 +120,7 @@ def _rooms(bot: Any, message: discord.Message, target: Any) -> dict[str, str]:
         return {str(target.id): f"#{target.name}"}
     return {
         str(room.id): f"#{room.name}"
-        for room in chain(guild.text_channels, guild.threads)
+        for room in chain((message.channel,), guild.text_channels, guild.threads)
         if not getattr(room, "archived", False) and not _history_error(bot, room, guild)
     }
 
@@ -224,14 +225,17 @@ def _render(
             (hit.id, search.guild, hit.room, hit.author, hit.revision),
         ).fetchone()
         if row is None:
-            raise RuntimeError(f"message {hit.id} changed during transcript search")
+            raise ValueError(
+                f"message {hit.id} changed during transcript search. Retry the search"
+            )
         link = ""
         if hit.parent in links and hit.answers(links[hit.parent]):
             link = f" reply_to={hit.parent}"
         text = _stored_chat_text({"timestamp": hit.time, "content": row[1]})
+        body = text if hit.id == search.around else _snippet(text, search.phrase)
         lines.append(
             f"[{hit.time.isoformat(timespec='seconds')} {rooms[hit.room]} ({hit.room}) "
-            f"message_id={hit.id}{link}] {row[0]} ({hit.author}) {_snippet(text, search.phrase)}"
+            f"message_id={hit.id}{link}] {row[0]} ({hit.author}) {body}"
         )
     return "\n".join(lines)
 
@@ -244,7 +248,7 @@ class SearchTranscriptTool(Tool):
         return (
             "Search retained Discord chat by literal phrase, speaker or local date. "
             "Omit channel_id for readable server rooms and active threads, or this DM. "
-            "Use around_id with optional channel_id and limit for a post, its replies and nearby messages. "
+            "Use around_id with optional channel_id and limit for the full saved post, its replies and nearby messages. "
             "Retention is incomplete. A miss cannot establish absence."
         )
 
@@ -323,14 +327,39 @@ class SearchTranscriptTool(Tool):
         hits = await asyncio.to_thread(
             _find, self.bot.memory.db_path, search, tuple(rooms)
         )
-        self._check_enabled()
         if cached:
             room = guild.get_channel_or_thread(target)
             if room is None:
                 raise ValueError("Unknown Channel")
-        return self._page(search, hits, _rooms(self.bot, message, room))
+        elif target and guild:
+            # A fetched thread can disappear without a gateway event while the worker runs.
+            room = await _history_target(guild, target)
+        self._check_enabled()
+        rooms = _rooms(self.bot, message, room)
+        page = self._select(search, hits, rooms)
+        if guild and (cached or not target):
+            # A private thread inherits its parent's permission bits even after membership ends.
+            checked = False
+            for cid in dict.fromkeys(hit.room for hit in page[: search.limit]):
+                thread = guild.get_channel_or_thread(int(cid))
+                if isinstance(thread, discord.Thread) and thread.is_private():
+                    current = await _history_target(guild, int(cid), refresh=True)
+                    _rooms(self.bot, message, current)
+                    checked = True
+            if checked:
+                self._check_enabled()
+                if target:
+                    room = guild.get_channel_or_thread(target)
+                    if room is None:
+                        raise ValueError("Unknown Channel")
+                rooms = _rooms(self.bot, message, room)
+                if self._select(search, hits, rooms) != page:
+                    raise ValueError("Transcript visibility changed during the search")
+        return self._page(search, page, rooms)
 
-    def _page(self, search: Search, hits: list[Hit], rooms: dict[str, str]) -> str:
+    def _select(
+        self, search: Search, hits: list[Hit], rooms: dict[str, str]
+    ) -> list[Hit]:
         """Page only visible evidence. A hidden focus cannot expose its neighbors."""
         visible = (
             hit
@@ -342,8 +371,15 @@ class SearchTranscriptTool(Tool):
         )
         limit, offset = search.limit, min(search.offset, len(hits))
         page = list(islice(visible, offset, offset + limit + 1))
+        if search.around and page and page[0].id != search.around:
+            return []
+        return page
+
+    def _page(self, search: Search, page: list[Hit], rooms: dict[str, str]) -> str:
+        """Report pagination and return the evidence in the requested order."""
+        limit, offset = search.limit, search.offset
         heading = "Retained messages only. History may be incomplete."
-        if not page or (search.around and page[0].id != search.around):
+        if not page:
             return heading + " No matches on this page."
         more = len(page) > limit
         page = page[:limit]

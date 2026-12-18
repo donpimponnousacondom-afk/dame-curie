@@ -144,13 +144,22 @@ def test_tool_history_labels_snapshots_without_editing_current_results() -> None
     """A later correction can make a previous search result stale."""
     from context_budget import Transcript
 
-    for tool in ("search_notes", "search_messages", "search_transcript", "manage_note"):
+    for tool in (
+        "search_notes",
+        "search_messages",
+        "search_transcript",
+        "manage_note",
+        "list_channels",
+        "context_status",
+    ):
         record = {"tool_name": tool, "tool_result": f"Tool {tool}: prior wording"}
-        assert (
-            Transcript.tool_note(record, set())
-            == f"{tool} (past lookup, may be stale): prior wording"
-        )
+        note = Transcript.tool_note(record, set())
+        assert tool in note and "past" in note and "prior wording" not in note
         assert record["tool_result"] == f"Tool {tool}: prior wording"
+        failure = {"tool_name": tool, "tool_result": f"Tool {tool}: Error: database locked"}
+        assert "Error: database locked" in Transcript.tool_note(failure, set())
+        legacy = {"tool_name": tool, "content": "prior wording"}
+        assert "prior wording" not in Transcript.tool_note(legacy, set())
 
 
 def test_a_later_unrelated_reply_cannot_revive_retired_evidence(
