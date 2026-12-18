@@ -8,14 +8,21 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
+from context_budget import COMMON_TERMS
+from note_recall import note_words
+
 BATCH_CHARS = 12_000
 BATCH_POSTS = 40
 MAX_NOTE_CHARS = 320
 PARENT_CHARS = 240
 MIN_QUOTE_CHARS = 6
 MAX_SUMMARY_HOURS = 168
+SUMMARY_INTERVAL_MINUTES = 10
+SUMMARY_START_MINUTES = 5
+SUMMARY_BACKOFF_MINUTES = 60
 MAX_RECAP_NEW = 3
 MAX_RECAP_POINTS = 8
+MAX_PRIOR_FACTS = 4
 MAX_RECAP_CHARS = 1400
 type SourceAllowed = Callable[[str, str, str, str], bool]
 
@@ -29,6 +36,10 @@ class SummaryError(RuntimeError):
         super().__init__(
             f"conversation summary in channel {channel_id} stopped after {added} new notes"
         )
+
+
+class EvidenceError(ValueError):
+    """A model citation failed validation. Provider and storage faults have different recovery needs."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,15 +78,99 @@ class Recap:
     sources: tuple[tuple[str, str], ...]
 
 
-def recap_input(transcript: str, earlier: list[Recap]) -> str:
-    """Supply prior points as context. Only the numbered new posts can support new entries."""
-    if not earlier:
-        return transcript
+@dataclass(frozen=True, slots=True)
+class PriorFact:
+    """An automatic fact and the new lines that could correct it."""
+
+    id: str
+    time: str
+    text: str
+    author: str
+    lines: tuple[int, ...]
+    sources: tuple[str, ...]
+
+
+def earlier_facts(
+    db: sqlite3.Connection,
+    guild: str,
+    channel: str,
+    batch: list[Post],
+    allowed: SourceAllowed | None,
+) -> list[PriorFact]:
+    """Offer only automatic notes supported by a single human in this room."""
+    rows = db.execute(
+        "SELECT DISTINCT f.id, f.content, f.metadata FROM summary_evidence proof "
+        "JOIN vectors f ON f.id=proof.note_id "
+        "JOIN vectors s ON s.id=proof.message_id "
+        "WHERE f.kind='ltm' AND f.scope='global' AND f.downvotes=0 "
+        "AND s.guild_id=? AND s.channel_id=? AND s.kind='message' AND s.source='user'",
+        (guild, channel),
+    )
+    candidates = []
+    terms = [set(note_words(post.text)) for post in batch]
+    for mid, text, raw in rows:
+        meta = json.loads(raw)
+        if (
+            meta.get("source"),
+            meta.get("source_guild_id"),
+            meta.get("source_channel_id"),
+        ) != ("auto_summary", guild, channel):
+            continue
+        authors = set(meta["source_author_ids"])
+        stamp = meta["source_timestamp"]
+        if len(authors) != 1:
+            continue
+        author = authors.pop()
+        sources = tuple(meta["source_message_ids"])
+        first = batch[0]
+        if (
+            not author
+            or not sources
+            or (stamp, len(sources[-1]), sources[-1]) >= (first.timestamp, len(first.id), first.id)
+            or (
+                allowed
+                and not all(allowed(guild, channel, author, sid) for sid in sources)
+            )
+        ):
+            continue
+        topics = {word for word in note_words(text) if len(word) >= 4} - COMMON_TERMS
+        eligible = []
+        strength = (False, 0)
+        for line, (post, words) in enumerate(zip(batch, terms), 1):
+            if post.bot or post.author_id != author:
+                continue
+            overlap = len(topics & words)
+            if post.parent in sources or overlap:
+                eligible.append(line)
+                strength = max(strength, (post.parent in sources, overlap))
+        if eligible:
+            fact = PriorFact(mid, stamp, text, author, tuple(eligible), sources)
+            candidates.append((strength, stamp, mid, fact))
+    return [
+        fact for _, _, _, fact in sorted(candidates, reverse=True)[:MAX_PRIOR_FACTS]
+    ]
+
+
+def recap_input(transcript: str, earlier: list[Recap], facts: list[PriorFact]) -> str:
+    """Keep earlier notes separate from new, numbered evidence."""
     lines = [
         f"R{i} "
         + json.dumps({"time": item.time, "summary": item.text}, ensure_ascii=False)
         for i, item in enumerate(earlier, 1)
     ]
+    lines.extend(
+        f"F{i} "
+        + json.dumps(
+            {
+                "time": fact.time,
+                "summary": fact.text,
+                "author_id": fact.author,
+                "eligible_lines": fact.lines,
+            },
+            ensure_ascii=False,
+        )
+        for i, fact in enumerate(facts, 1)
+    )
     return "\n".join([*lines, transcript])
 
 
@@ -86,6 +181,8 @@ class Room:
     guild: str
     channel: str
     retry_at: str | None
+    failed_inputs: str | None = None
+    split_at: int | None = None
     remaining: Iterator[tuple[list[Post], str]] | None = None
     added: int = 0
 
@@ -190,6 +287,26 @@ def verify_sources(
         )
 
 
+def scheduled_batches(
+    posts: list[Post], room: Room
+) -> Iterator[tuple[list[Post], str]]:
+    """Split only the rejected citations. Never let a repeatedly failing singleton block newer work."""
+    if not room.split_at or not room.failed_inputs:
+        yield from batches(posts)
+        return
+    failed = json.loads(room.failed_inputs)
+    remaining = [p for p in posts if failed.get(p.id) == p.digest]
+    others = [p for p in posts if failed.get(p.id) != p.digest]
+    if len(remaining) == 1:
+        # If this failed on its own, read the independent backlog first on the next pass.
+        yield from batches(others)
+        yield from batches(remaining)
+        return
+    for start in range(0, len(remaining), room.split_at):
+        yield from batches(remaining[start : start + room.split_at])
+    yield from batches(others)
+
+
 def batches(posts: list[Post]) -> Iterator[tuple[list[Post], str]]:
     """Pack whole messages. A long message gets its own batch."""
     batch: list[Post] = []
@@ -230,21 +347,27 @@ def summary_prompt(transcript: str, max_facts: int) -> list[dict[str, str]]:
         'Each entry in either array has {"summary":"one brief sentence","sources":[1,2],"quote":"exact words"}. '
         f"Write at most {max_facts} global facts. Most batches need zero, one or two. "
         "Keep stable preferences, settled decisions and relationships that will still matter weeks later. "
-        "A correction to a durable fact goes in facts. Name the corrected detail and the prior mistake. "
+        "A correction to a durable fact goes in facts. State the current detail clearly without repeating obsolete information. "
+        'An F line is an earlier automatic fact. Add "replaces":["F1"] only if the original speaker explicitly '
+        "corrects that exact fact. Cite only the listed eligible_lines for that F label. "
+        "Never replace an unrelated fact or claim a change from silence. Leave unchanged facts out. "
         "Do not turn every question, joke, status update or one-time task into a permanent fact. "
         f"Write at most {MAX_RECAP_NEW} recap entries for the next person picking up the thread in THIS room. "
         "Capture what changed, who did what, the latest correction, an unfinished task or the next agreed step. "
         "Keep distinctive names, concrete details and outcomes. Do not copy the same point into both lists. "
         "Leave routine chatter out. Old R lines are background. Unchanged points carry forward automatically. "
         'When a later recap corrects or resolves an old point, add "replaces":["R1"] to that recap, using its R label. '
-        "Never use R lines as evidence for a new entry. Only cite new numbered lines. "
+        "R and F lines are context only. Only cite new numbered lines. "
         f"Keep each summary within {MAX_NOTE_CHARS} characters. "
         "A named bot talking to someone counts. Name who said or did what. "
         "Resolve corrections in favour of the latest evidence. Separate reported claims from verified outcomes. "
         "A request is not a lasting preference. A promise is not a finished task. "
         "Skip routine status messages, tool procedures, speculation and repeats. "
-        "For each summary cite the numbered source lines, not Discord IDs. "
-        f"Copy one exact, uninterrupted quote of at least {MIN_QUOTE_CHARS} characters from a cited text field. "
+        "Pick the evidence before writing each summary. Use the line number before the JSON object in sources. "
+        "Do not use a message_id, reply_to, R or F label as a source. "
+        f"Copy a short, exact phrase of at least {MIN_QUOTE_CHARS} characters from ONE cited text field. "
+        "Two to six adjacent words are usually enough. Preserve case, punctuation, spacing, language and Markdown. "
+        "Check the phrase against that numbered line before returning the entry. Omit claims you cannot quote. "
         "Earlier reply context is only a preview. Never cite it as new evidence. "
         "Do not add ellipses, paraphrase the quote or include formatting outside the JSON."
     )
@@ -255,13 +378,17 @@ def summary_prompt(transcript: str, max_facts: int) -> list[dict[str, str]]:
 
 
 def verified_summary(
-    response: str, batch: list[Post], max_facts: int, earlier: list[Recap]
+    response: str,
+    batch: list[Post],
+    max_facts: int,
+    earlier: list[Recap],
+    targets: list[PriorFact],
 ) -> tuple[list[Note], list[Note]]:
     """Check both sets of evidence before either can advance the shared receipt."""
     result = json.loads(response)
     if not isinstance(result, dict):
         raise ValueError("the conversation summary must be an object")
-    facts = verified_notes(result.get("facts"), batch, max_facts, "facts")
+    facts = verified_notes(result.get("facts"), batch, max_facts, "facts", targets)
     recap = verified_notes(result.get("recap"), batch, MAX_RECAP_NEW, "recap", earlier)
     return facts, recap
 
@@ -271,16 +398,17 @@ def verified_notes(
     batch: list[Post],
     limit: int,
     section: str,
-    earlier: list[Recap] | None = None,
+    earlier: list[Recap] | list[PriorFact],
 ) -> list[Note]:
-    """A later recap can retire a specific earlier point. Global facts have no replacement operation."""
+    """Keep the replacement namespace separate for each kind of note."""
     if not isinstance(items, list):
         raise ValueError(f"the conversation summary must contain a {section} array")
     if len(items) > limit:
         raise ValueError(
             f"the conversation summary exceeds {limit} entries in {section}"
         )
-    prior = {f"R{i}": item for i, item in enumerate(earlier or [], 1)}
+    prefix = "F" if section == "facts" else "R"
+    prior = {f"{prefix}{i}": item for i, item in enumerate(earlier, 1)}
     notes = []
     for index, item in enumerate(items, 1):
         if not isinstance(item, dict):
@@ -299,36 +427,53 @@ def verified_notes(
             or not numbers
             or any(type(n) is not int or not 1 <= n <= len(batch) for n in numbers)
         ):
-            raise ValueError(
-                f"summary note {index} must cite line numbers from 1 to {len(batch)}"
+            raise EvidenceError(
+                f"{section} note {index} must cite line numbers from 1 to {len(batch)}"
             )
         sources = tuple(batch[n - 1] for n in sorted(set(numbers)))
         quote = item.get("quote")
-        if (
-            not isinstance(quote, str)
-            or len(quote.strip()) < MIN_QUOTE_CHARS
-            or not any(quote in post.text for post in sources)
-        ):
-            raise ValueError(
-                f"summary note {index} has no matching quote in the cited posts"
+        if not isinstance(quote, str) or len(quote.strip()) < MIN_QUOTE_CHARS:
+            raise EvidenceError(
+                f"{section} note {index} needs a quote of at least {MIN_QUOTE_CHARS} characters"
+            )
+        if not any(quote in post.text for post in sources):
+            match = next(
+                (n for n, post in enumerate(batch, 1) if quote in post.text), None
+            )
+            detail = (
+                f"matched uncited line {match}"
+                if match
+                else "absent from all new text fields"
+            )
+            raise EvidenceError(
+                f"{section} note {index} has no matching quote in cited lines {sorted(set(numbers))}. Quote {detail}"
             )
         replaces = item.get("replaces", [])
-        if (
-            not isinstance(replaces, list)
-            or any(not isinstance(key, str) or key not in prior for key in replaces)
-            or any(
-                (
-                    prior[key].time,
-                    len(prior[key].sources[-1][0]),
-                    prior[key].sources[-1][0],
-                )
-                >= (sources[-1].timestamp, len(sources[-1].id), sources[-1].id)
-                for key in replaces
-            )
+        if not isinstance(replaces, list) or any(
+            not isinstance(key, str) or key not in prior for key in replaces
         ):
-            raise ValueError(
-                f"{section} note {index} must reference only earlier recap labels"
+            raise EvidenceError(
+                f"{section} note {index} must reference only earlier {prefix} labels"
             )
+        for key in replaces:
+            target = prior[key]
+            if isinstance(target, PriorFact):
+                if (
+                    len(replaces) != 1
+                    or not set(numbers).issubset(target.lines)
+                    or " ".join(summary.split()) == target.text
+                ):
+                    raise EvidenceError(
+                        f"facts note {index} must cite the original speaker's correction to one earlier fact"
+                    )
+            elif (target.time, len(target.sources[-1][0]), target.sources[-1][0]) >= (
+                sources[-1].timestamp,
+                len(sources[-1].id),
+                sources[-1].id,
+            ):
+                raise EvidenceError(
+                    f"recap note {index} can replace only an earlier point"
+                )
         notes.append(
             Note(
                 " ".join(summary.split()),

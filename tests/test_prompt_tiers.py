@@ -25,6 +25,7 @@ class _Memory:
         self.facts = list(facts)
         self.ltm = list(ltm)
         self.get_channel_recap = Mock(return_value=[])
+        self.compaction_status = Mock(return_value="No compaction receipts here.")
         self.profile_calls = []
 
     async def get_channel_memory(self, channel_id):
@@ -37,7 +38,7 @@ class _Memory:
         """Return the same recent slice as the database."""
         return self.ltm[-limit:] if limit else []
 
-    async def get_user_profile(self, user_id, query="", top_k=8, budget=None):
+    async def get_user_profile(self, user_id, query="", top_k=8, budget=None, is_admin=False):
         self.profile_calls.append(
             {"user_id": user_id, "query": query, "top_k": top_k, "budget": budget}
         )
@@ -70,6 +71,7 @@ def _bot(memory, control=None):
     }
     base.update(control or {})
     bot = SimpleNamespace(
+        _is_admin=lambda uid: False,
         _tool_breaker=ToolCircuitBreaker(failure_threshold=999, recovery_seconds=0),
         _failure_notices=FailureNotices(),
         _control=base,
@@ -742,7 +744,7 @@ def test_a_warm_turn_builds_its_prompt_without_waiting_for_the_embedder():
             self.embedder_calls += 1
             await asyncio.Event().wait()
 
-        async def get_user_profile(self, user_id, query="", top_k=8, budget=None):
+        async def get_user_profile(self, user_id, query="", top_k=8, budget=None, is_admin=False):
             self.searches.append(("entity", await self._embed_for_query(query)))
             return {"user_id": user_id, "facts": []}
 
@@ -785,7 +787,7 @@ class _FailingMemory(_Memory):
         super().__init__(entity={"user_id": "456"})
         self.fail = set(fail)
 
-    async def get_user_profile(self, user_id, query="", top_k=8, budget=None):
+    async def get_user_profile(self, user_id, query="", top_k=8, budget=None, is_admin=False):
         if "entity" in self.fail:
             raise RuntimeError("entity store locked")
         out = {"user_id": user_id, "facts": []}

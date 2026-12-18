@@ -1,0 +1,118 @@
+"""Read the current room's compaction status and the shared long-term archive."""
+
+from datetime import date, datetime
+from typing import Any
+
+from discord import Message
+
+from context_budget import DEFAULT_PASSIVE_FACTS
+from conversation_memory import (
+    BATCH_POSTS,
+    SUMMARY_INTERVAL_MINUTES,
+    SUMMARY_START_MINUTES,
+)
+from note_recall import note_line
+from tools import Tool
+from utils import _safe_int
+
+NOTE_PREVIEW_CHARS = 480
+
+
+class ContextStatusTool(Tool):
+    """Read compaction evidence for the room that supplies this conversation."""
+
+    def get_description(self) -> str:
+        """Tell the model which evidence the status can confirm."""
+        return (
+            "Check compaction in this room. Returns the last recorded batch, receipts, pending failure, "
+            "retry time and local recap source message IDs. Does not change memory."
+        )
+
+    async def execute(self, message: Message, **kwargs: Any) -> str:
+        """Use the same settings, channel and eligible points as the chat prompt."""
+        if not message.guild:
+            return "Direct messages are outside server compaction."
+        control = self.bot._control
+        if not control.get("long_term_memory_enabled", True):
+            return "Long-term recall is disabled here."
+        if _safe_int(control.get("memory_history_messages"), 40) <= 0:
+            return "The history limit is zero. Room recaps are off."
+        if (
+            _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
+            <= 0
+        ):
+            return "The long-term note limit is zero. Room recaps are off."
+        guild, channel = str(message.guild.id), str(message.channel.id)
+        status = self.bot.memory.compaction_status(guild, channel)
+        points = self.bot.memory.get_channel_recap(guild, channel)
+        lines = [
+            status,
+            f"Checks start {SUMMARY_START_MINUTES} minutes after startup and repeat about every {SUMMARY_INTERVAL_MINUTES} minutes. "
+            f"Busy rooms need {BATCH_POSTS} new eligible posts. Startup and the daily pass also take smaller batches.",
+            f"{len(points)} eligible recap points here. Times below refer to source posts. "
+            "The current prompt can show fewer points. Each line shows up to three source IDs.",
+        ]
+        for point in points:
+            stamp = (
+                datetime.fromisoformat(point.time)
+                .astimezone()
+                .isoformat(timespec="seconds")
+            )
+            ids = ", ".join(mid for mid, _ in point.sources[-3:])
+            lines.append(
+                f"{stamp} ({len(point.sources)} sources, latest IDs {ids}) {point.text}"
+            )
+        return "\n".join(lines)
+
+
+class SearchNotesTool(Tool):
+    """Read global notes privately available to the model through long-term recall."""
+
+    def get_description(self) -> str:
+        """Distinguish a saved summary from a chat quotation."""
+        return (
+            "Search saved global notes by a literal name or phrase. Use for older memories missing from this prompt. "
+            "These are dated summaries, not exact messages. No profile, DM or Discord history lookup. Read only."
+        )
+
+    async def execute(
+        self,
+        message: Message,
+        query: str = "",
+        before: str = "",
+        offset: int = 0,
+        **kwargs: Any,
+    ) -> str:
+        """Keep pages within the configured fact count. Exclude source channel IDs and internal metadata."""
+        control = self.bot._control
+        cap = min(
+            DEFAULT_PASSIVE_FACTS,
+            _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS),
+        )
+        if not control.get("long_term_memory_enabled", True) or cap <= 0:
+            return "Long-term note lookup is off."
+        if not isinstance(query, str) or not query.strip():
+            return "Error: supply a nonempty name or phrase in query."
+        if not isinstance(before, str) or type(offset) is not int or offset < 0:
+            return "Error: before must be a date string and offset must be a nonnegative integer."
+        if before:
+            try:
+                if date.fromisoformat(before).isoformat() != before:
+                    raise ValueError("use the calendar date with hyphens")
+            except ValueError:
+                return (
+                    "Error: before must be an existing local date in YYYY-MM-DD format."
+                )
+        hits = self.bot.memory.find_global_notes(query.strip(), before=before)
+        lines = [
+            f"Saved global notes only. {len(hits)} literal matches. Source dates refer to cited posts. "
+            "A save date alone cannot establish when something happened. A miss does not rule out an event."
+        ]
+        for hit in hits[offset : offset + cap]:
+            text = note_line(hit)
+            if len(text) > NOTE_PREVIEW_CHARS:
+                text = text[:NOTE_PREVIEW_CHARS] + " [shortened]"
+            lines.append("- " + text)
+        if offset + cap < len(hits):
+            lines.append(f"More matches with the same query and offset={offset + cap}.")
+        return "\n".join(lines)

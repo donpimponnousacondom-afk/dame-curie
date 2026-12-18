@@ -37,9 +37,12 @@ import aiohttp
 import numpy as np
 
 from context_budget import rank_shared_facts
+from note_recall import MAX_SUBJECT_NOTES, NoteQuery, rank_room_posts, rank_subject_notes
+from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
-    MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, Note, Post, Recap, Room, SourceAllowed, SummaryError,
-    batches, pending_posts, recap_input, verified_summary, verify_sources,
+    SUMMARY_BACKOFF_MINUTES, SUMMARY_INTERVAL_MINUTES,
+    MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, EvidenceError, Note, Post, PriorFact, Recap, Room, SourceAllowed, SummaryError,
+    batches, earlier_facts, pending_posts, recap_input, scheduled_batches, verified_summary, verify_sources,
 )
 
 logger = logging.getLogger(__name__)
@@ -452,6 +455,9 @@ def _blob_to_embedding(blob: bytes) -> np.ndarray:
     return np.frombuffer(blob, dtype=np.float32)
 
 
+_COSINE_BATCH_ROWS = 128
+
+
 def _stored_similarities(blobs: list, query_norm: np.ndarray, dimension: int) -> np.ndarray:
     """Cosine of each stored blob against the unit query vector, in one pass.
 
@@ -464,15 +470,17 @@ def _stored_similarities(blobs: list, query_norm: np.ndarray, dimension: int) ->
         index for index, blob in enumerate(blobs)
         if isinstance(blob, bytes) and len(blob) == dimension * 4
     ]
-    if not usable:
-        return out
-    matrix = np.frombuffer(
-        b"".join(blobs[index] for index in usable), dtype=np.float32
-    ).reshape(len(usable), dimension).astype(np.float64)
-    norms = np.linalg.norm(matrix, axis=1)
-    valid = np.isfinite(matrix).all(axis=1) & (norms > 0)
-    sims = (matrix[valid] / norms[valid, None]) @ query_norm.astype(np.float64)
-    out[np.asarray(usable)[valid]] = sims.astype(np.float32)
+    # Accumulate in float64. Divide the dot products instead of copying and normalizing the full matrix.
+    for start in range(0, len(usable), _COSINE_BATCH_ROWS):
+        indices = usable[start : start + _COSINE_BATCH_ROWS]
+        matrix = np.frombuffer(
+            b"".join(blobs[index] for index in indices), dtype=np.float32
+        ).reshape(len(indices), dimension)
+        with np.errstate(invalid="ignore"):
+            squares = np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64)
+            products = np.einsum("ij,j->i", matrix, query_norm, dtype=np.float64)
+        valid = np.isfinite(squares) & (squares > 0)
+        out[np.asarray(indices)[valid]] = products[valid] / np.sqrt(squares[valid])
     return out
 
 
@@ -1034,6 +1042,12 @@ class RAGMemoryManager:
             "message_id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
         )
         self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_last_batch ("
+            "guild_id TEXT NOT NULL, channel_id TEXT NOT NULL, completed TEXT NOT NULL, "
+            "posts INTEGER NOT NULL, facts INTEGER NOT NULL, points INTEGER NOT NULL, revised INTEGER NOT NULL, "
+            "PRIMARY KEY(guild_id, channel_id))"
+        )
+        self._db.execute(
             "CREATE TABLE IF NOT EXISTS summary_links ("
             "message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, parent_id TEXT NOT NULL, linked_at REAL NOT NULL)"
         )
@@ -1075,6 +1089,11 @@ class RAGMemoryManager:
         )
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS summary_failures (channel_id TEXT PRIMARY KEY, retry_at TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_failure_notice (channel_id TEXT PRIMARY KEY, "
+            "guild_id TEXT NOT NULL, retry_at TEXT NOT NULL, cause TEXT NOT NULL, "
+            "inputs TEXT NOT NULL, split_at INTEGER NOT NULL)"
         )
         self._db.execute(
             "CREATE TRIGGER IF NOT EXISTS clear_summary_input AFTER DELETE ON vectors "
@@ -2066,11 +2085,17 @@ class RAGMemoryManager:
         if should_embed and embedding_eligible(kind, source, content, author_id):
             self._spawn(self._embed_and_store(msg_id, content[:8000]))
 
-    async def clear_channel_memory(self, channel_id: str):
-        self._db.execute(
-            "DELETE FROM vectors WHERE kind IN ('message','bot_output') AND channel_id=?",
-            (str(channel_id),),
-        )
+    async def clear_channel_memory(self, channel_id: str) -> None:
+        """Clear the room transcript and its compaction status together."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute(
+                "DELETE FROM vectors WHERE kind IN ('message','bot_output') AND channel_id=?",
+                (str(channel_id),),
+            )
+            self._db.execute("DELETE FROM summary_last_batch WHERE channel_id=?", (str(channel_id),))
+            self._db.execute("DELETE FROM summary_failures WHERE channel_id=?", (str(channel_id),))
+            self._db.execute("DELETE FROM summary_failure_notice WHERE channel_id=?", (str(channel_id),))
 
     # ─── long-term memory ─────────────────────────────────────────
 
@@ -2101,8 +2126,20 @@ class RAGMemoryManager:
         ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def _fact_hash(self, content: str, user_id: str = "") -> str:
+        """Preserve URLs, mentions and emoji. Reuse a legacy key only for the same complete fact."""
+        prefix = f"entity:{user_id}\x00" if user_id else ""
+        old = hashlib.sha256((prefix + _strip_for_embedding(content)).encode()).hexdigest()
+        existing = self._db.execute(
+            "SELECT 1 FROM vectors WHERE kind=? AND channel_id='' AND content_hash=? AND content=?",
+            ("entity" if user_id else "ltm", old, content),
+        ).fetchone()
+        if existing:
+            return old
+        return "fact:" + hashlib.sha256((prefix + content).encode()).hexdigest()
+
     async def add_long_term_memory(self, content: str) -> str:
-        """Store one durable fact. Returns the row id, new or existing."""
+        """Store one durable fact. Return its existing ID for a repeat."""
         row_id, _created = await self.add_long_term_memory_dedup(content)
         return row_id
 
@@ -2122,10 +2159,7 @@ class RAGMemoryManager:
         content = _normalize_ltm_line(content)
         mid = uuid.uuid4().hex
         ts = _utcnow_iso()
-        import hashlib as _hashlib
-
-        norm = _strip_for_embedding(content)
-        ch = _hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        ch = self._fact_hash(content)
         existing = self._db.execute(
             "SELECT id FROM vectors WHERE kind='ltm' AND channel_id='' "
             "AND content_hash=? LIMIT 1",
@@ -2158,16 +2192,14 @@ class RAGMemoryManager:
         return mid, True
 
     async def edit_long_term_memory(self, memory_id: str, content: str) -> bool:
+        """Keep exact text identity and remove automatic attribution after a manual edit."""
         content = _normalize_ltm_line(content)
-        import hashlib as _hashlib
-
-        norm = _strip_for_embedding(content)
-        ch = _hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        ch = self._fact_hash(content)
         cursor = self._db.execute(
             "UPDATE vectors SET content=?, content_hash=?, embedding=NULL, "
             "metadata=CASE WHEN json_extract(metadata, '$.source')='auto_summary' AND content!=? "
             "THEN json_remove(metadata,'$.source','$.source_message_ids','$.source_timestamp',"
-            "'$.source_author_ids','$.source_guild_id','$.source_channel_id') ELSE metadata END "
+            "'$.source_author_ids','$.source_guild_id','$.source_channel_id','$.supersedes') ELSE metadata END "
             "WHERE id=? AND kind='ltm'",
             (content, ch, content, str(memory_id)),
         )
@@ -2237,24 +2269,6 @@ class RAGMemoryManager:
     # a DM is available in a server and vice versa; if a fact should NOT
     # travel, it belongs in shared_context with a channel/guild scope, not
     # here.
-
-    @staticmethod
-    def _entity_hash(user_id: str, content: str) -> str:
-        """Content hash for an entity fact, salted with the user id.
-
-        The unique index is (kind, channel_id, content_hash) and every entity
-        row has channel_id=''. Hashing the bare text would therefore make
-        "works night shifts" collide across *different people* - the second
-        person to say it would silently lose the fact. Folding the user id
-        into the hash keeps dedup per-person, which is what write-time dedup
-        means for this tier, without touching the shared index.
-        """
-        import hashlib as _hashlib
-
-        norm = _strip_for_embedding(str(content))
-        return _hashlib.sha256(
-            f"entity:{user_id}\x00{norm}".encode("utf-8")
-        ).hexdigest()
 
     async def observe_user(
         self,
@@ -2345,7 +2359,7 @@ class RAGMemoryManager:
         text = " ".join(str(content or "").split())[:1200]
         if not uid or not text:
             return "", False
-        digest = self._entity_hash(uid, text)
+        digest = self._fact_hash(text, uid)
         existing = self._db.execute(
             "SELECT id FROM vectors WHERE kind='entity' AND content_hash=? LIMIT 1",
             (digest,),
@@ -2437,6 +2451,7 @@ class RAGMemoryManager:
         budget: int | None = None,
         include_shared_context: bool = True,
         errors: list[str] | None = None,
+        is_admin: bool = False,
     ) -> list[dict]:
         """Facts about one person, from every guild and DM they appear in.
 
@@ -2506,12 +2521,17 @@ class RAGMemoryManager:
             )
 
         if include_shared_context:
+            now = datetime.now(timezone.utc)
+            remaining_shared = 2 * top_k
             for row in self._db.execute(
-                "SELECT id, content, importance, timestamp FROM vectors "
+                "SELECT id, content, importance, timestamp, metadata FROM vectors "
                 "WHERE kind='shared_context' AND scope IN (?, ?) "
-                "ORDER BY importance DESC, created_at DESC LIMIT ?",
-                (f"user:{uid}", f"dm:{uid}", top_k * 2),
-            ).fetchall():
+                "ORDER BY importance DESC, created_at DESC",
+                (f"user:{uid}", f"dm:{uid}"),
+            ):
+                meta = json.loads(row["metadata"] or "{}")
+                if not self._shared_visible(row["id"], meta, uid, is_admin, now):
+                    continue
                 picked.setdefault(
                     str(row["id"]),
                     {
@@ -2523,6 +2543,9 @@ class RAGMemoryManager:
                         "origin": "shared_context",
                     },
                 )
+                remaining_shared -= 1
+                if not remaining_shared:
+                    break
 
         results = sorted(
             picked.values(),
@@ -2610,13 +2633,13 @@ class RAGMemoryManager:
         ]
 
     async def get_user_profile(
-        self, user_id: str, query: str = "", top_k: int = 8, budget: int | None = None
+        self, user_id: str, query: str = "", top_k: int = 8, budget: int | None = None, is_admin: bool = False,
     ) -> dict:
-        """Identity + facts in one call - what the prompt tier renders."""
+        """Return the identity and facts for the current speaker."""
         entity = self.get_user_entity(user_id) or {"user_id": str(user_id)}
         errors: list[str] = []
         entity["facts"] = await self.get_entity_facts(
-            user_id, query=query, top_k=top_k, budget=budget, errors=errors
+            user_id, query=query, top_k=top_k, budget=budget, errors=errors, is_admin=is_admin,
         )
         entity["recall_errors"] = errors
         return entity
@@ -2651,30 +2674,47 @@ class RAGMemoryManager:
 
     # ─── shared context ───────────────────────────────────────────
 
+    @staticmethod
+    def _shared_hash(content: str, scope: str, meta: dict) -> str:
+        """A person's note cannot replace an identical statement in another scope."""
+        identity = (
+            scope, meta.get("source_user_id", ""), meta.get("source_kind", ""),
+            meta.get("visibility", "shared"), content,
+        )
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
     async def add_shared_context(self, entry: dict) -> str:
-        cid = str(entry.get("id") or uuid.uuid4().hex)
+        """Reuse only an exact match. Keep IDs and feedback when the same speaker repeats a fact."""
         content = str(entry.get("content") or "")[:1200]
         scope = str(entry.get("scope") or "global")
         importance = int(entry.get("importance") or 5)
         ts = str(entry.get("timestamp") or _utcnow_iso())
-        metadata = json.dumps(
-            {
-                k: v
-                for k, v in entry.items()
-                if k not in ("id", "content", "scope", "importance", "timestamp")
-            }
+        meta = {k: v for k, v in entry.items() if k not in ("id", "content", "scope", "importance", "timestamp")}
+        key = self._shared_hash(content, scope, meta)
+        legacy = hashlib.sha256(_strip_for_embedding(content).encode()).hexdigest()
+        rows = self._db.execute(
+            "SELECT id, metadata, embedding IS NULL FROM vectors "
+            "WHERE kind='shared_context' AND channel_id='' AND content_hash IN (?,?) AND content=? AND scope=? "
+            "ORDER BY content_hash=? DESC",
+            (key, legacy, content, scope, key),
         )
-        import hashlib as _hashlib
-
-        norm = _strip_for_embedding(content)
-        ch = _hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        for cid, raw, missing in rows:
+            if self._shared_hash(content, scope, json.loads(raw or "{}")) == key:
+                self._db.execute(
+                    "UPDATE vectors SET content_hash=?, metadata=?, importance=?, timestamp=?, created_at=? WHERE id=?",
+                    (key, json.dumps(meta), importance, ts, time.time(), cid),
+                )
+                if missing:
+                    self._spawn(self._embed_and_store(cid, content))
+                return cid
+        cid = str(entry.get("id") or uuid.uuid4().hex)
         self._db.execute(
-            "INSERT OR REPLACE INTO vectors (id, kind, channel_id, guild_id, author, "
+            "INSERT INTO vectors (id, kind, channel_id, guild_id, author, "
             "author_id, source, content, content_hash, embedding, metadata, scope, "
             "importance, parent_id, chunk_index, downvotes, timestamp, created_at) "
             "VALUES (?, 'shared_context', '', '', '', '', 'user', ?, ?, NULL, ?, ?, ?, "
             "'', 0, 0, ?, ?)",
-            (cid, content, ch, metadata, scope, importance, ts, time.time()),
+            (cid, content, key, json.dumps(meta), scope, importance, ts, time.time()),
         )
         self._spawn(self._embed_and_store(cid, content))
         return cid
@@ -2712,54 +2752,32 @@ class RAGMemoryManager:
             return True
 
     async def update_shared_context(self, context_id: str, updates: dict) -> bool:
-        sets = []
-        params = []
-        for key in ("content", "scope", "importance"):
-            if key in updates:
-                sets.append(f"{key}=?")
-                params.append(updates[key])
-        # Metadata-only updates (visibility/tags/expires_at) live in the
-        # metadata JSON column, not a dedicated column. Callers (bot.py
-        # "!context private/global", api, context_cleanup) pass them as
-        # top-level keys; previously they were silently ignored and
-        # update_shared_context returned False for a visibility-only edit,
-        # making the bot report "Context fact not found." for an existing
-        # fact. Merge them into the existing metadata payload.
-        for meta_key in ("visibility", "tags", "expires_at"):
-            if meta_key in updates:
-                row = self._db.execute(
-                    "SELECT metadata FROM vectors WHERE id=? AND kind='shared_context'",
-                    (str(context_id),),
-                ).fetchone()
-                if row is None:
-                    return False
-                try:
-                    meta = json.loads(row["metadata"] or "{}")
-                except Exception:
-                    meta = {}
-                meta[meta_key] = updates[meta_key]
-                sets.append("metadata=?")
-                params.append(json.dumps(meta))
-        if not sets:
+        """Apply all changes to one snapshot and keep its identity in sync."""
+        metadata_fields = {"visibility", "tags", "expires_at"}
+        if not (metadata_fields | {"content", "scope", "importance"}).intersection(updates):
             return False
-        # Only force a re-embed when content actually changed. Nulling the
-        # embedding on a scope/visibility-only edit would silently drop the
-        # entry from rag_search (which filters embedding IS NOT NULL) without
-        # any re-embed to restore it - the fact vanishes from retrieval.
-        if "content" in updates:
-            sets.append("embedding=NULL")  # force re-embed if content changed
-        params.append(str(context_id))
-        cursor = self._db.execute(
-            f"UPDATE vectors SET {', '.join(sets)} WHERE id=? AND kind='shared_context'",
-            params,
+        previous = self._db.execute(
+            "SELECT content, scope, importance, metadata FROM vectors WHERE id=? AND kind='shared_context'",
+            (str(context_id),),
+        ).fetchone()
+        if previous is None:
+            return False
+        meta = json.loads(previous["metadata"] or "{}")
+        meta.update({k: updates[k] for k in metadata_fields.intersection(updates)})
+        content = updates.get("content", previous["content"])
+        scope = updates.get("scope", previous["scope"])
+        if content != previous["content"]:
+            meta.pop("source_message_id", None)
+            meta.pop("source_timestamp", None)
+        self._db.execute(
+            "UPDATE vectors SET content=?, scope=?, importance=?, metadata=?, content_hash=?, "
+            "embedding=CASE WHEN content=? THEN embedding ELSE NULL END WHERE id=? AND kind='shared_context'",
+            (content, scope, updates.get("importance", previous["importance"]), json.dumps(meta),
+             self._shared_hash(content, scope, meta), content, str(context_id)),
         )
-        if cursor.rowcount > 0:
-            if "content" in updates:
-                self._spawn(
-                    self._embed_and_store(str(context_id), str(updates["content"]))
-                )
-            return True
-        return False
+        if content != previous["content"]:
+            self._spawn(self._embed_and_store(str(context_id), content))
+        return True
 
     async def list_shared_context(self, limit: int = 200) -> list[dict]:
         rows = self._db.execute(
@@ -2783,6 +2801,29 @@ class RAGMemoryManager:
                 logger.debug("Bad metadata JSON on row %s: %s", row["id"], e)
             result.append(entry)
         return result
+
+    @staticmethod
+    def _shared_visible(note_id: str, meta: dict, user_id: str, is_admin: bool, now: datetime) -> bool:
+        """Apply the note's existing visibility and expiry to both recall paths."""
+        if not isinstance(meta, dict):
+            raise ValueError(f"shared fact {note_id} metadata must be an object")
+        vis = str(meta.get("visibility") or "shared").strip().lower()
+        if vis == "admin_only" and not is_admin:
+            return False
+        if vis == "private":
+            source_uid = str(meta.get("source_user_id") or "")
+            if not is_admin and source_uid and source_uid != str(user_id):
+                return False
+        expires = str(meta.get("expires_at") or "").strip()
+        if not expires:
+            return True
+        try:
+            exp = datetime.fromisoformat(expires)
+        except ValueError as exc:
+            raise ValueError(f"shared fact {note_id} expiry: {exc}") from exc
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        return exp >= now
 
     async def get_relevant_shared_context(
         self,
@@ -2848,26 +2889,7 @@ class RAGMemoryManager:
             ]
 
         now = datetime.now(timezone.utc)
-        filtered = []
-        for entry in result:
-            vis = str(entry.get("visibility") or "shared").strip().lower()
-            if vis == "admin_only" and not is_admin:
-                continue
-            if vis == "private":
-                source_uid = str(entry.get("source_user_id") or "")
-                if not is_admin and source_uid and source_uid != str(user_id):
-                    continue
-            expires = str(entry.get("expires_at") or "").strip()
-            if expires:
-                try:
-                    exp = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-                    if exp.tzinfo is None:
-                        exp = exp.replace(tzinfo=timezone.utc)
-                    if exp < now:
-                        continue
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"shared fact {entry['id']} expiry: {exc}") from exc
-            filtered.append(entry)
+        filtered = [entry for entry in result if self._shared_visible(entry["id"], entry, user_id, is_admin, now)]
         if query is not None:
             filtered = rank_shared_facts(filtered, query, references or set())
         result = filtered[:max_items]
@@ -2967,6 +2989,36 @@ class RAGMemoryManager:
             (message_id, channel_id, parent_id, time.time()),
         )
 
+    def compaction_status(self, guild: str, channel: str) -> str:
+        """Report committed work for this room even when its recap is outside the current prompt."""
+        covered, completed, posts, facts, points, revised, retry, cause, split_at = self._db.execute(
+            "SELECT c.n, b.completed, b.posts, b.facts, b.points, b.revised, f.retry_at, n.cause, n.split_at "
+            "FROM (SELECT count(*) AS n FROM summary_inputs s JOIN vectors v ON v.id=s.message_id "
+            "WHERE v.guild_id=? AND v.channel_id=? AND v.kind IN ('message','bot_output')) c "
+            "LEFT JOIN summary_last_batch b ON b.guild_id=? AND b.channel_id=? "
+            "LEFT JOIN summary_failure_notice n ON n.guild_id=? AND n.channel_id=? "
+            "LEFT JOIN summary_failures f ON f.channel_id=? AND (f.retry_at=n.retry_at OR EXISTS "
+            "(SELECT 1 FROM vectors WHERE guild_id=? AND channel_id=f.channel_id AND kind IN ('message','bot_output')))",
+            (guild, channel, guild, channel, guild, channel, channel, guild),
+        ).fetchone()
+        text = f"Compaction here has receipts for {covered} retained posts."
+        if completed:
+            stamp = datetime.fromisoformat(completed).astimezone().isoformat(timespec="seconds")
+            text += f" Last committed batch at {stamp} processed {posts} posts, added {facts} global facts and wrote {points} recap points."
+            if revised:
+                text += f" It superseded {revised} earlier automatic facts."
+        elif covered:
+            text += " Earlier batches have no recorded run time."
+        if retry:
+            when = datetime.fromisoformat(retry).astimezone().isoformat(timespec="seconds")
+            text += f" A batch failed. Retry eligible from {when}."
+            if split_at:
+                text += f" Recheck rejected sources in groups of up to {split_at}."
+            text += f" Diagnostic data only: {cause}" if cause else " The cause was not recorded."
+        elif cause:
+            text += f" {cause}"
+        return text
+
     def get_channel_recap(self, guild: str, channel: str) -> list[Recap]:
         """Read the rolling transcript for this room, in time order and with current eligibility."""
         if not guild or not channel:
@@ -2998,12 +3050,15 @@ class RAGMemoryManager:
                 last_full = self._db.execute("SELECT last_full FROM summary_window WHERE id=1").fetchone()[0]
                 cutoff = max((start - timedelta(hours=MAX_SUMMARY_HOURS)).isoformat(), min(last_full, cutoff))
             rooms = self._db.execute(
-                "SELECT DISTINCT guild_id, v.channel_id, f.retry_at FROM vectors v "
+                "SELECT DISTINCT v.guild_id, v.channel_id, f.retry_at, n.inputs, n.split_at FROM vectors v "
                 "LEFT JOIN summary_failures f ON v.channel_id=f.channel_id "
+                "LEFT JOIN summary_failure_notice n ON n.channel_id=f.channel_id AND n.retry_at=f.retry_at AND n.guild_id=v.guild_id "
                 "WHERE kind IN ('message','bot_output') AND timestamp>? "
-                "AND guild_id!='' AND v.channel_id!='' AND v.channel_id NOT LIKE 'tg:%' "
-                "ORDER BY guild_id, v.channel_id",
-                (cutoff,),
+                "AND v.guild_id!='' AND v.channel_id!='' AND v.channel_id NOT LIKE 'tg:%' "
+                "UNION SELECT n.guild_id, n.channel_id, f.retry_at, n.inputs, n.split_at "
+                "FROM summary_failure_notice n JOIN summary_failures f USING(channel_id,retry_at) "
+                "WHERE ? ORDER BY 1, 2",
+                (cutoff, on_error is not None),
             ).fetchall()
             added = 0
             failed = False
@@ -3014,16 +3069,17 @@ class RAGMemoryManager:
                 if on_error is not None and room.retry_at and room.retry_at > start.isoformat():
                     failed = True
                     continue
+                batch = []
                 try:
                     if room.remaining is None:
                         pending = pending_posts(self._db, guild, channel, cutoff, self._summary_input_allowed)
                         if not room.retry_at and len(pending) < min_posts:
                             continue
-                        room.remaining = batches(pending)
+                        room.remaining = scheduled_batches(pending, room) if on_error else batches(pending)
                     item = next(room.remaining, None)
                     if item is None:
                         if room.retry_at:
-                            self._db.execute("DELETE FROM summary_failures WHERE channel_id=?", (channel,))
+                            self._finish_summary_retry(room, manual=on_error is None)
                         continue
                     if self._ltm_summarizer_fn is None:
                         raise RuntimeError("no conversation summarizer is configured")
@@ -3035,11 +3091,12 @@ class RAGMemoryManager:
                         if (point.time, len(point.sources[-1][0]), point.sources[-1][0])
                         < (first.timestamp, len(first.id), first.id)
                     ]
+                    targets = earlier_facts(self._db, guild, channel, batch, self._summary_input_allowed)
                     response = await self._ltm_summarizer_fn(
-                        recap_input(transcript, earlier), max_facts=max_facts
+                        recap_input(transcript, earlier, targets), max_facts=max_facts
                     )
-                    notes, recap = verified_summary(response, batch, max_facts, earlier)
-                    saved = self._commit_summary(guild, channel, batch, notes, recap, earlier)
+                    notes, recap = verified_summary(response, batch, max_facts, earlier, targets)
+                    saved = self._commit_summary(guild, channel, batch, notes, recap, earlier, targets)
                     for mid, content in saved:
                         self._spawn(self._embed_and_store(mid, content))
                     added += len(saved)
@@ -3056,17 +3113,49 @@ class RAGMemoryManager:
                     error.__cause__ = exc
                     on_error(error)
                     failed = True
-                    self._db.execute(
-                        "INSERT OR REPLACE INTO summary_failures VALUES (?,?)",
-                        (channel, (_utcnow() + timedelta(hours=1)).isoformat()),
-                    )
+                    rejected = {post.id: post.digest for post in batch}
+                    split_at = (len(batch) + 1) // 2 if isinstance(exc, EvidenceError) else 0
+                    # A smaller batch gets the next check. Avoid repeating an identical failed request every tick.
+                    delay = SUMMARY_INTERVAL_MINUTES if 0 < split_at < len(batch) else SUMMARY_BACKOFF_MINUTES
+                    retry = (_utcnow() + timedelta(minutes=delay)).isoformat()
+                    with self._db:
+                        self._db.execute("BEGIN IMMEDIATE")
+                        self._db.execute("INSERT OR REPLACE INTO summary_failures VALUES (?,?)", (channel, retry))
+                        self._db.execute(
+                            "INSERT OR REPLACE INTO summary_failure_notice VALUES (?,?,?,?,?,?)",
+                            (channel, guild, retry, bounded_notice(describe_failure(exc)), json.dumps(rejected), split_at),
+                        )
             if on_error is not None and min_posts == 1 and not failed:
                 self._db.execute("UPDATE summary_window SET last_full=? WHERE id=1", (start.isoformat(),))
             return added
 
+    def _finish_summary_retry(self, room: Room, *, manual: bool) -> None:
+        """A shorter manual window cannot acknowledge a gap. Report original versions lost before a retry."""
+        inputs = json.loads(room.failed_inputs or "{}")
+        covered = sum(
+            self._db.execute(
+                "SELECT 1 FROM summary_inputs WHERE message_id=? AND digest=?", (mid, digest)
+            ).fetchone() is not None
+            for mid, digest in inputs.items()
+        )
+        if manual and (not inputs or covered < len(inputs)):
+            return
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if covered < len(inputs):
+                gap = (f"Compaction gap: {len(inputs) - covered} original post versions changed, expired "
+                       "or became unavailable before retry. They have no matching receipt.")
+                self._db.execute(
+                    "UPDATE summary_failure_notice SET retry_at='', inputs='{}', split_at=0, cause=? "
+                    "WHERE channel_id=? AND retry_at=?", (gap, room.channel, room.retry_at),
+                )
+            else:
+                self._db.execute("DELETE FROM summary_failure_notice WHERE channel_id=?", (room.channel,))
+            self._db.execute("DELETE FROM summary_failures WHERE channel_id=?", (room.channel,))
+
     def _commit_summary(
         self, guild: str, channel: str, batch: list[Post],
-        notes: list[Note], recap: list[Note], earlier: list[Recap],
+        notes: list[Note], recap: list[Note], earlier: list[Recap], targets: list[PriorFact],
     ) -> list[tuple[str, str]]:
         """Verify the source snapshot and commit its notes and receipts together."""
         saved = []
@@ -3076,6 +3165,11 @@ class RAGMemoryManager:
             current = self.get_channel_recap(guild, channel)
             if any(point not in current for point in earlier):
                 raise ValueError(f"the earlier recap of channel {channel} changed during summarization")
+            revised = sum(len(note.replaces) for note in notes)
+            if targets:
+                available = earlier_facts(self._db, guild, channel, batch, self._summary_input_allowed)
+                if any(target not in available for target in targets):
+                    raise ValueError(f"an earlier fact in channel {channel} changed during summarization")
             dependencies = {item.id: item.sources for item in earlier}
             for point in recap:
                 # An abbreviated correction can inherit the subject of an older point.
@@ -3104,8 +3198,16 @@ class RAGMemoryManager:
                     (guild, channel, MAX_RECAP_POINTS),
                 )
             for note in notes:
-                content_hash = hashlib.sha256(_strip_for_embedding(note.summary).encode()).hexdigest()
+                content_hash = self._fact_hash(note.summary)
                 mid = uuid.uuid4().hex
+                for previous in note.replaces:
+                    changed = self._db.execute(
+                        "UPDATE vectors SET kind='ltm_revision', content_hash='revision:'||id "
+                        "WHERE id=? AND kind='ltm' AND json_extract(metadata,'$.source')='auto_summary'",
+                        (previous,),
+                    )
+                    if changed.rowcount != 1:
+                        raise EvidenceError("a correction targets the same automatic fact twice")
                 metadata = json.dumps({
                     "source": "auto_summary",
                     "source_guild_id": guild,
@@ -3113,6 +3215,7 @@ class RAGMemoryManager:
                     "source_message_ids": [post.id for post in note.sources],
                     "source_author_ids": [post.author_id for post in note.sources],
                     "source_timestamp": note.sources[-1].timestamp,
+                    "supersedes": note.replaces,
                 })
                 cursor = self._db.execute(
                     "INSERT INTO vectors (id,kind,author,author_id,content,content_hash,"
@@ -3121,6 +3224,8 @@ class RAGMemoryManager:
                     "ON CONFLICT(kind,channel_id,content_hash) WHERE content_hash!='' DO NOTHING",
                     (mid, note.summary, content_hash, metadata, _utcnow_iso(), time.time()),
                 )
+                if not cursor.rowcount and note.replaces:
+                    raise EvidenceError("a correction conflicts with another stored fact")
                 if cursor.rowcount:
                     saved.append((mid, note.summary))
                     self._db.executemany(
@@ -3131,6 +3236,11 @@ class RAGMemoryManager:
                 "INSERT INTO summary_inputs (message_id, digest) VALUES (?,?) "
                 "ON CONFLICT(message_id) DO UPDATE SET digest=excluded.digest",
                 [(post.id, post.digest) for post in batch],
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO summary_last_batch (guild_id,channel_id,completed,posts,facts,points,revised) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (guild, channel, _utcnow_iso(), len(batch), len(saved), len(recap), revised),
             )
         return saved
 
@@ -3387,6 +3497,63 @@ class RAGMemoryManager:
 
     # ─── RAG search (new) ─────────────────────────────────────────
 
+    def _without_negative_matches(
+        self, candidates: list[dict], rows: list[sqlite3.Row] | None = None,
+    ) -> list[dict]:
+        """Apply the same negative examples to semantic matches and direct note lookups."""
+        negatives = [
+            validate_embedding(_blob_to_embedding(blob), self.embed_dim)
+            for (blob,) in self._db.execute(
+                "SELECT embedding FROM vectors WHERE kind='negative' AND embedding IS NOT NULL AND embedding_backend=?",
+                (self.embedding_backend,),
+            )
+            if embedding_blob_valid(blob, self.embed_dim)
+        ]
+        if not negatives:
+            return candidates
+        stack = np.stack(negatives)
+        if rows is None:
+            ids = json.dumps([hit["id"] for hit in candidates])
+            rows = self._db.execute(
+                "SELECT id, CASE WHEN embedding_backend=? THEN embedding END AS embedding "
+                "FROM vectors WHERE id IN (SELECT value FROM json_each(?))",
+                (self.embedding_backend, ids),
+            ).fetchall()
+        embeddings = {row["id"]: row["embedding"] for row in rows}
+        accepted = []
+        for candidate in candidates:
+            blob = embeddings[candidate["id"]]
+            if not embedding_blob_valid(blob, self.embed_dim):
+                continue
+            vector = validate_embedding(_blob_to_embedding(blob), self.embed_dim)
+            if float(np.max(stack @ vector)) < NEGATIVE_SIMILARITY:
+                accepted.append(candidate)
+        return accepted
+
+    def find_global_notes(self, query: str, *, before: str = "") -> list[dict]:
+        """Find active global notes containing a phrase. Compare local source dates when known."""
+        rows = self._db.execute(
+            "SELECT id, content, timestamp, metadata, downvotes FROM vectors "
+            "WHERE kind='ltm' AND scope='global' AND channel_id='' AND guild_id='' "
+            "ORDER BY created_at DESC, rowid DESC",
+        )
+        cutoff = datetime.strptime(before, "%Y-%m-%d").date() if before else None
+        phrase = query.casefold()
+        matches = []
+        for row in rows:
+            if phrase not in row["content"].casefold():
+                continue
+            source = json.loads(row["metadata"] or "{}").get("source_timestamp")
+            stamp = source or row["timestamp"]
+            if cutoff and (not stamp or datetime.fromisoformat(stamp).astimezone().date() >= cutoff):
+                continue
+            matches.append({
+                "id": row["id"], "content": row["content"], "timestamp": row["timestamp"],
+                "source_timestamp": source, "downvotes": row["downvotes"],
+            })
+        matches.sort(key=lambda hit: hit["downvotes"])
+        return self._without_negative_matches(matches)
+
     async def rag_search(
         self,
         query: str,
@@ -3403,6 +3570,7 @@ class RAGMemoryManager:
         over_fetch: int = 3,
         exact_guild: bool = False,
         exclude_ids: set[str] | None = None,
+        note_query: NoteQuery | None = None,
     ) -> list[dict]:
         """Semantic search across the vector store.
 
@@ -3434,6 +3602,7 @@ class RAGMemoryManager:
                         DM row never enters a server search. Needs guild_id
                         and channel_id.
             exclude_ids: omit messages already in this turn before ranking.
+            note_query: use current wording for up to two named facts or same-room posts.
 
         Returns list of dicts with: id, kind, content, author, channel_id,
             guild_id, timestamp, similarity, score (recency-decayed),
@@ -3517,6 +3686,20 @@ class RAGMemoryManager:
 
         # ─── score ───────────────────────────────────────────────────
         results = []
+        direct_ids = []
+        anchors = {}
+        if note_query and kinds == ["ltm"] and guild_id:
+            people = self._db.execute(
+                "SELECT DISTINCT author_id,author FROM vectors WHERE guild_id=? "
+                "AND kind IN ('message','bot_output') AND author_id!=''",
+                (str(guild_id),),
+            )
+            direct_ids = rank_subject_notes(rows, [dict(row) for row in people], note_query, guild_id)
+        elif note_query and kinds == ["message", "bot_output"] and channel_id:
+            anchors = rank_room_posts(rows, channel_id, exclude_ids or set(), note_query.text)
+            direct_ids = list(anchors)
+        direct_set = set(direct_ids)
+        direct_hits = {}
         query_norm = validate_embedding(query_vec, self.embed_dim)
         # One matrix product for all rows. The old per-row validate_embedding
         # call iterated 1024 values in Python per row and blocked the event
@@ -3531,7 +3714,8 @@ class RAGMemoryManager:
                 continue  # NaN marks a missing, malformed or zero vector
             try:
                 sim = float(raw_sim)
-                if sim < min_similarity:
+                semantic = sim >= min_similarity
+                if not semantic and row["id"] not in direct_set:
                     continue
                 # Downvoted rows are pulled in scoring but pulled down.
                 if row["downvotes"]:
@@ -3568,7 +3752,10 @@ class RAGMemoryManager:
                         f"memory row {row['id']} has unreadable metadata ({type(e).__name__}: {e}); "
                         "the row is used without it"
                     )
-                results.append(entry)
+                if row["id"] in direct_set and not (entry.get("is_tool") or entry.get("tool_name")):
+                    direct_hits[row["id"]] = entry
+                if semantic:
+                    results.append(entry)
             except Exception as e:
                 # One unusable row must not kill the whole search result set.
                 _report_search_error(
@@ -3580,60 +3767,22 @@ class RAGMemoryManager:
         # similar memories beat older more-similar ones.
         results.sort(key=lambda x: x["score"], reverse=True)
 
-        # Over-fetch up to top_k * over_fetch so we have candidates to
-        # filter through the next step.
+        # Text matches use the same visibility, embedding validation and feedback as the semantic candidates.
         candidates = results[: top_k * over_fetch]
-
-        # ─── exclude negatives ───────────────────────────────────────
-        # Compare each candidate's embedding against everything in
-        # kind='negative'. If cosine ≥ NEGATIVE_SIMILARITY, drop the candidate.
-        # Negatives are rare so this is cheap.
+        ranked_ids = {row["id"] for row in candidates}
+        candidates.extend(hit for mid, hit in direct_hits.items() if mid not in ranked_ids)
         if exclude_negatives:
-            try:
-                neg_rows = self._db.execute(
-                    "SELECT embedding FROM vectors WHERE kind='negative' "
-                    "AND embedding IS NOT NULL AND embedding_backend=?",
-                    (self.embedding_backend,),
-                ).fetchall()
-                if neg_rows:
-                    neg_vecs = []
-                    for nr in neg_rows:
-                        nb = nr["embedding"]
-                        if not nb:
-                            continue
-                        if embedding_blob_valid(nb, self.embed_dim):
-                            nv = _blob_to_embedding(nb)
-                            nv_norm = validate_embedding(nv, self.embed_dim)
-                            neg_vecs.append(nv_norm)
-                    if neg_vecs:
-                        neg_stack = np.stack(neg_vecs)
-                        filtered = []
-                        for c in candidates:
-                            blob = None
-                            for r in rows:
-                                if r["id"] == c["id"]:
-                                    blob = r["embedding"]
-                                    break
-                            if not blob:
-                                filtered.append(c)
-                                continue
-                            cv = _blob_to_embedding(blob)
-                            cv_norm = validate_embedding(cv, self.embed_dim)
-                            # max cosine with any negative
-                            max_neg_sim = float(np.max(neg_stack @ cv_norm))
-                            if max_neg_sim >= NEGATIVE_SIMILARITY:
-                                continue  # too similar to a known bad rec
-                            filtered.append(c)
-                        candidates = filtered
-            except Exception as e:
-                _report_search_error(
-                    f"the filter for downvoted memories failed ({type(e).__name__}: {e}); "
-                    "downvoted memories can appear in this prompt"
-                )
-
-        # ─── done ────────────────────────────────────────────────────
-        candidates.sort(key=lambda x: x.get("score", 0.0), reverse=True)
-        return candidates[:top_k]  # type: ignore[index]  # always len > 0 here
+            candidates = self._without_negative_matches(candidates, rows)
+        if not direct_hits:
+            return candidates[:top_k]
+        available = {hit["id"] for hit in candidates}
+        direct = [mid for mid in direct_ids if mid in available and mid in direct_hits][:MAX_SUBJECT_NOTES]
+        selected = [
+            {**direct_hits[mid], **({"topic_anchor": anchors[mid]} if anchors else {"subject_match": True})}
+            for mid in direct
+        ]
+        selected.extend(hit for hit in candidates if hit["id"] in ranked_ids and hit["id"] not in direct)
+        return selected[:top_k]
 
     # No caller (1 November 2026). Since #44, bot messages (hers and other
     # bots') have vectors again. New tool records have none; an older one

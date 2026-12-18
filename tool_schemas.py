@@ -53,7 +53,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 # parameter schemas only - descriptions are attached from tool.get_description()
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "send_message", "post_update", "react", "search_messages", "lookup_user", "web_search",
+        "send_message", "post_update", "react", "search_messages", "context_status", "search_notes", "lookup_user", "web_search",
         "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
@@ -211,6 +211,15 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             ),
         },
         ["action"],
+    ),
+    "context_status": _obj({}),
+    "search_notes": _obj(
+        {
+            "query": _str("Name or literal phrase from a saved note. Case insensitive."),
+            "before": _str("Optional exclusive local date YYYY-MM-DD. Uses the last cited post or the save date."),
+            "offset": _int("Optional offset for the next page of the same search. Default 0."),
+        },
+        ["query"],
     ),
     "search_messages": _obj(
         {
@@ -677,6 +686,8 @@ RESULT_TOOL_NAMES: frozenset[str] = frozenset(
         "image_generator",
         "lookup_user",
         "manage_plugin",
+        "context_status",
+        "search_notes",
         "search_messages",
         "create_invite",
         "join_server",
@@ -1248,6 +1259,7 @@ def normalize_native_tool_calls(
 TOOL_TAIL_MAX_MESSAGES = 42
 TOOL_TAIL_MAX_CHARS = 96_000
 TOOL_TAIL_NEWEST_GROUP_CHARS = 24_000
+TOOL_TAIL_NEWEST_MIN_CHARS = 16_000
 TOOL_RESULT_COMPACT_CHARS = 8_000
 _HISTORY_MARKER_RE = re.compile(
     r"\n… \[(\d+) chars truncated from (?:earlier tool result|tool result|tool history)\]$"
@@ -1348,23 +1360,29 @@ def _fit_tool_group(group: list[dict], limit: int) -> None:
                 calls, max_args_chars=max(160, 4_000 // len(calls))
             )
     fixed = sum(message_chars(msg) for msg in group)
-    contents = [msg for msg in group if isinstance(msg.get("content"), str)]
-    fixed -= sum(len(msg["content"]) for msg in contents)
+    contents = []
+    for msg in group:
+        content = msg.get("content")
+        if isinstance(content, str):
+            # The next fit needs the header to recognise the synthetic result.
+            header = _results_header(content) if msg.get("role") == "user" else ""
+            contents.append((msg, header, content[len(header):]))
+    fixed -= sum(len(body) for _, _, body in contents)
     if fixed > limit:
-        raise ValueError("Tool-call IDs, names, or arguments exceed history budget")
+        raise ValueError("Tool-call IDs, names, arguments or result headers exceed the remaining history budget")
     available = limit - fixed
-    if sum(len(msg["content"]) for msg in contents) <= available:
+    if sum(len(body) for _, _, body in contents) <= available:
         return
-    low, high = 0, max(len(msg["content"]) for msg in contents)
+    low, high = 0, max(len(body) for _, _, body in contents)
     while low < high:
         mid = (low + high + 1) // 2
-        if sum(min(len(msg["content"]), mid) for msg in contents) <= available:
+        if sum(min(len(body), mid) for _, _, body in contents) <= available:
             low = mid
         else:
             high = mid - 1
-    for msg in contents:
+    for msg, header, body in contents:
         label = "tool result" if msg.get("role") == "tool" else "tool history"
-        msg["content"] = _truncate_history_text(msg["content"], low, label)
+        msg["content"] = header + _truncate_history_text(body, low, label)
 
 
 _DROPPED_ROUNDS_RE = re.compile(
@@ -1403,6 +1421,7 @@ def _take_dropped_marker(group: list[dict]) -> tuple[int, list[str], bool]:
 
 
 def _round_tool_names(group: list[dict]) -> list[str]:
+    """Keep the omission notice parseable when a tool name contains punctuation."""
     calls = group[0].get("tool_calls") or [] if group else []
     names = [
         re.sub(r"[^A-Za-z0-9_.-]", "_", str((call.get("function") or {}).get("name") or "tool"))[:40]
@@ -1411,15 +1430,28 @@ def _round_tool_names(group: list[dict]) -> list[str]:
     return names or ["text tool round"]
 
 
+def _dropped_marker(rounds: int, names: list[str], others: bool) -> str:
+    """Measure the exact notice again after each eviction because both the count and names can grow."""
+    if not rounds:
+        return ""
+    unique = list(dict.fromkeys(names))
+    # Names past the first 8 are not kept, so no count of them is claimed.
+    listed = unique[:8] + (["and others"] if others or len(unique) > 8 else [])
+    return (
+        f"[Earlier in this turn {rounds} tool round(s) were dropped from context: "
+        f"{', '.join(listed)}. Their results are no longer visible.]\n"
+    )
+
+
 def trim_tool_tail(
     tail: list[dict],
     *,
     max_messages: int = TOOL_TAIL_MAX_MESSAGES,
     max_chars: int = TOOL_TAIL_MAX_CHARS,
 ) -> list[dict]:
-    """Compact before evicting; retain only complete groups under both caps.
+    """Compact before evicting. Retain only complete groups under both caps.
 
-    The newest whole batch receives at most 24k of the total 36k chars.
+    The newest whole batch receives at most 24k of the total 96k chars.
     Batches with more messages than the count cap or immutable overhead beyond
     the char cap must be rejected by the caller before executing their tools.
     """
@@ -1438,24 +1470,24 @@ def trim_tool_tail(
         raise ValueError("Newest tool-call batch exceeds history message cap")
     _compact_old_tool_results(groups)
     group_limit = min(TOOL_TAIL_NEWEST_GROUP_CHARS, max_chars)
-    _fit_tool_group(groups[-1], group_limit)
-    for group in groups[:-1]:
+    for group in groups:
         _fit_tool_group(group, group_limit)
-    used = sum(message_chars(msg) for group in groups for msg in group)
-    while len(groups) > 1 and used > max_chars:
-        room = max_chars - sum(
-            message_chars(msg) for group in groups[:-1] for msg in group
-        )
-        if room >= min(16_000, group_limit):
+    newest = sum(message_chars(msg) for msg in groups[-1])
+    older = sum(message_chars(msg) for group in groups[:-1] for msg in group)
+    while True:
+        marker = _dropped_marker(marker_rounds + dropped_groups, marker_names, marker_others)
+        room = max_chars - older - len(marker)
+        if room >= newest:
+            break
+        if len(groups) == 1 or room >= TOOL_TAIL_NEWEST_MIN_CHARS:
             _fit_tool_group(groups[-1], room)
-            used = sum(message_chars(msg) for group in groups for msg in group)
-            if used <= max_chars:
-                break
+            break
         dropped = groups.pop(0)
         dropped_groups += 1
-        dropped_chars += sum(message_chars(msg) for msg in dropped)
+        size = sum(message_chars(msg) for msg in dropped)
+        dropped_chars += size
+        older -= size
         marker_names += _round_tool_names(dropped)
-        used -= sum(message_chars(msg) for msg in dropped)
     if dropped_groups:
         logger.info(
             "Tool history dropped %d older round(s), %d chars, to fit %d messages and %d chars",
@@ -1469,17 +1501,8 @@ def trim_tool_tail(
             "has no text tool result to carry the dropped-rounds marker"
         )
     if target is not None:
-        names = list(dict.fromkeys(marker_names))
-        # Names past the first 8 are not kept, so no count of them is claimed.
-        others = marker_others or len(names) > 8
-        names = names[:8] + (["and others"] if others else [])
         header = _results_header(target["content"])
-        target["content"] = (
-            header
-            + f"[Earlier in this turn {marker_rounds} tool round(s) were dropped from context: "
-            f"{', '.join(names)}. Their results are no longer visible.]\n"
-            + target["content"][len(header):]
-        )
+        target["content"] = header + marker + target["content"][len(header):]
     return [msg for group in groups for msg in group]
 
 

@@ -321,6 +321,8 @@ KNOWN_TOOLS = [
     "create_poll",
     "create_invite",
     "lookup_user",
+    "context_status",
+    "search_notes",
     "search_messages",
     "set_nickname",
     "forward_message",

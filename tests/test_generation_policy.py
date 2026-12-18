@@ -26,6 +26,7 @@ def shared_bot():
     bot.bot_name = "dame_curie"
     bot._control = {}
     bot._provider_rounds_active = 0
+    bot._failure_notices = bot_mod.FailureNotices()
     bot._blacklist = set()
     bot.ai_provider = SimpleNamespace(
         available=True,

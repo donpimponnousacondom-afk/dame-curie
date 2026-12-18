@@ -242,6 +242,13 @@ def tool_system_prompt(
             "\n\nCall only tools listed above. For an absent tool, call more_tools(group=...) first. "
             "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
+    if "context_status" in names:
+        header += "\nUse context_status to check compaction, failures and recap sources in this room."
+    if "search_notes" in names:
+        header += (
+            "\nIf a detail about someone or an older conversation is missing, try search_notes with the name or a short phrase. "
+            "It searches saved summaries. Use search_messages for exact Discord posts."
+        )
     if "spawn_background" in names:
         header += (
             "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "
@@ -259,9 +266,10 @@ def tool_system_prompt(
             "\n\n## Keep people in the loop\n"
             "For work you do in this chat, start with post_update(content=...) before a site build, "
             "investigation or other slow or multi-step task. "
-            "Say what you will do in one short, specific line. Then keep working. "
-            "You can include the first tools in that batch. The update posts before they start. "
-            "Send another post_update when you learn something useful, start a new stage or hit a snag. "
+            "Give one concrete first step, then keep working. For a long script, send the update alone before writing it. "
+            "Short calls can share its batch. Send another post_update when you have a useful result or hit a snag. "
+            "Tell people what that changes for them. Skip command lists and routine play-by-play. "
+            "Each post_update keeps this turn open. Save send_message for a final answer or a question that needs a reply. "
             "Give people a chance to steer. If you need a decision, ask with send_message and wait. "
             "A background job gets its own acknowledgement and thread."
         )

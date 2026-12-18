@@ -24,7 +24,7 @@ COPY autonomy.py autonomy_social.py bot.py bot_tools.py captcha_solver.py \
     channel_watch.py chess_game.py concurrency_safety.py config.py context_budget.py \
     control_defaults.py conversation_memory.py discord_vc_compat.py docker_runtime.py doctor.py \
     error_reporting.py guild_onboarding.py image_media.py inbox.py job_routing.py jobs.py knowledge_graph.py \
-    message_pipeline.py operator_commands.py plugin_manager.py prompt_storage.py providers.py provider_telemetry.py \
+    memory_tools.py message_pipeline.py note_recall.py operator_commands.py plugin_manager.py prompt_storage.py providers.py provider_telemetry.py \
     provider_settings.py provider_reload.py \
     rag_memory.py rag_maintenance.py rem.py rem_defaults.json response_observability.py site_status.py smoke_protocol.py smoke_runtime.py \
     tool_policy.py tool_progress.py tool_prompts.py tool_registry.py tool_schemas.py \

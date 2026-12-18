@@ -1522,6 +1522,10 @@ class ProviderEmptyResponseError(RuntimeError):
     user_message = "The model returned an empty response after retries. Please try again in a moment."
 
 
+class LiveInput(str):
+    """Identify the live user text across prompt copies and tool rounds."""
+
+
 class ProviderResult(str):
     """A ``str`` subclass carrying per-call ``tool_calls`` / ``usage``.
 
@@ -2068,23 +2072,16 @@ class OpenAICompatibleProvider:
 
         if payload_media:
             target = None
-            for msg in chat_messages:
-                content = msg.get("content", "")
-                if msg["role"] == "user" and (
-                    "[User attached image" in content
-                    or "[User attached media" in content
-                    or "Media available to inspect" in content
-                    or "Audio/video available to inspect" in content
-                    or "Images available to inspect" in content
-                    or "Server emoji/sticker reference sheet" in content
-                ):
+            # Plain provider callers attach media to the last user message.
+            # Discord identifies the live input before it adds tool results.
+            for msg in reversed(chat_messages):
+                if msg["role"] != "user":
+                    continue
+                if isinstance(msg.get("content"), LiveInput):
                     target = msg
                     break
-            if target is None:
-                for msg in reversed(chat_messages):
-                    if msg["role"] == "user":
-                        target = msg
-                        break
+                if target is None:
+                    target = msg
             if target is not None:
                 content = target.get("content", "")
                 parts = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
