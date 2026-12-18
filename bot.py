@@ -1058,7 +1058,8 @@ DISCORD_CHAT_PROTOCOL = (
     "Ping with exactly <@USER_ID> - no backticks, no markdown, no @Name(id).\n"
     "Each history entry has a time. User entries give a name and id, then optional "
     "reply and mention notes in braces. Your entries start with [Dame Curie]. "
-    "Entries marked [Tool] are past calls. Their results can be shortened. "
+    "Entries marked [Tool] are brief records of past calls. A shortened result "
+    "can omit details. Check again if you need the exact output. "
     "Attribute by ID, never by a similar nickname. If unsure who said it, say so.\n"
     "The times, the Name(id) labels, [Dame Curie] and the notes in braces are "
     "history metadata. Never copy them into a reply.\n"
@@ -15648,6 +15649,9 @@ class DameCurieBot(commands.Bot):
             start = max(0, len(chat_indices) - count)
             chat_indices = chat_indices[start - start % block :] if count else []
             tool_indices = tool_indices[-tool_limit:] if tool_limit else []
+            # Move the preview boundary by whole blocks for a stable prefix.
+            older = max(0, len(chat_indices) - 10) // block * block
+            fresh = set(chat_indices[older:])
             self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
             history_rows: list[tuple[bool, str]] = []
             for index in sorted(chat_indices + tool_indices):
@@ -15655,10 +15659,19 @@ class DameCurieBot(commands.Bot):
                 stamp = _format_context_timestamp(msg.get("timestamp"), relative=False)
                 header = f"[{stamp}] " if stamp else ""
                 if msg.get("is_tool"):
-                    recent = bool(chat_indices) and index >= chat_indices[0] and index in tool_indices[-2:]
-                    preview = DameCurieBot._trim_middle(msg.get("content", ""), 4000 if recent else 600)
-                    if not recent:
-                        preview = " ".join(preview.splitlines())
+                    # The current turn has separate call/result pairs. Finished
+                    # calls need the outcome, without the original arguments.
+                    name = msg.get("tool_name")
+                    outcome = msg.get("tool_result")
+                    if name and outcome is not None:
+                        result = str(outcome).removeprefix(f"Tool {name}: ")
+                        if name == "send_message" and result.startswith("__MESSAGE_SENT__\n"):
+                            result = "delivered"
+                        note = f"{name}: {result}"
+                    else:
+                        # Chess records and older calls have only a text field.
+                        note = msg.get("content", "")
+                    preview = " ".join(DameCurieBot._trim_middle(note, 256).splitlines())
                     history_rows.append((True, f"{header}[Tool] {preview}"))
                     continue
                 author = str(msg.get("author", "?"))
@@ -15705,7 +15718,7 @@ class DameCurieBot(commands.Bot):
                 relation = (
                     " {" + ", ".join(relation_bits) + "}" if relation_bits else ""
                 )
-                content_str = DameCurieBot._trim_middle(msg.get("content", ""), 2500)
+                content_str = DameCurieBot._trim_middle(msg.get("content", ""), 2500 if index in fresh else 600)
                 # User lines get a 'Name(id) {notes}:' prefix so the model
                 # knows who is speaking. Your own lines get your text, then
                 # the reply note in braces: in a busy channel it shows which
