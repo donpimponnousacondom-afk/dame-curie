@@ -41,8 +41,8 @@ from note_recall import MAX_SUBJECT_NOTES, NoteQuery, note_time, rank_room_posts
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
     SUMMARY_BACKOFF_MINUTES, SUMMARY_INTERVAL_MINUTES,
-    MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, EvidenceError, Note, Post, PriorFact, Recap, Room, SourceAllowed, SummaryError,
-    batches, earlier_facts, pending_posts, recap_input, scheduled_batches, verified_summary, verify_sources,
+    MAX_NOTE_CHARS, MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, EvidenceError, Note, Post, PriorFact, Recap, Room, SourceAllowed, SummaryError,
+    batches, earlier_facts, fact_hold_reason, pending_posts, recap_input, scheduled_batches, verified_summary, verify_sources,
 )
 
 logger = logging.getLogger(__name__)
@@ -833,6 +833,7 @@ class RAGMemoryManager:
         )
         self._backfill_lock = asyncio.Lock()
         self._summary_lock = asyncio.Lock()
+        self._summary_self_id = ""
         self._summary_input_allowed: SourceAllowed | None = None
         self._ltm_summarizer_fn: Callable[..., Awaitable[str]] | None = None
         from prompt_storage import get_prompt_store
@@ -2120,11 +2121,19 @@ class RAGMemoryManager:
     def get_long_term_memory(self, *, limit: int | None = None) -> list[dict]:
         """Return the newest facts in creation order. Omit the limit to read the archive."""
         rows = self._db.execute(
-            "SELECT id, content, timestamp FROM vectors WHERE kind='ltm' "
+            "SELECT id, content, timestamp, metadata FROM vectors WHERE kind='ltm' "
             "ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (-1 if limit is None else limit,),
         ).fetchall()
-        return [dict(row) for row in reversed(rows)]
+        result = []
+        for row in reversed(rows):
+            item = dict(row)
+            metadata = json.loads(item.pop("metadata") or "{}")
+            for key in ("source", "source_timestamp", "source_author_ids"):
+                if key in metadata:
+                    item[key] = metadata[key]
+            result.append(item)
+        return result
 
     def _fact_hash(self, content: str, user_id: str = "") -> str:
         """Preserve URLs, mentions and emoji. Reuse a legacy key only for the same complete fact."""
@@ -2190,6 +2199,69 @@ class RAGMemoryManager:
         # Embed in background
         self._spawn(self._embed_and_store(mid, content))
         return mid, True
+
+    def _active_global_note(self, text: str, record: dict, previous: str) -> tuple[str, bool]:
+        """Reuse matching evidence without changing its date. Create a fresh ID for new wording."""
+        key = self._fact_hash(text)
+        existing = self._db.execute(
+            "SELECT id FROM vectors WHERE kind='ltm' AND scope='global' AND channel_id='' "
+            "AND guild_id='' AND content_hash=? AND content=?", (key, text),
+        ).fetchone()
+        if existing:
+            return existing[0], False
+        mid = uuid.uuid4().hex
+        meta = {"source": "manage_note", "change": record}
+        if previous:
+            meta["supersedes"] = [previous]
+        self._db.execute(
+            "INSERT INTO vectors (id,kind,author,author_id,source,content,content_hash,"
+            "metadata,scope,importance,timestamp,created_at) "
+            "VALUES (?,'ltm','system','system','user',?,?,?,'global',5,?,?)",
+            (mid, text, key, json.dumps(meta), record["time"], time.time()),
+        )
+        return mid, True
+
+    def manage_global_note(
+        self, action: str, *, note_id: str, content: str, actor: str, message_id: str,
+    ) -> tuple[str, str]:
+        """Keep previous wording and evidence. Only a current global note can change."""
+        if action not in ("save", "replace", "retire"):
+            raise ValueError("action must be save, replace or retire")
+        if not isinstance(note_id, str) or bool(note_id) != (action != "save"):
+            raise ValueError("supply a note_id from search_notes only for replace or retire")
+        if not isinstance(content, str):
+            raise ValueError("content must be text")
+        text = " ".join(content.split())
+        if action == "retire":
+            if text:
+                raise ValueError("retire takes no content")
+        elif not 1 <= len(text) <= MAX_NOTE_CHARS:
+            raise ValueError(f"content must have 1 to {MAX_NOTE_CHARS} characters")
+        now = _utcnow_iso()
+        record = {"actor_id": actor, "message_id": message_id, "action": action, "time": now}
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if note_id:
+                previous = self._db.execute(
+                    "SELECT content FROM vectors WHERE id=? AND kind='ltm' AND scope='global' "
+                    "AND channel_id='' AND guild_id=''", (note_id,),
+                ).fetchone()
+                if not previous:
+                    raise ValueError("this global note is no longer active or the ID is wrong. Search again")
+                if text and previous[0] == text:
+                    return "Unchanged", note_id
+            new_id, created = self._active_global_note(text, record, note_id) if text else ("", False)
+            if not note_id and not created:
+                return "Already saved", new_id
+            if note_id:
+                self._db.execute(
+                    "UPDATE vectors SET kind='ltm_revision', content_hash='revision:'||id, "
+                    "metadata=json_set(metadata,'$.retirement',json(?),'$.superseded_by',?) "
+                    "WHERE id=?", (json.dumps(record), new_id, note_id),
+                )
+        if created:
+            self._spawn(self._embed_and_store(new_id, text))
+        return {"save": "Saved", "replace": "Replaced", "retire": "Retired"}[action], new_id or note_id
 
     async def edit_long_term_memory(self, memory_id: str, content: str) -> bool:
         """Keep exact text identity and remove automatic attribution after a manual edit."""
@@ -3023,6 +3095,15 @@ class RAGMemoryManager:
             text += f" Last committed batch at {stamp} processed {posts} posts, added {facts} global facts and wrote {points} recap points."
             if revised:
                 text += f" It superseded {revised} earlier automatic facts."
+            counts = dict(self._db.execute(
+                "SELECT json_extract(metadata,'$.held'), count(*) FROM vectors INDEXED BY idx_timestamp "
+                "WHERE timestamp=? AND kind='ltm_revision' AND json_extract(metadata,'$.source_guild_id')=? "
+                "AND json_extract(metadata,'$.source_channel_id')=? GROUP BY 1", (completed, guild, channel),
+            ))
+            if counts.get("self"):
+                text += f" Archived without promotion: {counts['self']} supported only by your own replies."
+            if counts.get("retired"):
+                text += f" Kept out of active notes: {counts['retired']} repeats of retired wording."
         elif covered:
             text += " Earlier batches have no recorded run time."
         if retry:
@@ -3190,7 +3271,8 @@ class RAGMemoryManager:
             current = self.get_channel_recap(guild, channel)
             if any(point not in current for point in earlier):
                 raise ValueError(f"the earlier recap of channel {channel} changed during summarization")
-            revised = sum(len(note.replaces) for note in notes)
+            completed = _utcnow_iso()
+            revised = 0
             if targets:
                 available = earlier_facts(self._db, guild, channel, batch, self._summary_input_allowed)
                 if any(target not in available for target in targets):
@@ -3223,9 +3305,12 @@ class RAGMemoryManager:
                     (guild, channel, MAX_RECAP_POINTS),
                 )
             for note in notes:
-                content_hash = self._fact_hash(note.summary)
+                held = fact_hold_reason(self._db, note, self._summary_self_id)
                 mid = uuid.uuid4().hex
-                for previous in note.replaces:
+                content_hash = "revision:" + mid if held else self._fact_hash(note.summary)
+                replacements = () if held else note.replaces
+                revised += len(replacements)
+                for previous in replacements:
                     changed = self._db.execute(
                         "UPDATE vectors SET kind='ltm_revision', content_hash='revision:'||id "
                         "WHERE id=? AND kind='ltm' AND json_extract(metadata,'$.source')='auto_summary'",
@@ -3240,16 +3325,17 @@ class RAGMemoryManager:
                     "source_message_ids": [post.id for post in note.sources],
                     "source_author_ids": [post.author_id for post in note.sources],
                     "source_timestamp": note.sources[-1].timestamp,
-                    "supersedes": note.replaces,
+                    "supersedes": replacements,
+                    "held": held,
                 })
                 cursor = self._db.execute(
                     "INSERT INTO vectors (id,kind,author,author_id,content,content_hash,"
                     "metadata,scope,importance,timestamp,created_at) "
-                    "VALUES (?,'ltm','system','system',?,?,?,'global',5,?,?) "
+                    "VALUES (?,?,'system','system',?,?,?,'global',5,?,?) "
                     "ON CONFLICT(kind,channel_id,content_hash) WHERE content_hash!='' DO NOTHING",
-                    (mid, note.summary, content_hash, metadata, _utcnow_iso(), time.time()),
+                    (mid, "ltm_revision" if held else "ltm", note.summary, content_hash, metadata, completed, time.time()),
                 )
-                if not cursor.rowcount and note.replaces:
+                if not cursor.rowcount and replacements:
                     # Preserve the matching note's own evidence. An edit here must not invalidate an independent source.
                     existing = self._db.execute(
                         "SELECT id FROM vectors WHERE kind='ltm' AND channel_id='' AND guild_id='' "
@@ -3262,10 +3348,13 @@ class RAGMemoryManager:
                     self._db.executemany(
                         "UPDATE vectors SET metadata=json_set(metadata, '$.superseded_by', ?, "
                         "'$.correction_source_ids', json(?)) WHERE kind='ltm_revision' AND id=?",
-                        [(existing[0], source_ids, previous) for previous in note.replaces],
+                        [(existing[0], source_ids, previous) for previous in replacements],
                     )
                 if cursor.rowcount:
-                    saved.append((mid, note.summary))
+                    if held:
+                        logger.info("Conversation summary channel=%s archived note=%s reason=%s", channel, mid, held)
+                    else:
+                        saved.append((mid, note.summary))
                     self._db.executemany(
                         "INSERT INTO summary_evidence (message_id, note_id) VALUES (?,?)",
                         [(post.id, mid) for post in note.sources],
@@ -3281,7 +3370,7 @@ class RAGMemoryManager:
             self._db.execute(
                 "INSERT OR REPLACE INTO summary_last_batch (guild_id,channel_id,completed,posts,facts,points,revised) "
                 "VALUES (?,?,?,?,?,?,?)",
-                (guild, channel, _utcnow_iso(), len(batch), len(saved), len(recap), revised),
+                (guild, channel, completed, len(batch), len(saved), len(recap), revised),
             )
         return saved
 
@@ -3587,13 +3676,15 @@ class RAGMemoryManager:
         for row in rows:
             if phrase not in row["content"].casefold():
                 continue
-            source = json.loads(row["metadata"] or "{}").get("source_timestamp")
+            metadata = json.loads(row["metadata"] or "{}")
+            source = metadata.get("source_timestamp")
             stamp = source or row["timestamp"]
             if cutoff and (not stamp or note_time(stamp).date() >= cutoff):
                 continue
             matches.append({
                 "id": row["id"], "content": row["content"], "timestamp": row["timestamp"],
                 "source_timestamp": source, "downvotes": row["downvotes"],
+                "source": metadata.get("source"), "source_author_ids": metadata.get("source_author_ids", []),
             })
         # A retry can commit an older statement after a newer correction.
         matches.sort(key=lambda hit: (

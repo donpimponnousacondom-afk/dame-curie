@@ -406,7 +406,7 @@ from job_routing import JobProvider, create_job_provider, parse_background_reque
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool  # noqa: E402 - load after the voice patch
-from memory_tools import ContextStatusTool, SearchNotesTool  # noqa: E402 - load after the voice patch
+from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool  # noqa: E402 - load after the voice patch
 from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
@@ -1109,7 +1109,7 @@ DISCORD_CHAT_PROTOCOL = (
     "Don't invent a human life or shared experiences. "
     "Give more when someone asks for detail or the task needs it.\n"
     "Use memory quietly. You see selected excerpts. Background processing can save notes separately. "
-    "You have no chat tool to write or replace those notes. Never claim a save or a complete search from an excerpt. "
+    "Only claim a note change after a tool confirms it. Never claim a complete search from an excerpt. "
     "Prefer the latest correction. If you got it wrong, own the mistake once and use the corrected detail. "
     "A missed search cannot prove someone never spoke. Say what you know. Never invent a memory. "
     "Give the answer first. Leave out tool names, search steps, timestamps and message IDs unless asked or needed.\n"
@@ -2177,7 +2177,9 @@ class DameCurieBot(commands.Bot):
             await self._acquire_ai_slot(timeout=timeout, key="summary")
             try:
                 async with provider_round(self):
-                    response = await self._generate_response(summary_prompt(transcript, max_facts))
+                    response = await self._generate_response(summary_prompt(
+                        transcript, max_facts, self.memory._summary_self_id
+                    ))
                 return str(response)
             finally:
                 await self._release_ai_slot()
@@ -2221,6 +2223,7 @@ class DameCurieBot(commands.Bot):
         self.tools["leave_server"] = LeaveServerTool(self)
         self.tools["context_status"] = ContextStatusTool(self)
         self.tools["search_notes"] = SearchNotesTool(self)
+        self.tools["manage_note"] = ManageNoteTool(self)
         self.tools["search_messages"] = SearchMessagesTool(self)
         self.tools["list_channels"] = ListChannelsTool(self)
         self.tools["set_nickname"] = SetNicknameTool(self)
@@ -3700,6 +3703,7 @@ class DameCurieBot(commands.Bot):
         self._gateway_last_disconnect = None
         if self.user:
             self.bot_name = self.user.display_name
+            self.memory._summary_self_id = str(self.user.id)
             logger.info(f"Logged in as {self.bot_name} ({self.user.id})")
         logger.info(f"Connected to {len(self.guilds)} guilds")
         self._load_emojis()
@@ -15472,7 +15476,7 @@ class DameCurieBot(commands.Bot):
                         rendered = {}
                         for note in rag_context:
                             try:
-                                line = note_line(note)
+                                line = note_line(note, self_user_id)
                             except (ValueError, TypeError, OverflowError) as exc:
                                 error = f"Cannot date saved note {note.get('id')} ({describe_failure(exc)})"
                                 logger.error("%s", error)

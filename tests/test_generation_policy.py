@@ -127,7 +127,7 @@ def test_ltm_summary_overrides_shared_main_policy(monkeypatch, shared_bot, night
     bot._night_fallback_active.return_value = night_fallback
     answer = '{"recap":[],"facts":[{"summary":"root prefers Python","sources":[1],"quote":"prefer Python"}]}'
     bot.ai_provider.generate_response.return_value = answer
-    memory = SimpleNamespace()
+    memory = SimpleNamespace(_summary_self_id="99")
     monkeypatch.setattr(bot_mod, "RAGMemoryManager", Mock(return_value=memory))
     monkeypatch.setattr(bot_mod, "RemEventLog", Mock(return_value=SimpleNamespace()))
     monkeypatch.setattr(bot_mod, "RemStore", Mock(return_value=SimpleNamespace()))
@@ -172,6 +172,7 @@ def test_summary_payload_at_the_http_boundary(
     monkeypatch.setattr(bot_mod, "RemStore", Mock())
     monkeypatch.setattr(bot_mod, "InboxStore", Mock())
     bot._setup_memory()
+    bot.memory._summary_self_id = "99"
     asyncio.run(bot.memory.add_to_channel_memory("10", {
         "message_id": "11", "guild_id": "20", "author_id": "30",
         "content": "The lake is beautiful today.",
@@ -182,6 +183,8 @@ def test_summary_payload_at_the_http_boundary(
     assert system["role"] == "system" and "quote" in system["content"]
     assert '"recap"' in system["content"] and "replaces" in system["content"]
     assert "A correction to a durable fact goes in facts" in system["content"]
+    assert "Your Discord author_id is 99" in system["content"]
+    assert "Never use your own replies alone" in system["content"]
     assert transcript["role"] == "user" and "The lake is beautiful today." in transcript["content"]
     assert payload == {"model": "model", "messages": [system, transcript], **settings}
     bot._release_ai_slot.assert_awaited_once()

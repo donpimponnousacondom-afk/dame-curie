@@ -57,6 +57,12 @@ The model decides when to call web search. Its search instructions use the curre
 
 Adding a long-term fact does not delete older facts. The archive has no row limit on insert. A creation time index supports small reads for the recent fact list and the background planner. Prompt limits, duplicate detection and explicit edits and deletions still apply.
 
+### Global note changes
+
+`search_notes` reads active global notes by phrase. Administrators also get a note ID when `manage_note` is available. The bot can save, replace or retire one note at an administrator's request. Each change records the permission actor, message ID and time. A replacement gets a new ID or reuses identical active wording. The old version and its evidence stay in the archive. A retired ID cannot change the active note. Older sources cannot restore the same retired wording through compaction.
+
+A global note is separate from the room recap, the profile and Discord history. Search results describe the archive when the tool ran. An earlier result can be out of date.
+
 ### Conversation summaries
 
 The first pass starts five minutes after startup. Its initial window covers the 24 hours before database startup. Later passes use the last full checkpoint to cover a restart. Automatic catch-up stops at 168 hours. A channel with at least 40 pending posts qualifies every ten minutes. The first pass after 04:00 local time also takes smaller groups. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.
@@ -65,7 +71,7 @@ Each channel has separate batches. Root kept all existing server sources, includ
 
 A bot reply needs a chain back to a human message in this channel. The extractor resolves Discord reply IDs against retained posts, even outside the time window. Delivery also records the input ID for each confirmed answer chunk, including a progress edit. This does not create a Discord reply. A parent outside the batch supplies only a short preview.
 
-The scheduler takes one batch per room in turn. Each batch contains up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. A note must cite numbered lines and quote at least six characters from one cited post. The check confirms the citation. It cannot prove the interpretation.
+The scheduler takes one batch per room in turn. Each batch contains up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. A note must cite numbered lines and quote at least six characters from one cited post. A global fact needs a quote from a different speaker than Dame Curie. Another bot can supply that quote. A fact supported only by her replies stays in the archive as a revision. The context report gives the count. Older notes citing only her replies keep their text and show their origin. The check confirms the citation. It cannot prove the interpretation.
 
 A failure stops that room and reports its cause. Automatic processing waits one hour before it retries that room. Other rooms continue. An explicit command stops at the failure. Failed input stays pending while its source messages remain available in the window.
 
