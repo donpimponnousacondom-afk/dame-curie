@@ -305,7 +305,7 @@ def test_mention_recall_uses_discord_order_when_an_old_post_arrives_late(tmp_pat
             })
         history = await manager.get_channel_memory("123")
         assert [row["message_id"] for row in history] == ["100", "99", "110"]
-        assert mentioned_posts(history, history[-1:], {"321"}, "111") == [history[0]]
+        assert mentioned_posts(history, {"110"}, {"321"}, "111") == [history[0]]
         manager._db.close()
 
     asyncio.run(run())

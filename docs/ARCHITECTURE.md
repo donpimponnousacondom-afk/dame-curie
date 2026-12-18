@@ -41,7 +41,11 @@ A brief follow-up uses the reply parent or the same speaker's recent exchange as
 
 The default foreground limit is five long-term facts. `long_term_memory_max_items` can set the limit from zero to 100. The profile keeps space for important facts. A duplicate fact needs only one slot. Up to five older chat matches can include their reply attribution. Search excludes the live message and the chat IDs that survive the initial budget check. A later tool expansion can shorten the transcript again.
 
-With long-term memory on, she can recall a mentioned account's latest Discord post here if it is outside the transcript. This uses at most two older message slots. The Discord ID identifies the speaker. This lookup works without embeddings. It never requests the mentioned person's profile.
+With long-term memory on, she can recall an earlier exchange in this channel. A Discord mention identifies the account. Without a mention, a typed ID or a complete stored display name can match. A name must have at least three characters and identify one account in the channel snapshot.
+
+The lookup starts with the latest post from each of up to two speakers. It follows Discord reply links to the original rows. It skips visible rows, live reply text and tool records. A post without a parent supplies only itself. The lookup does not follow later replies to a post. The selected messages appear in time order. This lookup works without embeddings. It never requests another person's profile.
+
+The five older message previews share 1,500 characters of text. Up to five linked messages can share the space of two previews. If both the speaker and Dame Curie took part, they can use four. Unused topic slots can also hold linked messages. All labels and text must fit the tier budget. Under pressure, keep the newest contiguous part of the exchange.
 
 Chat checks the visibility and expiry of shared notes before it ranks them. Discord references, topic tags and distinctive words in the question determine the order. Other personal and room notes follow in importance order. The item limit applies after ranking. Each note shows its scope and when the system saved it. Other callers keep their importance order.
 

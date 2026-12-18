@@ -441,6 +441,44 @@ def test_large_chat_trims_at_stable_block_boundaries() -> None:
     assert starts == ["bob: 20", "bob: 20"]
 
 
+def test_stored_exchange_and_recent_chat_share_the_outgoing_budget() -> None:
+    """Keep the original reply and its local time available when the transcript takes most of the prompt."""
+    from unittest.mock import AsyncMock
+
+    when = "2026-10-12T09:30:00+00:00"
+    memory = FakeMemory([
+        {"message_id": "71", "author": "sam", "author_id": "222", "content": "Did you fix the latch?"},
+        {"message_id": "72", "author": "Hazel", "author_id": "321", "content": "Yes, with a twig.",
+         "reply_to_message_id": "71", "reply_to_author_id": "222", "timestamp": when},
+        *[{"message_id": str(i+80), "author": "sam", "author_id": "222", "content": f"later {i} " + "y" * 1700}
+          for i in range(154)],
+    ])
+    memory.rag_search = AsyncMock(return_value=[])
+    bot = _bot(memory)
+    bot._control.update(memory_history_messages=40, memory_context_budget=48000, long_term_memory_enabled=True,
+                        entity_memory_enabled=False, tools_enabled=True, native_tool_calls=True)
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+    bot.tools = {name: SimpleNamespace(get_description=str) for name in sorted(CORE_TOOL_NAMES)}
+    bot.tools["more_tools"] = MoreToolsTool(bot)
+    msg = _message()
+    schemas = DameCurieBot._build_openai_tools(bot, message=msg)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "What did Hazel tell us?"))
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    asyncio.run(provider.generate_response(messages, tools=schemas))
+    payload = json.loads(json.dumps(provider._session.payloads[0]))
+    assert payload == {"model": "model", "tools": schemas, "messages": messages, **settings}
+    text = "\n".join(m["content"] for m in payload["messages"])
+    assert "later 153" in text and "later 0 " not in text
+    assert "Earlier messages in this channel" in text
+    assert _format_context_timestamp(when, relative=False) in text
+    assert text.count("Yes, with a twig.") == 1 and text.index("Did you fix") < text.index("Yes, with")
+    assert len(text) + len(json.dumps(schemas, separators=(",", ":"), ensure_ascii=False)) <= 72000
+
+
 def test_history_tool_exposes_author_and_cursor_at_the_http_boundary() -> None:
     """The provider can ask for earlier messages by one author without knowing their words."""
     from bot_tools import SearchMessagesTool
