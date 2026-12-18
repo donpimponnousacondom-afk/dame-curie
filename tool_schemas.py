@@ -558,7 +558,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "fetch_url": _obj(
         {
             "url": _str("URL to fetch"),
-            "max_length": _int("Optional max characters of returned text"),
+            "max_content_tokens": _int("Text preview in tokens. Optional integer from 1 to 4096, default 4096."),
         },
         ["url"],
     ),
@@ -1292,6 +1292,7 @@ TOOL_TAIL_MAX_TOKENS = 32_768
 TOOL_TAIL_NEWEST_GROUP_TOKENS = 8_192
 TOOL_TAIL_NEWEST_MIN_TOKENS = 4_096
 TOOL_RESULT_COMPACT_TOKENS = 2_048
+TOOL_RESULT_OMISSION = "…"
 _ARGUMENTS_TOKENS = 1_024
 _FIELD_TOKENS = 512
 _EXPLANATION_TOKENS = 96
@@ -1386,7 +1387,7 @@ def _truncate_history_text(content: str, limit: int, label: str, header: str) ->
             shortened.kept = len(preview)
             return shortened
         room -= excess
-    return header + "…"
+    return header + TOOL_RESULT_OMISSION
 
 
 def _fit_tool_group(group: list[dict], limit: int, *, compact: bool = False) -> tuple[int, int]:
@@ -1413,7 +1414,7 @@ def _fit_tool_group(group: list[dict], limit: int, *, compact: bool = False) -> 
             msg["content"] = content
         # Every nonempty result needs space for at least an omission mark.
         cost = token_count(content)
-        minimum = min(cost, token_count(header + "…")) if content != header else cost
+        minimum = min(cost, token_count(header + TOOL_RESULT_OMISSION)) if content != header else cost
         size = cost - minimum
         fixed += message_tokens(msg) - size
         contents.append((msg, label, header, minimum, size))
@@ -1497,12 +1498,14 @@ def trim_tool_tail(
         dropped_tokens += sum(map(message_tokens, dropped))
         dropped_groups += 1
         names.extend(_round_tool_names(dropped))
-    group_limit = min(TOOL_TAIL_NEWEST_GROUP_TOKENS, max_tokens)
+    # A smaller tail can evict an older round even when its fixed fields alone exceed max_tokens.
+    group_limit = TOOL_TAIL_NEWEST_GROUP_TOKENS
     older = [_fit_tool_group(group, group_limit, compact=True)[0] for group in groups[:-1]]
-    newest, fixed = _fit_tool_group(groups[-1], group_limit)
+    newest, fixed = _fit_tool_group(groups[-1], min(group_limit, max_tokens))
     while True:
         target, notice, cost = _dropped_marker(groups[0], rounds + dropped_groups, names)
-        room = (max_tokens - sum(older) if older else group_limit) - cost
+        # Charge the notice to the whole tail. The newest group already fits its own limit.
+        room = max_tokens - sum(older) - cost
         if room >= newest:
             if target is not None:
                 target["content"] = notice

@@ -26,6 +26,7 @@ from turn_budget import current_foreground_turn
 from utils import _safe_int
 
 NOTE_PREVIEW_TOKENS = 256
+RECAP_LIMITS = f"Recap limits are {MAX_RECAP_POINTS} points and {MAX_RECAP_TOKENS} prompt tokens."
 
 
 def watcher_status(bot: Any, channel: str, *, details: bool = False) -> str:
@@ -93,7 +94,7 @@ class ContextStatusTool(Tool):
             f"Between passes, changed rooms are checked about every {SUMMARY_POLL_SECONDS} seconds. "
             f"A room qualifies after {SUMMARY_IDLE_SECONDS} seconds of silence, {BATCH_POSTS} eligible posts "
             f"or {SUMMARY_MAX_WAIT_MINUTES} minutes of waiting. Retry delays still apply.",
-            f"{len(points)} eligible recap points here. Limit {MAX_RECAP_POINTS} points and {MAX_RECAP_TOKENS} prompt tokens. "
+            f"{len(points)} eligible recap points here. {RECAP_LIMITS} "
             "Times below refer to source posts. "
             "The current prompt can show fewer points. Each line shows up to three source IDs.",
         ]

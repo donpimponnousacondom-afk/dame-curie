@@ -40,7 +40,7 @@ from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failur
 from image_media import ImageMediaError, image_mime, normalize_image
 from discord_history import SearchMessagesTool as SearchMessagesTool
 from response_observability import clean_message_content, harness_block, prepare_delivery, record_delivery, strip_footer
-from context_tokens import token_prefix
+from context_tokens import token_count, token_prefix
 from control_defaults import parse_bool
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
@@ -5767,32 +5767,47 @@ async def _fetch_public_url(
 class FetchUrlTool(Tool):
     """Fetch and extract text content from a URL"""
 
-    MAX_CONTENT = 15000
+    MAX_CONTENT_TOKENS = 4096
     MAX_BYTES = 1024 * 1024
 
-    def get_description(self):
+    def get_description(self) -> str:
+        """Tell the model which URLs return text and how to limit the preview."""
         return (
             "Fetch an http(s) URL and return readable text (HTML, JSON, "
             "plain, SVG source). Use after web_search when a snippet is thin, or whenever "
             "they gave a specific page to read. Local/private URLs are allowed. "
             "Images and GIFs (including Tenor/Giphy pages): see_image. "
             "Direct videos: see_video. Audio/video bytes are media, not text. "
-            "YouTube: youtube. Params: url (required), max_length (optional, "
-            "default 15000)."
+            "YouTube: youtube. Supply url. Optional max_content_tokens limits returned text "
+            f"to 1 through {self.MAX_CONTENT_TOKENS} tokens (default {self.MAX_CONTENT_TOKENS})."
         )
+
+    @staticmethod
+    def _text_preview(text: str, limit: int) -> str:
+        """Keep the omission notice inside the budget, even for a one-token preview."""
+        marker = "\n... (truncated)"
+        if token_count(marker) >= limit:
+            marker = "…"
+        return token_prefix(text.strip(), limit, marker)
 
     async def execute(
         self,
         message: Message,
         url: str | None = None,
-        max_length: str = "15000",
-        **kwargs,
+        max_content_tokens: int = MAX_CONTENT_TOKENS,
+        **kwargs: object,
     ) -> str:
+        """Validate the requested token budget before a text or media fetch."""
         if not url:
             return "Error: url is required"
 
         if not _is_safe_url(url):
             return "Error: URL must use HTTP(S) and include a hostname"
+
+        if "max_length" in kwargs:
+            return "Error: max_length is no longer supported. Use max_content_tokens for the text limit."
+        if type(max_content_tokens) is not int or not 1 <= max_content_tokens <= self.MAX_CONTENT_TOKENS:
+            return f"Error: max_content_tokens must be an integer from 1 to {self.MAX_CONTENT_TOKENS}"
 
         # Direct images and GIF-host pages: attach pixels, don't decode binary
         # as text. fetch_url used to return mojibake and the model still
@@ -5818,11 +5833,6 @@ class FetchUrlTool(Tool):
             return visual or f"Error: could not load video from {url}"
 
         try:
-            max_len = max(1, min(int(max_length), self.MAX_CONTENT))
-        except (ValueError, TypeError):
-            max_len = self.MAX_CONTENT
-
-        try:
             url, content_type, raw = await _fetch_public_url(
                 url, max_bytes=self.MAX_BYTES
             )
@@ -5842,8 +5852,8 @@ class FetchUrlTool(Tool):
         mime = image_mime(raw, content_type or "application/octet-stream")
         if mime == "image/svg+xml":
             encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-            text = raw.decode(encoding, errors="replace").strip()
-            return text if len(text) <= max_len else text[:max_len] + "\n... (truncated)"
+            text = raw.decode(encoding, errors="replace")
+            return await asyncio.to_thread(self._text_preview, text, max_content_tokens)
         if mime.startswith("image/"):
             if self.bot is not None:
                 return await SeeImageTool(self.bot).result_from_blob(
@@ -5910,11 +5920,7 @@ class FetchUrlTool(Tool):
             capture_incident(f"tool.{type(self).__name__}", str(e), exception=e, details=str(getattr(e, "text", "") or ""))
             return f"Error parsing content: {e}"
 
-        text = text.strip()
-        if len(text) > max_len:
-            text = text[:max_len] + "\n... (truncated)"
-
-        return text
+        return await asyncio.to_thread(self._text_preview, text, max_content_tokens)
 
 
 class SeeImageTool(Tool):

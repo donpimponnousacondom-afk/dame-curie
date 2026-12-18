@@ -905,6 +905,81 @@ def test_bad_recap_cannot_commit_facts_or_receipts(tmp_path: Path, point: dict) 
     manager._db.close()
 
 
+async def _cited_tasks(
+    manager: RAGMemoryManager, start: int, reports: tuple[str, str]
+) -> list[dict]:
+    """Give each task its own source so a lost or crossed evidence link is visible."""
+    entries = []
+    for line, text in enumerate(reports, 1):
+        await manager.add_to_channel_memory(
+            "10",
+            {
+                "message_id": str(start + line),
+                "guild_id": "20",
+                "author_id": "31",
+                "content": text,
+            },
+        )
+        entries.append({"summary": text, "sources": [line], "quote": text, "open": True})
+    return entries
+
+
+@pytest.mark.parametrize(
+    ("action", "reports"),
+    [
+        ("replaces", ("Move the site test to Monday.", "Review the logo on Friday.")),
+        ("resolves", ("I finished the site test.", "I cancelled the logo review.")),
+    ],
+)
+def test_open_tasks_need_independent_recap_entries(
+    tmp_path: Path, action: str, reports: tuple[str, str]
+) -> None:
+    """Reject a merged change without advancing either task. Accept separate changes in one retry."""
+    from conversation_memory import EvidenceError, SummaryError, summary_prompt
+
+    manager = RAGMemoryManager(str(tmp_path))
+    plans = ("I will test the site.", "I will review the logo.")
+    tasks = asyncio.run(_cited_tasks(manager, 100, plans))
+    manager._ltm_summarizer_fn = AsyncMock(
+        return_value=json.dumps({"facts": [], "recap": tasks})
+    )
+    asyncio.run(manager.summarize_recent_to_ltm())
+    original = manager.get_channel_recap("20", "10")
+    assert len(original) == 2 and all(point.open for point in original)
+    changes = asyncio.run(_cited_tasks(manager, 200, reports))
+    for number, entry in enumerate(changes, 1):
+        entry[action] = [f"R{number}"]
+        entry["open"] = action == "replaces"
+    merged = {**changes[0], action: ["R1", "R2"]}
+    manager._ltm_summarizer_fn = AsyncMock(
+        side_effect=[
+            json.dumps({"facts": [], "recap": [merged]}),
+            json.dumps({"facts": [], "recap": changes}),
+        ]
+    )
+    with pytest.raises(SummaryError) as failure:
+        asyncio.run(manager.summarize_recent_to_ltm())
+    assert isinstance(failure.value.__cause__, EvidenceError)
+    assert "exactly one R label" in str(failure.value.__cause__)
+    assert manager.get_channel_recap("20", "10") == original
+    receipts = manager._db.execute("SELECT message_id FROM summary_inputs")
+    evidence = manager._db.execute("SELECT message_id, note_id FROM summary_evidence")
+    assert {row[0] for row in receipts} == {"101", "102"}
+    assert {tuple(row) for row in evidence} == {
+        ("101", original[0].id),
+        ("102", original[1].id),
+    }
+
+    asyncio.run(manager.summarize_recent_to_ltm())
+    revised = manager.get_channel_recap("20", "10")
+    assert tuple(point.text for point in revised) == reports
+    for number, point in enumerate(revised, 1):
+        assert point.open == (action == "replaces")
+        assert point.sources == ((f"10{number}", "31"), (f"20{number}", "31"))
+    manager._db.close()
+    assert "exactly one R label" in summary_prompt("", 1, "99")[0]["content"]
+
+
 def test_recap_retains_only_recent_points_and_follows_channel_clear(
     tmp_path: Path,
 ) -> None:

@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -587,14 +587,8 @@ def test_autonomy_sends_text_feedback_without_binary_payloads(tmp_path: Path, mo
     raw = "".join(f"__{kind}_B64__{'Q' * 8192}__END_{kind}_B64__" for kind in ("IMAGE", "AUDIO"))
     tool = SimpleNamespace(execute=AsyncMock(return_value="Inspection.\n" + raw + "\nMissing frame 8."))
     engine, _ = autonomous(tmp_path, tools={"see_video": tool})
-    lengths = []
-
-    def measure(text: str) -> int:
-        """Observe the input before any truncation."""
-        lengths.append(len(text))
-        return token_count(text)
-
-    monkeypatch.setattr(context_tokens, "token_count", measure)
+    measure = Mock(wraps=context_tokens._measure)
+    monkeypatch.setattr(context_tokens, "_measure", measure)
     result = {}
     action = {"kind": "run_tool", "tool_name": "see_video", "target_channel_id": "222"}
     asyncio.run(engine._exec_run_tool(action, result))
@@ -602,4 +596,7 @@ def test_autonomy_sends_text_feedback_without_binary_payloads(tmp_path: Path, mo
     assert "Missing frame 8." in result["tool_output"]
     assert "B64" not in result["tool_output"]
     assert "Q" * 100 not in result["content_summary"]
-    assert max(lengths) < 1024
+    inputs = [call.args[0] for call in measure.call_args_list]
+    assert result["tool_output"] in inputs
+    assert max(map(len, inputs)) < 1024
+    assert all("Q" * 100 not in text for text in inputs)

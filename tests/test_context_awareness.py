@@ -119,6 +119,7 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
         memory,
         {
             "memory_history_messages": 40,
+            "memory_context_tokens": 49_152,
             "long_term_memory_enabled": True,
             "tools_enabled": True,
             "native_tool_calls": True,
@@ -142,7 +143,10 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     )
     assert "Fact watcher is off" in report
     assert "Posts 40/45 (1 shortened), tool notes 1/1" in report
-    assert "Recap 1/1" in report and f"{token_count(history)} transcript tokens" in report
+    transcript = history.removesuffix(history.recap)
+    assert f"{token_count(transcript)}/49152 transcript tokens" in report
+    assert f"Recap 1/1 eligible points, {token_count(history.recap)} tokens" in report
+    assert "32 points and 4096 prompt tokens" in report
     assert "1 long-term note" in report and "Last batch processed 7" in report
     assert all("request duplicated" not in m["content"] for m in messages)
     assert history.index("</previous_conversation>") < history.index("<channel_recap>")
@@ -171,7 +175,10 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     assert "give it alone, even if it repeats an earlier answer" in text
     assert "If they are tired or frustrated, keep it plain" in text
     assert "Posts 40/45 (1 shortened), tool notes 0/1" in text
-    assert "Recap 0/1" in text and "ticket office" not in text
+    assert "Recap 0/1 eligible points, 0 tokens" in text and "ticket office" not in text
+    fitted_history = next(m["content"] for m in final if isinstance(m["content"], Transcript))
+    assert f"{token_count(fitted_history)}/49152 transcript tokens" in text
+    assert "32 points and 4096 prompt tokens" in text
     assert "Recap 1/1" in report and "ticket office" in history
     schema_size = schema_tokens(schemas)
     prompt_size = sum(map(message_tokens, final)) + schema_size
@@ -230,6 +237,7 @@ def test_context_reports_inactive_tiers(setting: str, value: int, reason: str) -
     msg.guild = SimpleNamespace(id=22)
     messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Hi"))
     assert any(reason in m["content"] for m in messages)
+    assert all("32 points and 4096 prompt tokens" not in m["content"] for m in messages)
     memory.compaction_status.assert_not_called()
 
 
@@ -927,3 +935,123 @@ def test_recap_can_stand_alone_when_no_post_fits() -> None:
     assert "Recap 1/1" in text and "[open]" in text
     assert "The original message." not in text
     assert "Posts 0/1" in text
+    assert "0/1 transcript tokens" in text
+
+
+def test_room_reports_limits_without_an_eligible_recap() -> None:
+    """She can check all five ceilings without spending a tool round on context_status."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "17", "author": "Ash", "content": "Ready?"}
+    ])
+    memory.get_channel_recap.return_value = []
+    bot = _bot(memory, {"memory_context_tokens": 2705, "long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Any plans?"))
+    text = "\n".join(m["content"] for m in messages)
+    assert "/098304 base" in text and "032768 extra for tool rounds" in text
+    assert "/2705 transcript tokens" in text
+    assert "Recap 0/0 eligible points, 0 tokens" in text
+    assert "32 points and 4096 prompt tokens" in text
+
+
+@pytest.mark.parametrize("over", [0, 50])
+def test_meter_fits_a_full_million_token_request(over: int) -> None:
+    """The actual meter must fit even when the estimate was exactly full before rendering it."""
+    from context_budget import TurnDetails
+
+    limit = 1_000_000
+    bot = _bot(_Memory(), {"prompt_context_tokens": limit})
+    messages = [
+        {"role": "system", "content": "core"},
+        {"role": "system", "content": TurnDetails.render(["status " * 120], (0, 0, 0, 0))},
+        {"role": "user", "content": "hello"},
+    ]
+    content = sum(map(message_tokens, messages))
+    tools = [{"description": ""}]
+    tools[0]["description"] = "123" * (limit + over - content - schema_tokens(tools))
+    assert content + schema_tokens(tools) == limit + over
+    fitted = DameCurieBot._apply_prompt_budget(bot, messages, tools)
+    count = sum(map(message_tokens, fitted)) + schema_tokens(tools)
+    assert count <= limit and f"{count:06}/{limit:06}" in fitted[1]["content"]
+    assert fitted[0] == messages[0] and fitted[-1] == messages[-1]
+    assert DameCurieBot._apply_prompt_budget(bot, fitted, tools) == fitted
+
+
+def test_recap_that_enters_after_trimming_can_expand_the_usage_line() -> None:
+    """Showing a four-digit recap count can cost another token. Make room for it."""
+    from context_budget import ContextSnapshot
+
+    rows = [(False, "123" * 1700), (False, "456" * 1100 + "fresh")]
+    history = Transcript.render(rows, 1)
+    points = tuple(RecapLine(str(i), "123" * 216, 2) for i in range(5))
+    plan = RecapPlan(points, 1200, 2)
+    full = plan.apply(history, 4000)
+    goal = plan.apply(Transcript.render(rows[-1:], 1), 2400)
+    assert not full.recap and token_count(goal.recap) > 1000
+    report = ContextSnapshot(2, 0, (), len(points), "complete", 4000)
+    messages = [
+        {"role": "system", "content": "core"},
+        {"role": "user", "content": full},
+        {"role": "system", "content": report.report(full, None)},
+        {"role": "system", "content": "extra " * 60},
+        {"role": "user", "content": "question"},
+    ]
+    budget = sum(map(message_tokens, messages)) - token_count(full) + token_count(goal)
+    assert token_count(report.report(goal, None)) > token_count(messages[2]["content"])
+    bot = _bot(_Memory(), {"prompt_context_tokens": budget})
+    fitted = DameCurieBot._apply_prompt_budget(bot, messages)
+    assert sum(map(message_tokens, fitted)) <= budget
+    assert "fresh" in fitted[1]["content"] and fitted[1]["content"].included
+    assert f"{token_count(fitted[1]['content'].recap)} tokens" in fitted[2]["content"]
+
+
+def test_recap_spends_old_tool_rows_before_chat() -> None:
+    """Past tool output can fund a point without removing the oldest chat block."""
+    rows = [(False, f"line {i:02} " + "123" * 65) for i in range(15)]
+    rows.insert(10, (True, "tool " * 300))
+    rows.insert(13, (True, "recent result"))
+    history = Transcript.render(rows, 5)
+    plan = RecapPlan((RecapLine("one", "123" * 180, 16),), 512, 20)
+    fitted = plan.apply(history, token_count(history))
+    assert fitted.included == ("one",)
+    assert fitted.rows == tuple(rows[:10] + rows[11:])
+    assert token_count(fitted) <= token_count(history)
+
+
+def test_recap_does_not_measure_a_spare_chat_block_when_there_is_room(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full recap allowance never needs a second transcript with the oldest block removed."""
+    import context_budget
+
+    rows = [(False, f"line {i} " + "456" * 180) for i in range(20)]
+    history = Transcript.render(rows, 5)
+    plan = RecapPlan((RecapLine("one", "unresolved", 21),), 512, 25)
+    counter = Mock(wraps=token_count)
+    monkeypatch.setattr(context_budget, "token_count", counter)
+    fitted = plan.apply(history, token_count(history) + 512)
+    assert fitted.rows == history.rows and fitted.included == ("one",)
+    assert Transcript.render(rows[5:], 5) not in [call.args[0] for call in counter.call_args_list]
+
+
+def test_unused_recap_allocation_can_hold_another_saved_fact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A room without a recap need not leave its whole allocation unused."""
+    from context_budget import allocate
+
+    memory = _Memory(ltm=[{"content": "First " + "123" * 70}, {"content": "Second " + "456" * 70}])
+    memory.get_channel_memory = AsyncMock(return_value=[{"message_id": "17", "author": "Ash", "content": "Ready?"}])
+    memory.get_channel_recap.return_value = []
+    bot = _bot(memory, {"long_term_memory_enabled": True, "entity_memory_enabled": False})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    bot._control["memory_history_messages"] = 0
+    assert DameCurieBot._context_budget_plan(bot, msg, "Update?", []).budget_for("recap") == 0
+    bot._control["memory_history_messages"] = 40
+    plan = allocate(3000, disabled={"entity", "facts", "web"})
+    plan.tiers["ltm"].budget = 110
+    plan.tiers["recap"].budget = 200
+    monkeypatch.setattr(DameCurieBot, "_context_budget_plan", Mock(return_value=plan))
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Update?"))
+    text = "\n".join(m["content"] for m in messages)
+    assert "First 123" in text and "Second 456" in text
+    assert 110 < plan.tiers["ltm"].used <= 310

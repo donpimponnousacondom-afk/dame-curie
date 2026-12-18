@@ -624,3 +624,17 @@ def test_typing_expires_and_ignores_self_and_bots():
     assert [p["id"] for p in DameCurieBot._typing_in_channel(bot, channel.id)] == ["7"]
     bot._typing_users[str(channel.id)]["7"]["expires_at"] = 0
     assert DameCurieBot._typing_in_channel(bot, channel.id) == []
+
+
+def test_quiet_burst_preview_counts_tokens_and_marks_omissions() -> None:
+    """Keep compact phrases and label a dense line cut by the watch budget."""
+    from context_tokens import token_prefix
+
+    compact = "a" * 310
+    dense = "🪿🎷" * 90
+    first = _plain_followup(content=compact)
+    last = _plain_followup(content=dense)
+    last._watch_burst = [first, last]
+    lines = "\n".join(DameCurieBot._watch_burst_prompt_lines(_bot(), last))
+    assert compact in lines
+    assert token_prefix(dense, 96, "…") in lines and dense not in lines

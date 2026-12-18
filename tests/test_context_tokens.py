@@ -1,6 +1,7 @@
 """Verify the bundled DeepSeek tokenizer, stable estimates and Unicode-safe clipping."""
 
 import gzip
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -113,3 +114,16 @@ def test_context_controls_have_explicit_units() -> None:
         memory_tokens({"memory_context_tokens": -2})
     with pytest.raises(ValueError, match="prompt_context_tokens"):
         prompt_tokens({"prompt_context_tokens": False})
+
+
+@pytest.mark.parametrize("clip", [token_prefix, trim_middle])
+def test_first_cut_encodes_the_source_only_once(
+    clip: Callable[[str, int], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reuse the initial encoding while cutting. Do not retain source text or IDs in the count cache."""
+    original = context_tokenizer()
+    observed = Mock(wraps=original)
+    monkeypatch.setattr(context_tokens, "context_tokenizer", lambda: observed)
+    text = ("prefix " if clip is token_prefix else "middle ") + "多言語🎺☃" * 1000
+    assert token_count(clip(text, 128)) <= 128
+    assert sum(call.args[0] == text for call in observed.encode.call_args_list) == 1

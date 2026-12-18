@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import guild_onboarding as gob
 from bot_tools import ServerSetupTool
+from context_tokens import token_count
 
 PAYLOAD = {
     "enabled": True,
@@ -173,6 +174,31 @@ def test_picker_messages_carry_ids_and_preferences():
     assert "o1" in user and "Announcements" in user
     assert "ai only" in user
     assert "you are a cat" in messages[0]["content"]
+
+
+def test_picker_messages_budget_personality_and_preferences_separately() -> None:
+    """Mark each shortened excerpt without dropping choices or cutting a Unicode character."""
+    text = "夜🌌" * 600
+    system, user = gob.build_picker_messages("Test", _prompts(), personality=text, preferences=text)
+    persona = system["content"].split("Your personality:\n", 1)[1].split("\n\n", 1)[0]
+    guidance = user["content"].split("bias the picks like this: ", 1)[1].split("\nHere are the prompts", 1)[0]
+    marker = "\n... (truncated)"
+    for preview, limit in ((persona, 384), (guidance, 128)):
+        assert preview.endswith(marker)
+        assert text.startswith(preview.removesuffix(marker))
+        assert limit - 5 <= token_count(preview) <= limit
+    assert user["content"].endswith(gob.describe_prompts(_prompts(), set()))
+
+
+def test_picker_messages_keep_compact_text_past_old_character_limits() -> None:
+    """Repeated words that fit the token budget reach the picker unchanged."""
+    persona = "word " * 280 + "end"
+    guidance = "word " * 100 + "end"
+    assert len(persona) > 1200 and token_count(persona) <= 384
+    assert len(guidance) > 400 and token_count(guidance) <= 128
+    system, user = gob.build_picker_messages("Test", _prompts(), personality=persona, preferences=guidance)
+    assert persona in system["content"]
+    assert guidance in user["content"]
 
 
 # --- the server_setup tool itself ------------------------------------------

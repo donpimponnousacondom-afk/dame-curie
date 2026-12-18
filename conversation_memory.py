@@ -436,9 +436,10 @@ def summary_prompt(
         "Capture what changed, who did what, the latest correction, an unfinished task or the next agreed step. "
         "Keep distinctive names, concrete details and outcomes. Do not copy the same point into both lists. "
         "Leave routine chatter out. Old R lines are background. Unchanged points carry forward automatically. "
-        'When a new post updates an earlier point, add "replaces":["R1"] with its actual R label. '
-        'Keep each commitment separate. A correction to open work uses "replaces":["R1"] and "open":true. '
-        'Restate what is still due. Use "resolves":["R1"] with "open":false instead only for completion or cancellation. '
+        'Use "replaces":["R1"] with the actual R label to update a point. '
+        "Update each existing open commitment in a separate entry with exactly one R label. "
+        'To correct it, keep "open":true and restate what is still due. '
+        'For completion or cancellation use "resolves":["R1"] with "open":false instead. '
         "Quote the new evidence for that outcome. Never close work by omission. "
         "R and F lines are context only. Only cite new numbered lines. "
         "A named bot talking to someone counts. Name who said or did what. "
@@ -554,7 +555,8 @@ def verified_notes(
             raise EvidenceError(f"{section} note {index} must resolve only earlier R labels")
         if resolves and (section != "recap" or item.get("open") is not False):
             raise EvidenceError(f"{section} note {index} needs a closed recap to resolve open work")
-        for key in replaces + resolves:
+        labels = replaces + resolves
+        for key in labels:
             if key in changed:
                 raise EvidenceError(f"{section} note {index} uses {key} more than once")
             changed.add(key)
@@ -576,6 +578,10 @@ def verified_notes(
                 raise EvidenceError(
                     f"recap note {index} can replace only an earlier point"
                 )
+            elif target.open and len(labels) != 1:
+                raise EvidenceError(
+                    f"recap note {index} must update open point {key} separately with exactly one R label"
+                )
             elif key in resolves and not target.open:
                 raise EvidenceError(f"recap note {index} cannot resolve closed point {key}")
             elif key in replaces and target.open and not is_open:
@@ -584,7 +590,7 @@ def verified_notes(
             Note(
                 summary,
                 sources,
-                tuple(prior[key].id for key in replaces + resolves),
+                tuple(prior[key].id for key in labels),
                 quote,
                 open=is_open,
             )
