@@ -363,6 +363,7 @@ KNOWN_TOOLS = [
     "see_video",
     "youtube",
     "send_file",
+    "post_update",
     "send_message",
     "send_meme",
     "send_media",

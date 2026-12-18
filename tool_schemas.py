@@ -53,7 +53,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 # parameter schemas only - descriptions are attached from tool.get_description()
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "send_message", "react", "search_messages", "lookup_user", "web_search",
+        "send_message", "post_update", "react", "search_messages", "lookup_user", "web_search",
         "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
@@ -451,6 +451,10 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         },
         ["objective", "search_queries"],
     ),
+    "post_update": _obj(
+        {"content": _str("A brief plan, finding or next step for the current chat.")},
+        ["content"],
+    ),
     "send_message": _obj(
         {
             "channel_id": _str(
@@ -669,6 +673,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
 # Tools whose output is fed back to the model in a fresh turn.
 RESULT_TOOL_NAMES: frozenset[str] = frozenset(
     {
+        "post_update",
         "image_generator",
         "lookup_user",
         "manage_plugin",
@@ -813,7 +818,7 @@ def contract_groups(names: list[str]) -> dict[str, list[str]]:
 EXPLANATION_PARAM: dict[str, Any] = {
     "type": "string",
     "description": (
-        "The reason for this call. One sentence, plain text. The user sees it as a progress line."
+        "Give the reason in one sentence. This does not send a chat message."
     ),
 }
 

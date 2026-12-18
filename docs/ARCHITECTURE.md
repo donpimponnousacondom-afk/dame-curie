@@ -93,6 +93,22 @@ Native tool admission caps **10 calls**, **16,000 UTF-8 bytes per call's argumen
 
 Foreground turns have **no aggregate output-token cap and no default attempt limit**. An explicit `turn_generation_attempt_budget` remains enforced. The default deadline is **600 seconds**; `turn_deadline_seconds` can configure it. These local limits never add or change provider request parameters. The turn deadline bounds AI calls, tools and descendant jobs. Work is not promised to survive it. Terminal reasoning-only responses stay terminal without automatic fallback or recovery; root has not decided to change that policy.
 
+### Progress during a request
+
+The model can use `post_update` in the current Discord chat and continue the turn.
+It can send a short plan before a build and share findings as it works.
+Each update runs before other tools in its batch. Discord must accept it before they start.
+The model receives results in the original call order. A failure includes a reason for each skipped call.
+An explanation goes to the trace. An optional live display can show it temporarily.
+The chat instructions distinguish a selected memory excerpt from a confirmed write.
+
+A direct request from a person in a server gets a status notice after 60 seconds of silence.
+Further notices wait at least 120 seconds. Model updates postpone notices for at least 60 seconds.
+The notice gives elapsed time, the current stage and a count of tool rounds. It contains no tool arguments.
+The timer stops before a final reply and on interruption. A new direct ping from the same person can interrupt work.
+The timer skips DMs, ambient chat, background jobs and servers with a live display or explicit `!progress off`.
+Disabling `post_update` or `send_message` also disables the timer. The command prefix follows the instance setting.
+
 ## Commands, jobs and acceptance
 
 Default command prefix is `!`; an instance may configure another prefix. `!bg GOAL` preserves free prose and uses the configured main provider. `!bg -- GOAL` is also accepted. The command rejects `--provider` and `--model`. Model-facing `spawn_background` accepts `goal` and optional `context`; it rejects provider/model selection. Change request settings through provider configuration, not command or tool arguments. This describes the current command interface. It does not retire the main, autonomy or auxiliary roles. Support for complete distinct-role profiles remains an unresolved source contract; current endpoint/credential restrictions do not establish an approved feature removal. Background jobs keep their whole step history until it nears the model's context window. When the next prompt would reach `bg_compact_at_tokens` input tokens (default 180,000, about 70% of a 256k window), the configured main model writes a progress summary of the older steps. The summary replaces them, and up to 4 newest steps stay word for word, fewer when they alone would reach the limit. A fifth of the limit, at most 16,000 tokens, is reserved for the summary, and the estimated size of the tool schemas (3 characters per token) is counted. The summary call may use the rest of the job time; its AI slot wait stays capped at 600 seconds. The summary is an assistant message, the model's own notes, and the job thread gets the full summary text. Each compaction is logged and posted to the job thread. The job fails with the exact cause when the history has one step, when the newest step alone or the compacted prompt still reaches the limit, or when the compaction call fails. Jobs reuse tools, permissions, delivery and canonical personality/server prompt. They are not an independent credential sandbox. Goal/context is user-role content, not system policy.

@@ -269,6 +269,10 @@ class Transcript(str):
             # Chess records and older calls have only a text field.
             return str(row.get("content") or "")
         result = str(outcome).removeprefix(f"Tool {name}: ")
+        if name == "post_update" and result.startswith("Posted to this chat."):
+            ids = row.get("tool_message_ids")
+            if ids and replies.issuperset(ids):
+                return None
         if name == "send_message" and result.startswith("__MESSAGE_SENT__\n"):
             # The acknowledgement can also cover a partial send.
             result = result.removeprefix("__MESSAGE_SENT__\n")

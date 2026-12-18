@@ -4688,13 +4688,33 @@ def forget_shell_progress(bot, message) -> None:
             store.pop(key, None)
 
 
+class PostUpdateTool(Tool):
+    """Deliver a progress message in the current room and continue this turn."""
+
+    def get_description(self) -> str:
+        """Explain when the model should keep the turn open."""
+        return (
+            "Post a short message here and keep working. Use this before a site build, "
+            "an investigation or other multi-step work. It runs before sibling tools. "
+            "Send another update when you have a useful finding or the plan changes."
+        )
+
+    async def execute(self, message: Message, content: str = "") -> str:
+        """Use the same Discord delivery path as text beside a working tool call."""
+        if not isinstance(content, str) or not content.strip():
+            return "Error - post_update needs a nonempty content string."
+        if not await self.bot._post_progress_update(message, content):
+            return "Error - post_update had no visible text to send."
+        return "Posted to this chat. Continue the work."
+
+
 class SendMessageTool(Tool):
     """Send a reply to the current message with Discord markdown formatting."""
 
     def get_description(self):
         return (
-            "Send a message to the current chat. Default: one call per turn with the full reply. "
-            "You can call this more than once if you actually want separate Discord messages; do not split a normal reply. "
+            "Send a finished reply or a question that needs an answer before work can continue. "
+            "This ends the turn. You can send separate messages when requested. "
             "Content supports Discord markdown: **bold**, *italic*, `code`, ```code blocks```, > quotes, bullet lists. "
             "Params: content (required), reply (optional bool, default true - Discord "
             "quote-reply is on; pass false only for a standalone line with no quote), "

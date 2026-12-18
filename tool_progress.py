@@ -37,11 +37,16 @@ import logging
 import time
 from typing import Any
 
+import aiohttp
+import discord
+
+from error_reporting import describe_failure
+from response_observability import harness_block, notice_send, send_harness
+
 logger = logging.getLogger(__name__)
 
 # Cosmetic progress tasks remain detached and need a strong reference until
 # they finish. Final reply delivery is awaited by its originating turn.
-from response_observability import harness_block, notice_send  # noqa: E402
 from utils import _spawn_background as _fire_and_forget  # noqa: E402
 
 
@@ -150,6 +155,60 @@ def _latest_complete_sentence(text: str) -> str:
                 start = j + 1
                 break
     return text[start : last_end + 1].strip()
+
+
+class TurnStatus:
+    """Report a long wait during a direct request without exposing tool inputs or model text."""
+
+    FIRST_DELAY = 60.0
+    REPEAT_DELAY = 120.0
+
+    def __init__(self, bot: Any, message: discord.Message) -> None:
+        """Start one timer for the entire turn, including the first response."""
+        self.bot = bot
+        self.message = message
+        self.started = asyncio.get_running_loop().time()
+        self.due = self.started + self.FIRST_DELAY
+        self.owner = asyncio.current_task()
+        self.ready = asyncio.Event()
+        self.ready.set()
+        self.stage = "Preparing the request."
+        self.rounds = 0
+        self.task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        """Recheck the deadline after each wait because a model update can move it."""
+        loop = asyncio.get_running_loop()
+        while True:
+            await self.ready.wait()
+            remaining = self.due - loop.time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                continue
+            if self.owner.cancelling() or self.owner.done():
+                return
+            elapsed = int(loop.time() - self.started)
+            text = f"Still working after {elapsed} s. {self.stage}"
+            if self.rounds:
+                text += f" Tool rounds finished: {self.rounds}."
+            try:
+                with notice_send():
+                    await send_harness(
+                        self.bot, self.message.channel, text, allowed_mentions=discord.AllowedMentions.none()
+                    )
+            except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
+                cause = f"The harness could not send a timed status update ({describe_failure(exc)})."
+                logger.error("%s", cause)
+                self.bot._failure_notices.record(str(self.message.channel.id), cause)
+                return
+            self.due = loop.time() + self.REPEAT_DELAY
+
+    async def stop(self) -> None:
+        """Join the timer before a reply or an interruption releases this channel."""
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+        if not self.task.cancelled():
+            self.task.result()
 
 
 class ToolProgress:
