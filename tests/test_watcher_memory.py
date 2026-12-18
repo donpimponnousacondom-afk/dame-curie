@@ -262,3 +262,56 @@ def test_profile_honours_the_same_saved_settings_as_shared_recall(
         == expected
     )
     memory._db.close()
+
+
+@pytest.mark.parametrize("expires", [False, True])
+def test_repeating_a_fact_preserves_tags_and_expiry(
+    tmp_path: Path, expires: bool
+) -> None:
+    """A watcher default must not erase a saved expiry or make an expiring fact permanent in a profile."""
+    memory = RAGMemoryManager(str(tmp_path))
+    row = {"scope": "user:1", "source_user_id": "1", "content": "Uses a bike"}
+    cid = asyncio.run(memory.add_shared_context(row))
+    fields = {"tags": ["travel"], "expires_at": "2030-01-01"}
+    assert asyncio.run(memory.update_shared_context(cid, fields))
+    entry = {**row, "source_message_id": "23"}
+    if expires:
+        entry.update(tags=[], expires_at="")
+    assert asyncio.run(memory.add_shared_context(entry)) == cid
+    (saved,) = asyncio.run(memory.list_shared_context())
+    assert fields.items() <= saved.items()
+    assert saved["source_message_id"] == "23" and entry["expires_at"] == "2030-01-01"
+    memory._db.close()
+
+
+@pytest.mark.parametrize("command", ["private", "global"])
+def test_context_edit_conflict_is_reported_without_losing_either_fact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """A conflicting visibility request gets a direct answer. Neither row changes."""
+    memory = RAGMemoryManager(str(tmp_path))
+    one = {
+        "scope": "global",
+        "source_user_id": "1",
+        "content": "Uses a bike",
+        "visibility": "shared",
+    }
+    shared = asyncio.run(memory.add_shared_context(one))
+    private = asyncio.run(memory.add_shared_context({**one, "visibility": "private"}))
+    before = asyncio.run(memory.list_shared_context())
+    bot = SimpleNamespace(memory=memory, _is_admin=lambda _id: True)
+    msg = SimpleNamespace(
+        channel=SimpleNamespace(id=1),
+        guild=SimpleNamespace(id=2),
+        author=SimpleNamespace(id=1),
+    )
+    output = AsyncMock()
+    monkeypatch.setattr("bot.send_harness", output)
+    target = shared if command == "private" else private
+    asyncio.run(DameCurieBot._handle_context_command(bot, msg, f"{command} {target}"))
+    assert (
+        "already exists" in output.await_args.args[2]
+        and "unchanged" in output.await_args.args[2]
+    )
+    assert asyncio.run(memory.list_shared_context()) == before
+    memory._db.close()

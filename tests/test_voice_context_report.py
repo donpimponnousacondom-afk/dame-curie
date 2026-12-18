@@ -29,6 +29,7 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
     """A changed name keeps her ID. A namesake cannot answer for her."""
     bot = voice_bot
     bot._control.update(vc_memory_history_messages=5, vc_cross_context_enabled=True)
+    bot._jailbreak_enabled = lambda guild_id: True
     bot.memory.get_channel_memory.return_value = [
         {"author": "gone", "content": "outside the window"},
         {"author": "Curie", "author_id": "2", "content": "a" * 220},
@@ -57,6 +58,8 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
     assert "Entries shortened to 220 characters: 2." in report
     assert "Shared notes shown: 1." in report and "selected fact" in report
     assert "No rolling room recap" in report
+    assert "Do not speak the IDs or bracket labels" in report
+    assert report.endswith(bot_module.JAILBREAK_PROMPT_VC)
     assert [row["role"] for row in messages[1:]] == [
         "user",
         "assistant",
@@ -66,7 +69,8 @@ def test_voice_prompt_identifies_speakers_and_marks_previews(
         "user",
     ]
     assert messages[1]["content"] == "Curie(2): " + "a" * 220
-    assert messages[2]["content"] == "you/Dame Curie(1) [shortened]: " + "b" * 220
+    assert messages[2]["content"] == "b" * 220
+    assert messages[3]["content"] == "older reply"
     assert messages[4]["content"] == "Curie: [voice] hi"
     assert messages[5]["content"] == "[Tool] [shortened]: shell: " + "c" * 213
     assert messages[-1]["content"] == "Curie(2) said (voice, 1.5s): and now?"

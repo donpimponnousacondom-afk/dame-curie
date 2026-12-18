@@ -131,3 +131,33 @@ def test_wait_timer_is_visible_only_when_armed(
     assert "Each post_update keeps this turn open." in prompt
     if enabled:
         assert "after 60s" in prompt and "120s intervals" in prompt
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_tool_rounds_keep_the_entire_previous_http_prefix(
+    cache_bot: SimpleNamespace, native: bool
+) -> None:
+    """An ordinary tool must not change earlier budget text, live input or previous tool results."""
+    cache_bot._observed_turns = []
+    configure_dispatch(cache_bot, native_continuations=native)
+    responses = []
+    for index in range(2):
+        call = tool_call(
+            "search_notes", query=f"boat {index}", explanation="Check the notes."
+        )
+        call["id"] = f"query-{index}"
+        assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+        response = FakeResponse()
+        response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
+        responses.append(response)
+    session = FakeSequenceSession([*responses, FakeResponse()])
+    cache_bot.ai_provider._session = session
+    message = Message()
+    message.mentions = []
+    asyncio.run(DameCurieBot._handle_message(cache_bot, message))
+    initial, first, second = session.payloads
+    for earlier, later in ((initial, first), (first, second)):
+        assert earlier["tools"] == later["tools"]
+        assert later["messages"][-1]["role"] == ("tool" if native else "user")
+        assert json.dumps(later["messages"][:-2]) == json.dumps(earlier["messages"])
+        assert "Harness budget" in json.dumps(earlier["messages"])

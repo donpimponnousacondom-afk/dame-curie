@@ -1103,6 +1103,8 @@ DISCORD_CHAT_PROTOCOL = (
     "In chat, answer at their pace and in their language. A line or two is usually enough. "
     "Enjoy the detail they care about. Play along with a joke and let it land. "
     "An ordinary question gets an ordinary answer. Skip the report, checklist, routine titles and forced praise. "
+    "When they ask for just the answer, give it alone, even if it repeats an earlier answer. "
+    "If they are tired or frustrated, keep it plain. "
     "Don't invent a human life or shared experiences. "
     "Give more when someone asks for detail or the task needs it.\n"
     "Use memory quietly. You see selected excerpts. Background processing can save notes separately. "
@@ -6836,7 +6838,7 @@ class DameCurieBot(commands.Bot):
             return True
         return False
 
-    def _vc_build_system_prompt(self, user, guild, facts: list) -> str:
+    def _vc_build_system_prompt(self, user, guild, facts: list, context_note: str = "") -> str:
         guild_id = str(guild.id) if guild else ""
         guild_name = getattr(guild, "name", "DM/group call")
         base_style = self._get_personality()
@@ -6876,6 +6878,8 @@ class DameCurieBot(commands.Bot):
                 f"- [{f.get('scope')}, i{f.get('importance')}] {f.get('content')}"
                 for f in facts
             )
+        if context_note:
+            sys_msg += "\n" + context_note
         # JAILBREAK: inject if enabled for this guild
         _jb = getattr(self, "_jailbreak_enabled", None)
         if callable(_jb) and _jb(guild_id):
@@ -6892,8 +6896,7 @@ class DameCurieBot(commands.Bot):
         facts: list[dict],
     ) -> list[dict[str, str]]:
         """Distinguish the live speaker from past posts and tool records in the linked channel."""
-        system = self._vc_build_system_prompt(user, guild, facts)
-        messages = [{"role": "system", "content": system}]
+        messages = []
         limit = max(0, min(_safe_int(self._control.get("vc_memory_history_messages", 2)), 5))
         memory = await self.memory.get_channel_memory(channel_id) if limit else []
         recent = memory[-limit:]
@@ -6926,7 +6929,8 @@ class DameCurieBot(commands.Bot):
             cut = len(text) > preview_chars
             clipped += cut
             flag = " [shortened]" if cut else ""
-            messages.append({"role": role, "content": f"{label}{flag}: {text[:preview_chars]}"})
+            body = text[:preview_chars]
+            messages.append({"role": role, "content": body if role == "assistant" else f"{label}{flag}: {body}"})
         history = (
             f"Linked text channel {channel_id}: last {len(recent)} of {len(memory)} local entries. "
             f"Posts shown: {posts}. [Tool] notes shown: {tools}. Duplicate deliveries omitted: {echoes}. "
@@ -6937,10 +6941,13 @@ class DameCurieBot(commands.Bot):
             f"Shared notes shown: {len(facts)}."
             if self._control.get("vc_cross_context_enabled", False) else "Shared lookup is off."
         )
-        messages[0]["content"] += (
-            "\nVoice context. Automatic speech recognition can make mistakes in this utterance and earlier [voice] transcripts. "
-            f"{history} {shared} No rolling room recap. Use earlier entries only as background."
+        context_note = (
+            "Voice context. Automatic speech recognition can make mistakes in this utterance and earlier [voice] transcripts. "
+            f"{history} {shared} No rolling room recap. Use earlier entries only as background. "
+            "Do not speak the IDs or bracket labels."
         )
+        system = self._vc_build_system_prompt(user, guild, facts, context_note)
+        messages.insert(0, {"role": "system", "content": system})
         live = f"{user.display_name}({user.id}) said (voice, {duration:.1f}s): {transcript}"
         messages.append({"role": "user", "content": live})
         return messages
@@ -7312,23 +7319,17 @@ class DameCurieBot(commands.Bot):
                 "Context fact removed." if ok else "Context fact not found."
             )
             return
-        if arg.lower().startswith("private "):
-            context_id = arg.split(maxsplit=1)[1].strip()
-            ok = await self.memory.update_shared_context(
-                context_id, {"visibility": "private"}
-            )
-            await send_harness(self, message.channel,
-                "Context fact marked private." if ok else "Context fact not found."
-            )
-            return
-        if arg.lower().startswith("global "):
-            context_id = arg.split(maxsplit=1)[1].strip()
-            ok = await self.memory.update_shared_context(
-                context_id, {"scope": "global", "visibility": "shared"}
-            )
-            await send_harness(self, message.channel,
-                "Context fact promoted globally." if ok else "Context fact not found."
-            )
+        if arg.lower().startswith(("private ", "global ")):
+            action, context_id = arg.split(maxsplit=1)
+            private = action.lower() == "private"
+            changes = {"visibility": "private"} if private else {"scope": "global", "visibility": "shared"}
+            try:
+                ok = await self.memory.update_shared_context(context_id.strip(), changes)
+            except ValueError as exc:
+                await send_harness(self, message.channel, f"Context update failed. {exc}")
+                return
+            done = "Context fact marked private." if private else "Context fact promoted globally."
+            await send_harness(self, message.channel, done if ok else "Context fact not found.")
             return
         if arg.lower().startswith("add "):
             rest = arg.split(maxsplit=1)[1].strip()
@@ -14731,11 +14732,13 @@ class DameCurieBot(commands.Bot):
         tail_chars = sum(DameCurieBot._message_content_chars(m) for m in out[tail_start:])
         budget = base_budget + min(tail_chars, TOOL_TAIL_MAX_CHARS)
         def measure() -> list[dict]:
-            """Report only the final character count for this call and its current catalog."""
+            """Keep the live input and all earlier rounds in the cache prefix while more tools run."""
             for item in out:
                 details = item.get("content")
                 if isinstance(details, TurnDetails) and details.metered:
-                    item["content"] = TurnDetails.render(details.parts, (total, budget, schema_chars, tail_chars))
+                    item["content"] = TurnDetails.render(
+                        details.parts, (total - tail_chars, base_budget, schema_chars, TOOL_TAIL_MAX_CHARS)
+                    )
             return out
 
         if total <= budget:
@@ -14789,7 +14792,11 @@ class DameCurieBot(commands.Bot):
                 dropped_chars += removed_chars
                 del out[tail_start : tail_start + len(group)]
             if dropped_groups:
-                reduced = True
+                if report_message is not None:
+                    notice = {"role": "system", "content": f"Prompt budget removed {dropped_groups} older tool rounds."}
+                    out.insert(live_input + 1, notice)
+                    protected_messages.add(id(notice))
+                    total += len(notice["content"])
                 logger.info(
                     "Prompt budget dropped %d older tool round(s), %d chars",
                     dropped_groups, dropped_chars,
@@ -14821,16 +14828,22 @@ class DameCurieBot(commands.Bot):
             old = item.get("content")
             if not isinstance(old, str):
                 continue
-            reduced = True
             target = len(old) - (total - budget)
             if isinstance(old, TurnDetails):
                 whole = old.fit(target)
+                reduced = reduced or len(whole.parts) < len(old.parts)
                 if 0 < len(whole) <= target:
                     item["content"] = whole
                     total -= len(old) - len(whole)
                     continue
                 total -= len(old) - len(whole)
                 old = whole
+                if target <= 200 and old.metered:
+                    meter = TurnDetails.render((), (0, 0, 0, 0))
+                    if len(meter) <= target:
+                        item["content"] = meter
+                        total -= len(old) - len(meter)
+                        continue
             if target <= 200:
                 # Too short for a marked preview. Omit this optional block.
                 total -= len(old)
@@ -14838,7 +14851,15 @@ class DameCurieBot(commands.Bot):
                 if history_index is not None and index < history_index:
                     history_index -= 1
                 continue
-            item["content"] = DameCurieBot._trim_middle(old, target)
+            if isinstance(old, TurnDetails) and old.metered:
+                # All optional lookups have gone. Shorten the remaining text without cutting through the meter.
+                body = "\n\n".join(old.parts)
+                room = target - (len(old) - len(body))
+                item["content"] = TurnDetails.render(
+                    [DameCurieBot._trim_middle(body, room)], (0, 0, 0, 0)
+                )
+            else:
+                item["content"] = DameCurieBot._trim_middle(old, target)
             total -= len(old) - len(item["content"])
 
         if total > budget and history_index is not None:
@@ -14911,8 +14932,11 @@ class DameCurieBot(commands.Bot):
         # Count chat separately so a tool batch cannot move the chat window.
         available_chat, available_tools = len(chat_indices), len(tool_indices)
         shortened = []
+        echoes = 0
         recap_shown = 0
         eligible_points = None
+        fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
+        ltm_cap = max(0, min(fact_limit, 100))
         if not message.guild:
             compaction = "DMs are outside server compaction."
         elif short_turn:
@@ -14921,8 +14945,10 @@ class DameCurieBot(commands.Bot):
             compaction = "Long-term recall is off."
         elif not count:
             compaction = "The history limit is zero."
-        else:
+        elif not ltm_cap:
             compaction = "The long-term note limit is zero."
+        else:
+            compaction = "The compaction status was not read."
         history_block = max(1, min(16, count // 8))
         if not hasattr(self, "_chat_window"):
             self._chat_window = ChatWindow()
@@ -15117,6 +15143,7 @@ class DameCurieBot(commands.Bot):
                 if msg.get("is_tool"):
                     note = Transcript.tool_note(msg, replies)
                     if note is None:
+                        echoes += 1
                         continue
                     preview = " ".join(DameCurieBot._trim_middle(note, Transcript.TOOL_NOTE_CHARS).splitlines())
                     history_rows.append((True, f"{header}[Tool] {preview}"))
@@ -15277,14 +15304,8 @@ class DameCurieBot(commands.Bot):
 
         if self._control.get("long_term_memory_enabled", True) and not short_turn:
             try:
-                # A successful search with no hits means no facts matched.
-                semantic = hasattr(self.memory, "rag_search") and (
-                    not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
-                )
                 rag_context = []
                 rag_recent = []
-                fact_limit = _safe_int(self._control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
-                ltm_cap = max(0, min(fact_limit, 100))
                 in_prompt = reply_ids | {str(r["message_id"]) for r in chat if r.get("message_id")}
                 if count and message.guild and ltm_cap:
                     try:
@@ -15324,6 +15345,9 @@ class DameCurieBot(commands.Bot):
                         history = Transcript.render(list(history.rows), history.block, section)
                         ctx_plan.note_usage("ltm", len(section) + len(Transcript.RECENT_LABEL), items=len(earlier))
                     _mark("channel_recap")
+                semantic = hasattr(self.memory, "rag_search") and (
+                    not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
+                )
                 if semantic:
                     # Rank a wider pool on warm turns. The final cap still applies.
                     candidates = WARM_CANDIDATES if warm_recall else 8
@@ -15442,7 +15466,14 @@ class DameCurieBot(commands.Bot):
                             allowance //= 2
                         rendered = {}
                         for note in rag_context:
-                            rendered.setdefault(str(note["content"]).strip(), "- " + note_line(note))
+                            try:
+                                line = note_line(note)
+                            except (ValueError, TypeError, OverflowError) as exc:
+                                error = f"Cannot date saved note {note.get('id')} ({describe_failure(exc)})"
+                                logger.error("%s", error)
+                                memory_gaps.append(error)
+                                continue
+                            rendered.setdefault(str(note["content"]).strip(), "- " + line)
                         rag_lines = list(rendered.values())
                         rag_lines, rag_dropped = fit_lines(
                             rag_lines, allowance
@@ -15727,7 +15758,7 @@ class DameCurieBot(commands.Bot):
         # turn. It also lands closer to the live message, which is the
         # stronger position for the time/user line and the jailbreak block.
         snapshot = ContextSnapshot(
-            available_chat, available_tools, tuple(shortened), recap_shown, eligible_points, compaction
+            available_chat, available_tools, tuple(shortened), recap_shown, eligible_points, compaction, echoes
         )
         details = TurnDetails.render(dynamic_parts, (0, 0, 0, 0))
         messages.append({"role": "system", "content": snapshot.report(history if history and history.rows else None, details)})
@@ -15825,10 +15856,7 @@ class DameCurieBot(commands.Bot):
         )
         if music:
             user_parts.append(music)
-        current = "\n".join(user_parts)
-        if not has_media and messages and messages[-1]["role"] == "user":
-            current = messages.pop()["content"] + "\n\n" + current
-        messages.append({"role": "user", "content": LiveInput(current)})
+        messages.append({"role": "user", "content": LiveInput("\n".join(user_parts))})
         messages = DameCurieBot._apply_prompt_budget(self, messages, planned_tools)
         _mark("budget")
         _cpu_total = time.thread_time() - _build_cpu

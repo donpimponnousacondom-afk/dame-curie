@@ -104,12 +104,15 @@ class SearchNotesTool(Tool):
                     "Error: before must be an existing local date in YYYY-MM-DD format."
                 )
         hits = self.bot.memory.find_global_notes(query.strip(), before=before)
+        matches = "match" if len(hits) == 1 else "matches"
         lines = [
-            f"Saved global notes only. {len(hits)} literal matches. Source dates refer to cited posts. "
+            f"Saved global notes only. {len(hits)} literal {matches}. Source dates refer to cited posts. "
             "A save date alone cannot establish when something happened. A miss does not rule out an event."
         ]
         for hit in hits[offset : offset + cap]:
             text = note_line(hit)
+            if hit["downvotes"]:
+                text = "[downvoted] " + text
             if len(text) > NOTE_PREVIEW_CHARS:
                 text = text[:NOTE_PREVIEW_CHARS] + " [shortened]"
             lines.append("- " + text)

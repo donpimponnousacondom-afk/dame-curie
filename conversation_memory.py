@@ -186,6 +186,13 @@ class Room:
     remaining: Iterator[tuple[list[Post], str]] | None = None
     added: int = 0
 
+    def rejected_versions(self) -> set[tuple[str, str]]:
+        """Check every rejected version across split retries, including earlier edits of the same post."""
+        if not self.failed_inputs:
+            return set()
+        record = json.loads(self.failed_inputs)
+        return set(record["batch"].items()).union((mid, digest) for mid, digest in record["previous"])
+
 
 def pending_posts(
     db: sqlite3.Connection,
@@ -294,7 +301,7 @@ def scheduled_batches(
     if not room.split_at or not room.failed_inputs:
         yield from batches(posts)
         return
-    failed = json.loads(room.failed_inputs)
+    failed = json.loads(room.failed_inputs)["batch"]
     remaining = [p for p in posts if failed.get(p.id) == p.digest]
     others = [p for p in posts if failed.get(p.id) != p.digest]
     if len(remaining) == 1:

@@ -97,6 +97,8 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     assert [s["function"]["name"] for s in schemas] == ["context_status"]
     assert "channel_id" not in schemas[0]["function"]["parameters"]["properties"]
     text = "\n".join(m["content"] for m in payload["messages"])
+    assert "give it alone, even if it repeats an earlier answer" in text
+    assert "If they are tired or frustrated, keep it plain" in text
     assert "Posts 40/45 (1 shortened), tool notes 0/1" in text
     assert "Recap 0/1" in text and "ticket office" not in text
     assert "Recap 1/1" in report and "ticket office" in history
@@ -112,13 +114,12 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
         {"role": "user", "content": "Some results"},
     ]
     with_tail = DameCurieBot._apply_prompt_budget(bot, final + tail, schemas)
-    round_size = sum(len(m["content"]) for m in tail)
-    next_text = "\n".join(m["content"] for m in with_tail)
-    assert f"{prompt_size + round_size:7}/{72000 + round_size:7}" in next_text
-    assert f"{round_size:7} for the current tool rounds" in next_text
+    assert with_tail == final + tail
+    assert f"{96000:7} extra for tool rounds" in text
 
 
-def test_lost_lookup_is_reported_as_missing_after_more_tools() -> None:
+@pytest.mark.parametrize("over", [50, 260])
+def test_lost_lookup_is_reported_as_missing_after_more_tools(over: int) -> None:
     """Do not cut an earlier note into two unrelated halves or count it as present."""
     fact = "BEGIN_NOTE" + "middle " * 120 + "END_NOTE"
     bot = _bot(_Memory(ltm=[{"content": fact}]), {"long_term_memory_enabled": True})
@@ -128,7 +129,7 @@ def test_lost_lookup_is_reported_as_missing_after_more_tools() -> None:
     size = sum(len(m["content"]) for m in messages)
     schema = [{"description": ""}]
     schema[0]["description"] = "z" * (
-        72000 - size + 260 - len(json.dumps(schema, separators=(",", ":")))
+        72000 - size + over - len(json.dumps(schema, separators=(",", ":")))
     )
     assert fact in "\n".join(m["content"] for m in messages)
     final = DameCurieBot._apply_prompt_budget(bot, messages, schema)
@@ -136,6 +137,12 @@ def test_lost_lookup_is_reported_as_missing_after_more_tools() -> None:
     assert "BEGIN_NOTE" not in text and "END_NOTE" not in text
     assert "Lookups trimmed: none" in text
     assert "1 long-term note" not in text
+    fitted = sum(len(m["content"]) for m in final) + len(
+        json.dumps(schema, separators=(",", ":"))
+    )
+    assert (
+        f"Harness budget in characters, excluding media: {fitted:7}/{72000:7}" in text
+    )
 
 
 @pytest.mark.parametrize(
@@ -465,9 +472,152 @@ def test_missing_original_is_reported_across_restart(
     manager._db.close()
     manager = RAGMemoryManager(str(tmp_path))
     status = manager.compaction_status("20", "10")
-    assert f"Compaction gap: {3 if change == 'aged' else 1} original" in status
+    if change == "edited":
+        assert "Compaction gap" not in status and "1 edited" in status
+    else:
+        assert f"Compaction gap: {3 if change == 'aged' else 1} original" in status
     assert "Retry eligible" not in status and "busy" not in status
     assert "Compaction gap" not in manager.compaction_status("21", "10")
+    asyncio.run(populate(manager, start=501))
+    manager._ltm_summarizer_fn = AsyncMock(return_value=EMPTY)
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    status = manager.compaction_status("20", "10")
+    assert "Compaction gap" not in status and "1 edited" not in status
     asyncio.run(manager.clear_channel_memory("10"))
     assert "Compaction gap" not in manager.compaction_status("20", "10")
     manager._db.close()
+
+
+@pytest.mark.parametrize("change", ["edited", "pruned", "retained"])
+def test_second_failure_keeps_the_first_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A later rejection must not erase the first batch's lost or unverified source versions."""
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    memory = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(memory))
+    bad = json.dumps({"facts": [{**NOTE, "quote": "bad quote"}], "recap": []})
+    errors = []
+    memory._ltm_summarizer_fn = AsyncMock(side_effect=[bad, TimeoutError("busy")])
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    if change == "pruned":
+        memory._db.execute("DELETE FROM vectors WHERE id='103'")
+    elif change == "edited":
+        memory._db.execute("UPDATE vectors SET content='Revised' WHERE id='103'")
+    now += timedelta(minutes=11)
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    assert len(errors) == 2 and "busy" in memory.compaction_status("20", "10")
+    memory._db.close()
+    memory = RAGMemoryManager(str(tmp_path))
+    memory._ltm_summarizer_fn = AsyncMock(return_value=EMPTY)
+    now += timedelta(minutes=61)
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    status = memory.compaction_status("20", "10")
+    assert ("Compaction gap: 1 original" in status) is (change == "pruned")
+    assert ("1 edited" in status) is (change == "edited")
+    assert "Retry eligible" not in status and "busy" not in status
+    memory._db.close()
+
+
+@pytest.mark.parametrize("target", [180, 260, 440])
+def test_budget_remains_exact_when_ordinary_context_is_clipped(target: int) -> None:
+    """A tight request can drop the rest of the details without exposing placeholder totals."""
+    from context_budget import TurnDetails
+
+    bot = _bot(_Memory())
+    messages = [
+        {"role": "system", "content": "core"},
+        {
+            "role": "system",
+            "content": TurnDetails.render(["a" * 800, "b" * 400], (0, 0, 0, 0)),
+        },
+        {"role": "user", "content": "hello"},
+    ]
+    tools = [{"description": ""}]
+    length = 72000 - target - len("corehello")
+    tools[0]["description"] = "D" * (
+        length - len(json.dumps(tools, separators=(",", ":")))
+    )
+    final = DameCurieBot._apply_prompt_budget(bot, messages, tools)
+    total = sum(len(row["content"]) for row in final) + length
+    assert total <= 72000
+    assert (
+        f"Harness budget in characters, excluding media: {total:7}/{72000:7}"
+        in final[1]["content"]
+    )
+    assert f"{length:7} for tool schemas" in final[1]["content"]
+
+
+def test_embedding_failure_cannot_impersonate_a_zero_note_limit() -> None:
+    """Compaction has independent receipts, even if the vector service cannot start."""
+    memory = _Memory()
+    memory.rag_search = AsyncMock()
+    memory.embeddings_enabled = Mock(side_effect=RuntimeError("index closed"))
+    bot = _bot(
+        memory, {"long_term_memory_enabled": True, "long_term_memory_max_items": 5}
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(
+        DameCurieBot._build_messages(bot, msg, "What happened yesterday?")
+    )
+    text = "\n".join(m["content"] for m in result)
+    assert "index closed" in text and "long-term note limit is zero" not in text
+    assert "No compaction receipts here." in text
+
+
+def test_context_separates_duplicate_deliveries_from_lost_tool_results() -> None:
+    """A Discord delivery is already on screen. Its duplicate record costs no tool slot in the report."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(
+        return_value=[
+            {
+                "message_id": "807",
+                "author_id": "1",
+                "author": "Curie",
+                "content": "Found the red kite.",
+            },
+            {
+                "is_tool": True,
+                "tool_name": "send_message",
+                "tool_message_ids": ["807"],
+                "tool_result": "Tool send_message: __MESSAGE_SENT__\nFound the red kite.",
+            },
+        ]
+    )
+    bot = _bot(memory)
+    prompt = asyncio.run(DameCurieBot._build_messages(bot, _message(), "The red one?"))
+    text = "\n".join(m["content"] for m in prompt)
+    assert "Duplicate deliveries omitted: 1." in text and "tool notes 0/0" in text
+    assert text.count("Found the red kite.") == 1
+
+
+def test_only_available_message_search_is_recommended() -> None:
+    """The notes tool also works when Discord search is disabled."""
+    from tool_prompts import tool_system_prompt
+
+    for enabled in (False, True):
+        names = ["search_notes"] + (["search_messages"] if enabled else [])
+        prompt = tool_system_prompt(names, {}, native=True)
+        assert ("Use search_messages for exact Discord posts" in prompt) is enabled
+
+
+def test_tool_round_eviction_cannot_claim_a_lookup_was_lost() -> None:
+    """The report distinguishes overflow in the active tool conversation from dropped background notes."""
+    bot = _bot(
+        _Memory(ltm=[{"content": "Rook has the key."}]),
+        {"long_term_memory_enabled": True},
+    )
+    base = asyncio.run(DameCurieBot._build_messages(bot, _message(), "Any old notes?"))
+    tail = [
+        {"role": "assistant", "content": "first call"},
+        {"role": "user", "content": "=== TOOL RESULTS ===\n" + "t" * 170000},
+        {"role": "assistant", "content": "second call"},
+        {"role": "user", "content": "=== TOOL RESULTS ===\ndone"},
+    ]
+    result = DameCurieBot._apply_prompt_budget(bot, base + tail)
+    text = "\n".join(m["content"] for m in result)
+    assert "Prompt budget removed 1 older tool round" in text
+    assert "Rook has the key." in text and "Lookups selected" in text
+    assert result[-2:] == tail[-2:] and "first call" not in text

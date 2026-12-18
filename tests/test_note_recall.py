@@ -211,8 +211,32 @@ def test_name_matches_cannot_resurrect_revisions_or_downvoted_vectors(
     )
     assert all("Python" in hit["content"] for hit in hits)
     assert [r["id"] for r in archive.find_global_notes("marigold")] == ["n1"]
+    from memory_tools import SearchNotesTool
+
+    tool = SearchNotesTool(_bot(archive, {"long_term_memory_enabled": True}))
+    report = asyncio.run(tool.execute(_message(), query="Marigold"))
+    assert "1 literal match." in report and "[downvoted]" in report
     db.execute("UPDATE vectors SET embedding_backend='obsolete' WHERE id='n1'")
-    assert not archive.find_global_notes("marigold")
+    with pytest.raises(ValueError, match="negative feedback"):
+        archive.find_global_notes("marigold")
+
+
+def test_missing_vector_cannot_be_a_false_literal_miss(
+    archive: rag.RAGMemoryManager,
+) -> None:
+    """Keep feedback intact and explain why the lookup cannot finish."""
+    from memory_tools import SearchNotesTool
+
+    db = archive._db
+    db.execute("UPDATE vectors SET embedding=NULL WHERE id='n0'")
+    tool = SearchNotesTool(_bot(archive, {"long_term_memory_enabled": True}))
+    assert "1 literal match" in asyncio.run(tool.execute(_message(), query="rules"))
+    db.execute(
+        "INSERT INTO vectors(id,kind,content,embedding,embedding_backend,timestamp,created_at) "
+        "SELECT 'neg','negative','bad',embedding,embedding_backend,timestamp,created_at FROM vectors WHERE id='n1'"
+    )
+    with pytest.raises(ValueError, match="negative feedback.*embedding"):
+        asyncio.run(tool.execute(_message(), query="rules"))
 
 
 def test_negative_filter_failure_does_not_return_unfiltered_candidates(
@@ -507,3 +531,193 @@ def test_new_text_cannot_contaminate_other_rooms(archive: rag.RAGMemoryManager) 
         )
     )
     assert all("topic_anchor" not in row for row in hits)
+
+
+@pytest.mark.parametrize("at_end", [True, False])
+def test_topic_preview_keeps_the_matching_line_when_it_fits(at_end: bool) -> None:
+    """A long preamble or footer must not displace a short matching passage."""
+    from note_recall import topic_excerpt
+
+    line = "Galatea " + "with painted stars " * 11 + "sounds the foghorn at midnight."
+    filler = "İ" * 330
+    post = f"{filler}\n{line}" if at_end else f"{line}\n{filler}"
+    excerpt = topic_excerpt(post, "galatea" if at_end else "midnight", 300)
+    assert line in excerpt
+    assert len(excerpt) <= 300 and "[...]" in excerpt
+
+
+@pytest.mark.parametrize(
+    "query,matched",
+    [
+        ("I will be late today", False),
+        ("Will it rain?", False),
+        ("Who is Will?", True),
+        ("will minecraft", True),
+        ("will", True),
+        ("<@180000000000000031>", True),
+    ],
+)
+def test_short_display_name_needs_independent_evidence(
+    archive: rag.RAGMemoryManager, query: str, matched: bool
+) -> None:
+    """Do not mistake an ordinary verb for a player in unrelated chat."""
+    from note_recall import NoteQuery
+
+    db = archive._db
+    db.execute("UPDATE vectors SET author='Will' WHERE id='50'")
+    db.execute(
+        "UPDATE vectors SET content='Will runs the Minecraft server.' WHERE id='n0'"
+    )
+    hits = asyncio.run(
+        archive.rag_search(
+            "python",
+            kinds=["ltm"],
+            guild_id="20",
+            channel_id="123",
+            min_similarity=0.8,
+            note_query=NoteQuery(query, set(), set()),
+        )
+    )
+    assert any(hit["id"] == "n0" for hit in hits) is matched
+
+
+def test_newest_display_name_and_an_unrelated_mention(
+    archive: rag.RAGMemoryManager,
+) -> None:
+    """Historical nicknames cannot seize slots. An unrelated ping must not hide a second subject."""
+    from note_recall import NoteQuery
+
+    db = archive._db
+    db.execute(
+        "INSERT INTO vectors (id,kind,author_id,author,guild_id,channel_id,content,timestamp,created_at) VALUES('51','bot_output','180000000000000031','Parsley','20','32','New name','2026-10-13T12:00:00Z',2)"
+    )
+    db.execute(
+        "INSERT INTO vectors (id,kind,author_id,author,guild_id,channel_id,content,timestamp,created_at) VALUES('52','message','1122','Alice','20','32','hello','2026-10-13T12:00:00Z',3)"
+    )
+    db.execute("UPDATE vectors SET content='Parsley greets new bots.' WHERE id='n1'")
+    for name in ("Marigold", "Parsley"):
+        hits = asyncio.run(
+            archive.rag_search(
+                "python",
+                kinds=["ltm"],
+                guild_id="20",
+                channel_id="123",
+                min_similarity=0.8,
+                note_query=NoteQuery(f"<@1122> what did {name} say?", {"1122"}, set()),
+            )
+        )
+        assert [hit["id"] for hit in hits if hit.get("subject_match")] == (
+            ["n1"] if name == "Parsley" else []
+        )
+    old = asyncio.run(
+        archive.rag_search(
+            "python",
+            kinds=["ltm"],
+            guild_id="20",
+            channel_id="123",
+            min_similarity=0.8,
+            note_query=NoteQuery("Who is Marigold?", set(), set()),
+        )
+    )
+    assert not any(hit.get("subject_match") for hit in old)
+
+
+def test_date_evidence_cannot_outweigh_a_specific_topic(
+    archive: rag.RAGMemoryManager,
+) -> None:
+    """A month can be an ordinary word too."""
+    from note_recall import NoteQuery
+
+    db = archive._db
+    db.execute(
+        "UPDATE vectors SET content='Marigold may prefer blue.',timestamp='2026-05-01T10:00:00Z' WHERE id='n0'"
+    )
+    db.execute(
+        "UPDATE vectors SET content='Marigold reviewed the firmware fix.' WHERE id='n1'"
+    )
+    hits = asyncio.run(
+        archive.rag_search(
+            "python",
+            kinds=["ltm"],
+            guild_id="20",
+            channel_id="123",
+            min_similarity=0.8,
+            note_query=NoteQuery("Marigold may know the firmware fix", set(), set()),
+        )
+    )
+    assert hits[0]["id"] == "n1"
+
+
+def test_direct_candidate_work_is_bounded(
+    archive: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared name with hundreds of notes must not trigger hundreds of feedback checks."""
+    from note_recall import NoteQuery
+
+    db = archive._db
+    db.execute(
+        "INSERT INTO vectors(id,kind,content,embedding,embedding_backend,timestamp,created_at) SELECT 'neg','negative','bad',embedding,embedding_backend,timestamp,created_at FROM vectors WHERE id='n2'"
+    )
+    db.executemany(
+        "INSERT INTO vectors(id,kind,scope,content,embedding,embedding_backend,timestamp,created_at) SELECT ?,kind,scope,content||?,embedding,embedding_backend,timestamp,created_at FROM vectors WHERE id='n0'",
+        [(f"topic-{i}", str(i)) for i in range(500)],
+    )
+    count = 0
+    original = rag.validate_embedding
+
+    def validate(blob: np.ndarray, dimension: int) -> np.ndarray:
+        """Count vector validation work on the calling thread."""
+        nonlocal count
+        count += 1
+        return original(blob, dimension)
+
+    monkeypatch.setattr(rag, "validate_embedding", validate)
+    hits = asyncio.run(
+        archive.rag_search(
+            "python",
+            kinds=["ltm"],
+            guild_id="20",
+            channel_id="123",
+            top_k=3,
+            min_similarity=0.8,
+            note_query=NoteQuery("Who is Marigold?", set(), set()),
+        )
+    )
+    assert len(hits) == 3 and hits[0].get("subject_match")
+    assert count <= 20
+
+
+@pytest.mark.parametrize(
+    "column,value", [("metadata", "not json"), ("timestamp", "wrong time")]
+)
+def test_one_invalid_date_or_record_keeps_valid_evidence_visible(
+    archive: rag.RAGMemoryManager, column: str, value: str
+) -> None:
+    """The failed record reports its own cause. A valid note about the same speaker still reaches chat."""
+    msg = _message()
+    msg.guild = SimpleNamespace(id=20)
+    bot = _bot(
+        archive, {"long_term_memory_enabled": True, "entity_memory_enabled": False}
+    )
+    bot.config = SimpleNamespace(RAG_WEB_STORE_ENABLED=False)
+    archive._db.execute(f"UPDATE vectors SET {column}=? WHERE id='n0'", (value,))
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Who is Marigold?"))
+    text = "\n".join(m["content"] for m in messages)
+    assert "Marigold reminded us of her namesake" in text
+    assert "saved note n0" in text and "Error:" in text
+    assert "explained rules" not in text
+
+
+def test_late_retry_cannot_put_older_evidence_first(
+    archive: rag.RAGMemoryManager,
+) -> None:
+    """Use source dates for order. Interpret legacy timestamps as UTC."""
+    from note_recall import note_time
+
+    assert note_time("2026-10-25T01:02:03") == note_time("2026-10-25T01:02:03Z")
+    archive._db.execute(
+        "UPDATE vectors SET created_at=10000,timestamp='2026-12-19T13:02:00Z',metadata=? WHERE id='n0'",
+        (json.dumps({"source_timestamp": "2026-10-15T13:02:00Z"}),),
+    )
+    hits = archive.find_global_notes("Marigold")
+    assert [row["id"] for row in hits] == ["n2", "n1", "n0"]

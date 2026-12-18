@@ -254,13 +254,14 @@ class ChatWindow:
 
     def __init__(self) -> None:
         """Store only the most recent channel and message IDs for this bot."""
-        self._anchors: OrderedDict[str, str] = OrderedDict()
+        self._anchors: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 
     def select(
         self, channel_id: str, memory: list[dict], indices: list[int], count: int, block: int,
     ) -> list[int]:
         """Select a suffix after the caller excludes live input, quoted posts and tools."""
-        anchor = self._anchors.pop(channel_id, None)
+        key = (channel_id, count, block)
+        anchor = self._anchors.pop(key, None)
         if not count or not indices:
             return []
         start = max(0, len(indices) - count)
@@ -276,7 +277,7 @@ class ChatWindow:
                     break
         first = memory[indices[start]].get("message_id")
         if first:
-            self._anchors[channel_id] = str(first)
+            self._anchors[key] = str(first)
             if len(self._anchors) > self.MAX_CHANNELS:
                 self._anchors.popitem(last=False)
         return indices[start:]
@@ -386,10 +387,10 @@ class TurnDetails(str):
         """Keep prompt costs in the volatile message. Fixed widths include their own cost."""
         lines = list(parts)
         if costs is not None:
-            total, limit, schemas, rounds = costs
+            total, limit, schemas, round_limit = costs
             lines.insert(1, (
-                f"Harness budget in characters, excluding media: {total:7}/{limit:7}. "
-                f"Includes {schemas:7} for tool schemas and {rounds:7} for the current tool rounds."
+                f"Harness budget in characters, excluding media: {total:7}/{limit:7} base. "
+                f"Includes {schemas:7} for tool schemas. Up to {round_limit:7} extra for tool rounds."
             ))
         text = cls("\n\n".join(lines))
         text.parts = tuple(parts)
@@ -399,13 +400,13 @@ class TurnDetails(str):
     def fit(self, target: int) -> TurnDetails:
         """Drop complete lookups before shortening ordinary context, so labels stay with their evidence."""
         kept = list(self.parts)
-        size = len("\n\n".join(kept))
+        size = len(self)
         for i in range(len(kept) - 1, -1, -1):
             if size <= target:
                 break
             if isinstance(kept[i], Lookup):
                 size -= len(kept.pop(i)) + 2
-        return TurnDetails.render(kept)
+        return TurnDetails.render(kept, (0, 0, 0, 0) if self.metered else None)
 
 
 class ContextReport(str):
@@ -425,6 +426,7 @@ class ContextSnapshot:
     recap: int
     eligible: int | None
     compaction: str
+    echoes: int = 0
 
     def report(
         self, history: Transcript | None, details: TurnDetails | None, *, reduced: bool = False,
@@ -441,8 +443,10 @@ class ContextSnapshot:
         # Later fits only remove rows and sections. The replacement text cannot grow.
         lookup_info = f"{sum(map(len, lookups))} chars ({counts})" if counts else "none"
         fit = "trimmed" if reduced else "selected"
+        deliveries = f"Duplicate deliveries omitted: {self.echoes}. " if self.echoes else ""
         report = ContextReport(
-            f"Local context. Posts {chat}/{self.available} ({previews} shortened), tool notes {tools}/{self.tools}. "
+            f"Local context. Posts {chat}/{self.available} ({previews} shortened), tool notes {tools}/{self.tools - self.echoes}. "
+            f"{deliveries}"
             f"{len(history or '')} transcript chars. Recap {recap_info}. "
             f"Lookups {fit}: {lookup_info}. {self.compaction}"
         )

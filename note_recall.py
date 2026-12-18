@@ -6,8 +6,9 @@ import json
 import math
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 from context_budget import COMMON_TERMS, MIN_AUTHOR_CHARS, named_speakers
 
@@ -24,7 +25,9 @@ class NoteQuery:
 
     def aliases(self, people: list[dict]) -> dict[str, set[str]]:
         """A bare display name can stand for one account only. Prefer explicit IDs."""
-        speakers = self.mentions or named_speakers(people, self.text, self.excluded)
+        speakers = self.mentions | named_speakers(
+            people, self.text, self.excluded | self.mentions
+        )
         if not speakers:
             return {}
         names: dict[str, set[str]] = defaultdict(set)
@@ -44,14 +47,38 @@ def note_words(text: str) -> list[str]:
     return "".join(c if c.isalnum() else " " for c in text.casefold()).split()
 
 
+def note_time(value: str) -> datetime:
+    """Old storage recorded UTC without an offset. Compare dates in the process time zone."""
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone()
+
+
 def rank_subject_notes(
-    rows: list[sqlite3.Row], people: list[dict], query: NoteQuery, guild: str
+    rows: list[sqlite3.Row],
+    people: list[dict],
+    query: NoteQuery,
+    guild: str,
+    report_error: Callable[[str], None],
 ) -> list[str]:
     """Rank named global notes independently of the semantic cutoff and its earlier query."""
     aliases = query.aliases(people)
     if not aliases:
         return []
     terms = set(note_words(query.text))
+    wording = "".join(c if c.isalnum() else " " for c in query.text).split()
+    proper_names = {word.casefold() for word in wording[1:] if word[0].isupper()}
+    # A short word in a sentence needs another clue. A name on its own is a useful query.
+    subjects = query.mentions | {
+        uid
+        for uid, group in aliases.items()
+        if uid in terms
+        or any(
+            name != uid and (len(name) >= 5 or name in proper_names or terms == {name})
+            for name in group
+        )
+    }
     topics = {word for word in terms if len(word) >= 4} - COMMON_TERMS
     anchors = {name.split()[0] for group in aliases.values() for name in group}
     topics.difference_update(
@@ -79,28 +106,37 @@ def rank_subject_notes(
         }
         if not found:
             continue
-        meta = json.loads(row["metadata"] or "{}")
-        cited = meta.get("source_guild_id") == guild and bool(
-            found.intersection(meta.get("source_author_ids", ()))
-        )
+        try:
+            meta = json.loads(row["metadata"] or "{}")
+            if not isinstance(meta, dict):
+                raise ValueError("the metadata must be an object")
+            cited = meta.get("source_guild_id") == guild and bool(
+                found.intersection(meta.get("source_author_ids", ()))
+            )
+            value = meta.get("source_timestamp") or row["timestamp"]
+            local = note_time(value).date() if value else None
+        except (ValueError, TypeError, OverflowError) as exc:
+            report_error(
+                f"Cannot rank saved note {row['id']} ({type(exc).__name__}: {exc})"
+            )
+            continue
         explicit = bool(found.intersection(words))
         first = any(
             text.startswith(f" {name} ") for uid in found for name in aliases[uid]
         )
         overlap = topics.intersection(words)
-        # A short name in ordinary prose such as Sky has little evidence on its own.
-        if not (cited or explicit or overlap or query.mentions or first):
+        if not (cited or explicit or overlap or found & query.mentions or first):
             continue
-        frequency.update(overlap)
-        value = meta.get("source_timestamp") or row["timestamp"]
         day = ""
         date_hits = 0
-        if value:
-            local = datetime.fromisoformat(value).astimezone().date()
+        if local:
             day = local.isoformat()
             date_hits = len(
                 terms.intersection(local.strftime("%Y %b %B").casefold().split())
             )
+        if not (found & subjects or overlap or date_hits):
+            continue
+        frequency.update(overlap)
         matches.append(
             (row["id"], day, date_hits, explicit, cited, first, len(words), overlap)
         )
@@ -112,7 +148,7 @@ def rank_subject_notes(
             for word in sorted(overlap)
         )
         score = relevance / math.sqrt(length) + 0.4 * (cited + first) + 0.5 * explicit
-        ranked.append((date_hits, score, day, mid))
+        ranked.append((score + 0.8 * date_hits, date_hits, day, mid))
     ranked.sort(reverse=True)
     # A busy day can produce many near-duplicates. Keep a second date when available.
     if len(ranked) > 1:
@@ -120,7 +156,7 @@ def rank_subject_notes(
             (
                 i
                 for i, item in enumerate(ranked)
-                if item[0] == ranked[1][0] and item[2] != ranked[0][2]
+                if item[1] == ranked[1][1] and item[2] != ranked[0][2]
             ),
             1,
         )
@@ -135,7 +171,7 @@ def note_line(note: dict) -> str:
     text = str(note["content"]).strip()
     if not value:
         return text
-    date = datetime.fromisoformat(value).astimezone().date().isoformat()
+    date = note_time(value).date().isoformat()
     label = "source" if source else "saved"
     return f"[{label} {date}] {text}"
 
@@ -194,6 +230,12 @@ def topic_excerpt(text: str, anchor: str, limit: int) -> str:
                 break
     width = limit - 2 * len("[...]")
     start = max(0, min(len(text) - width, offset - (width - len(anchor)) // 2))
+    line_start = text.rfind("\n", 0, offset) + 1
+    line_end = text.find("\n", offset)
+    if line_end < 0:
+        line_end = len(text)
+    if line_end - line_start <= width:
+        start = min(line_start, max(start, line_end - width))
     stop = start + width
     return (
         ("[...]" if start else "")

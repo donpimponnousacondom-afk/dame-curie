@@ -106,6 +106,19 @@ def test_channels_share_no_anchors_and_evict_the_oldest() -> None:
     assert window.select("0", rows, indices, 40, 5) == indices[9:]
     assert window.select("new", rows, indices, 40, 5) == indices[10:]
     assert len(window._anchors) == window.MAX_CHANNELS
-    assert "1" not in window._anchors
+    assert ("1", 40, 5) not in window._anchors
     assert set(window._anchors.values()) == {"10", "11"}
     assert ChatWindow().select("0", rows, indices, 40, 5) == indices[10:]
+
+
+def test_short_and_normal_turns_reuse_their_own_prefixes() -> None:
+    """Alternating short and long history limits must not reset either window."""
+    from context_budget import ChatWindow
+
+    window = ChatWindow()
+    rows = [{"message_id": str(i)} for i in range(303)]
+    indices = list(range(303))
+    assert window.select("room", rows, indices[:300], 200, 16) == indices[96:300]
+    assert window.select("room", rows, indices[:301], 40, 5) == indices[260:301]
+    assert window.select("room", rows, indices[:302], 200, 16) == indices[96:302]
+    assert window.select("room", rows, indices, 40, 5) == indices[260:]

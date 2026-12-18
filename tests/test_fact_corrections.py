@@ -115,9 +115,40 @@ def test_replacement_is_narrow(history: RAGMemoryManager, reason: str) -> None:
     assert history.get_long_term_memory()[0]["id"] == old
 
 
-@pytest.mark.parametrize(
-    "case", ["wrong source", "double", "duplicate", "receipt", "stale"]
-)
+def test_existing_correction_does_not_replace_the_matching_manual_note(
+    history: RAGMemoryManager,
+) -> None:
+    """Keep independent manual evidence. Retire only the older automatic claim."""
+    send(history)
+    previous = history.get_long_term_memory()[0]["id"]
+    manual = asyncio.run(history.add_long_term_memory(CHANGE["summary"]))
+    db = history._db
+    untouched = tuple(
+        db.execute(
+            "SELECT id,metadata,content FROM vectors WHERE id=?", (manual,)
+        ).fetchone()
+    )
+    assert asyncio.run(history.summarize_recent_to_ltm()) == 0
+    assert (
+        tuple(
+            db.execute(
+                "SELECT id,metadata,content FROM vectors WHERE kind='ltm'"
+            ).fetchone()
+        )
+        == untouched
+    )
+    row = db.execute(
+        "SELECT metadata FROM vectors WHERE id=? AND kind='ltm_revision'", (previous,)
+    ).fetchone()
+    assert json.loads(row[0])["superseded_by"] == manual
+    assert json.loads(row[0])["correction_source_ids"] == ["201"]
+    assert "superseded 1" in history.compaction_status("20", "10")
+    assert db.execute("SELECT count(*) FROM summary_inputs").fetchone()[0] == 4
+    assert asyncio.run(history.summarize_recent_to_ltm()) == 0
+    history._ltm_summarizer_fn.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["wrong source", "double", "receipt", "stale"])
 def test_correction_rolls_back_as_one_operation(
     history: RAGMemoryManager, case: str
 ) -> None:
@@ -136,9 +167,6 @@ def test_correction_rolls_back_as_one_operation(
             {"facts": [CHANGE, CHANGE], "recap": []}
         )
         expected = "same automatic fact twice"
-    elif case == "duplicate":
-        asyncio.run(history.add_long_term_memory(CHANGE["summary"]))
-        expected = "conflicts"
     elif case == "receipt":
         db.execute(
             "CREATE TRIGGER broken BEFORE INSERT ON summary_inputs BEGIN SELECT RAISE(ABORT,'disk error'); END"
@@ -160,4 +188,4 @@ def test_correction_rolls_back_as_one_operation(
         db.execute("SELECT kind FROM vectors WHERE id=?", (old,)).fetchone()[0] == "ltm"
     )
     assert db.execute("SELECT count(*) FROM summary_inputs").fetchone()[0] == 3
-    assert len(history.get_long_term_memory()) == (2 if case == "duplicate" else 1)
+    assert len(history.get_long_term_memory()) == 1

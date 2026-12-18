@@ -247,8 +247,10 @@ def tool_system_prompt(
     if "search_notes" in names:
         header += (
             "\nIf a detail about someone or an older conversation is missing, try search_notes with the name or a short phrase. "
-            "It searches saved summaries. Use search_messages for exact Discord posts."
+            "It searches saved summaries."
         )
+        if "search_messages" in names:
+            header += " Use search_messages for exact Discord posts."
     if "spawn_background" in names:
         header += (
             "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "
