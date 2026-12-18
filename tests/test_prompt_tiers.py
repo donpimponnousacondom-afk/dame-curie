@@ -11,6 +11,7 @@ conversation.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -143,6 +144,61 @@ def test_what_the_bot_knows_about_a_person_reaches_the_prompt():
     assert "also seen as: BongoCat" in prompt
     assert "also seen as: alice" not in prompt
     assert "2 server(s) and DMs" in prompt
+
+
+def test_recall_uses_one_snapshot_and_finds_the_older_reply() -> None:
+    """Keep the live turn and recent window out of older evidence. Retain the answer's parent."""
+    memory = _Memory(entity={"user_id": "456"})
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "first", "author": "alice", "author_id": "456", "content": "The two options are teak and pine."},
+        {"message_id": "second", "author": "Curie", "author_id": "1", "content": "Both would work."},
+        {"message_id": "789", "author": "alice", "author_id": "456", "content": "already stored live question"},
+    ])
+    old = {
+        "id": "older", "kind": "message", "author": "bob", "author_id": "321",
+        "channel_id": "123", "content": "The second one won.", "similarity": 0.94,
+        "timestamp": "2026-11-01T10:00:00+00:00",
+        "reply_to_author": "alice", "reply_to_author_id": "456", "reply_to_content": "Teak or pine?",
+    }
+    memory.rag_search = AsyncMock(side_effect=[[], [old]])
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "And the second one?")
+    memory.get_channel_memory.assert_awaited_once_with("123")
+    lookup = memory.rag_search.await_args_list[1]
+    assert "And the second one?" in lookup.args[0] and "teak and pine" in lookup.args[0]
+    assert "already stored live question" not in lookup.args[0]
+    assert lookup.kwargs["exclude_ids"] == {"first", "second", "789"}
+    assert "The second one won." in prompt and "Teak or pine?" in prompt
+    assert "94% match" not in prompt
+
+
+def test_a_successful_empty_search_never_injects_unrelated_facts() -> None:
+    """A topic with no matches should not cause a full read of long-term memory."""
+    memory = _Memory(ltm=[{"content": "unrelated workshop schedule"}])
+    memory.rag_search = AsyncMock(return_value=[])
+    memory.get_long_term_memory = Mock(wraps=memory.get_long_term_memory)
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    bot.config = SimpleNamespace()
+    prompt = _prompt(bot, "What's your favourite colour?")
+    assert "unrelated workshop schedule" not in prompt
+    memory.get_long_term_memory.assert_not_called()
+
+
+def test_recall_prefers_a_direct_reply_and_avoids_another_speakers_topic() -> None:
+    """Keep the live query independent of intervening speakers and tool records."""
+    memory = _Memory(entity={"user_id": "456"})
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"author_id": "456", "content": "forgotten topic"},
+        {"author_id": "222", "content": "foreign topic"},
+        {"is_tool": True, "content": "raw command"},
+    ])
+    bot = _bot(memory)
+    _prompt(bot, "What about that?")
+    assert memory.profile_calls[-1]["query"] == "What about that?"
+    bot._reply_parent = lambda message: SimpleNamespace(content="the cherry desk")
+    _prompt(bot, "What about that?")
+    assert memory.profile_calls[-1]["query"] == "What about that?\nthe cherry desk"
 
 
 def test_the_tier_is_asked_about_the_current_message():

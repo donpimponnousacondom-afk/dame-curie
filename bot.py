@@ -352,6 +352,7 @@ from context_budget import (  # noqa: E402
     Transcript,
     allocate,
     fit_lines,
+    recall_query,
     weights_from_control,
 )
 from control_defaults import (  # noqa: E402
@@ -14768,7 +14769,7 @@ class DameCurieBot(commands.Bot):
                     f"memory search did not run for this message ({cause}); older "
                     "messages, cached web results and the relevance ranking of "
                     "long-term memories and of this person's facts are missing from "
-                    "this prompt; the most recent long-term memories still appear"
+                    "this prompt"
                 )
             return None
         DameCurieBot._store_warm_query_vector(self, key, vector)
@@ -15034,6 +15035,36 @@ class DameCurieBot(commands.Bot):
             memory_gaps.append(f"the short-turn gate is off for this turn ({settings_error})")
         search_errors_token = SEARCH_ERRORS.set(memory_gaps)
 
+        # Use the same snapshot for names, recall and the transcript.
+        memory = await self.memory.get_channel_memory(channel_id)
+        _mark("channel_memory")
+        count = max(0, min(_safe_int(self._control.get("memory_history_messages"), 40), 2000))
+        if self._is_short_live_turn(message, user_message):
+            count = min(count, 40)
+        tool_limit = max(0, min(_safe_int(self._control.get("tool_history_messages"), 8), 50))
+        live_id = str(getattr(message, "id", "") or "")
+        chat_indices = []
+        tool_indices = []
+        for index, msg in enumerate(memory):
+            if live_id and str(msg.get("message_id")) == live_id:
+                continue
+            if msg.get("is_tool"):
+                tool_indices.append(index)
+            else:
+                chat_indices.append(index)
+        # Count chat separately so a tool batch cannot move the chat window.
+        history_block = max(1, min(16, count // 8))
+        start = max(0, len(chat_indices) - count)
+        chat_indices = chat_indices[start - start % history_block :] if count else []
+        tool_indices = tool_indices[-tool_limit:] if tool_limit else []
+        chat = [memory[i] for i in chat_indices]
+        self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
+        parent = self._reply_parent(message)
+        query = recall_query(
+            user_message, str(getattr(parent, "content", "") or ""), chat,
+            str(message.author.id), self_user_id,
+        )
+
         # Collect recent users from conversation for pinging support
         conv_users = {}
         try:
@@ -15043,13 +15074,7 @@ class DameCurieBot(commands.Bot):
             for u in getattr(message, "mentions", []) or []:
                 uid = str(u.id)
                 conv_users[uid] = getattr(u, "display_name", str(uid))
-            mem = (
-                await self.memory.get_channel_memory(channel_id)
-                if hasattr(self, "memory")
-                else []
-            )
-            _mark("channel_memory")
-            for m in (mem or [])[-50:]:
+            for m in memory[-50:]:
                 aid = str(m.get("author_id") or "")
                 an = str(m.get("author") or "")
                 if aid:
@@ -15194,7 +15219,7 @@ class DameCurieBot(commands.Bot):
         ):
             # Only when a memory search below will run.
             warm_recall = await DameCurieBot._prepare_turn_query_vector(
-                self, message, user_message, gaps=memory_gaps
+                self, message, query, gaps=memory_gaps
             )
             _mark("query_vector")
         if warm_recall is not None:
@@ -15211,7 +15236,7 @@ class DameCurieBot(commands.Bot):
                 entity_row, entity_facts = await DameCurieBot._entity_profile_for(
                     self,
                     message,
-                    user_message,
+                    query,
                     budget=ctx_plan.budget_for("entity"),
                 )
                 _mark("entity_profile")
@@ -15243,21 +15268,16 @@ class DameCurieBot(commands.Bot):
             "long_term_memory_enabled", True
         ) and not self._is_short_live_turn(message, user_message):
             try:
-                # RAG: use semantic search to find the most relevant memories
-                # instead of just dumping the last N entries. This means the
-                # bot retrieves facts that are actually relevant to the current
-                # conversation topic, not just the most recently added ones.
-                # We still include recent LTM as a fallback in case embeddings
-                # aren't ready yet (cold start).
-                ltm = self.memory.get_long_term_memory()
+                # A successful search with no hits means no facts matched.
+                semantic = hasattr(self.memory, "rag_search") and (
+                    not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
+                )
                 rag_context = []
                 rag_recent = []
-                if hasattr(self.memory, "rag_search") and not self._is_short_live_turn(
-                    message, user_message
-                ):
+                if semantic:
                     # LTM + shared_context for durable facts (don't decay).
                     rag_results = await self.memory.rag_search(
-                        user_message,
+                        query,
                         kinds=["ltm"],
                         guild_id=str(getattr(message.guild, "id", "") or ""),
                         channel_id=str(getattr(message.channel, "id", "") or ""),
@@ -15289,9 +15309,13 @@ class DameCurieBot(commands.Bot):
                     # private). The guild match is exact, so a DM row never
                     # enters a server prompt. In a DM, search that DM channel only.
                     recall_guild = str(getattr(message.guild, "id", "") or "")
+                    in_prompt = {str(r["message_id"]) for r in chat if r.get("message_id")}
+                    if live_id:
+                        in_prompt.add(live_id)
                     recent_results = await self.memory.rag_search(
-                        user_message,
+                        query,
                         kinds=["message", "bot_output"],
+                        exclude_ids=in_prompt,
                         guild_id=recall_guild,
                         channel_id=str(getattr(message.channel, "id", "") or ""),
                         exact_guild=bool(recall_guild),
@@ -15320,7 +15344,7 @@ class DameCurieBot(commands.Bot):
                 ):
                     try:
                         web_rows = await self.memory.recall_web_results(
-                            user_message,
+                            query,
                             guild_id=str(getattr(message.guild, "id", "") or ""),
                             top_k=4,
                             min_similarity=Config.RAG_WEB_MIN_SIMILARITY,
@@ -15375,16 +15399,16 @@ class DameCurieBot(commands.Bot):
                             stamp = _recall_age_label(
                                 when, f"a recalled message from {who}", memory_gaps
                             )
-                            sim_pct = int(r.get("similarity", 0) * 100)
                             row_channel = str(r.get("channel_id") or "")
                             where = (
                                 f" in <#{row_channel}>"
                                 if row_channel and row_channel != str(message.channel.id)
                                 else ""
                             )
-                            rec_lines.append(
-                                f"- [{who}{where}{stamp}, {sim_pct}% match] {str(r['content'])[:300]}"
-                            )
+                            relation = _reply_relation_bit(r)
+                            note = f" {{{relation}}}" if relation else ""
+                            body = DameCurieBot._trim_middle(str(r["content"]), 300)
+                            rec_lines.append(f"- [{who}{where}{stamp}]{note} {body}")
                         # Same tier as the facts above - recalled chat and
                         # recalled facts are both "things looked up about this
                         # topic", so they share one budget rather than each
@@ -15442,8 +15466,9 @@ class DameCurieBot(commands.Bot):
                                 items=len(web_lines),
                                 dropped=web_dropped,
                             )
-                elif ltm:
-                    # Fallback: no embeddings yet, use recent LTM
+                elif not semantic:
+                    # In non-semantic mode only, show recent facts.
+                    ltm = self.memory.get_long_term_memory()
                     ltm_cap = max(
                         1,
                         min(
@@ -15456,10 +15481,6 @@ class DameCurieBot(commands.Bot):
                         ),
                     )
                     recent_ltm = ltm[-ltm_cap:] if len(ltm) > ltm_cap else ltm
-                    # Cold start: no embeddings yet, so this is the whole tier
-                    # and it is ordered newest-first rather than by relevance.
-                    # Same budget applies - an unbudgeted fallback is how the
-                    # tier blew past its share before embeddings warmed up.
                     fallback_lines, fb_dropped = fit_lines(
                         [str(e["content"]) for e in reversed(recent_ltm)],
                         ctx_plan.budget_for("ltm") + ctx_spare,
@@ -15626,33 +15647,10 @@ class DameCurieBot(commands.Bot):
             messages.append({"role": "system", "content": server_prompt_diagnostic})
         if tool_prompt:
             messages.append({"role": "system", "content": tool_prompt})
-        memory = await self.memory.get_channel_memory(channel_id)
-        _mark("history")
-        if memory:
-            count = max(0, min(_safe_int(self._control.get("memory_history_messages"), 40), 2000))
-            if self._is_short_live_turn(message, user_message):
-                count = min(count, 40)
-            tool_limit = max(0, min(_safe_int(self._control.get("tool_history_messages"), 8), 50))
-            current_message_id = getattr(message, "id", None)
-            chat_indices = []
-            tool_indices = []
-            for index, msg in enumerate(memory):
-                if current_message_id is not None and str(msg.get("message_id")) == str(current_message_id):
-                    continue
-                if msg.get("is_tool"):
-                    tool_indices.append(index)
-                else:
-                    chat_indices.append(index)
-
-            # Count chat separately so a tool batch cannot move the chat window.
-            block = max(1, min(16, count // 8))
-            start = max(0, len(chat_indices) - count)
-            chat_indices = chat_indices[start - start % block :] if count else []
-            tool_indices = tool_indices[-tool_limit:] if tool_limit else []
+        if chat_indices or tool_indices:
             # Move the preview boundary by whole blocks for a stable prefix.
-            older = max(0, len(chat_indices) - 10) // block * block
+            older = max(0, len(chat_indices) - 10) // history_block * history_block
             fresh = set(chat_indices[older:])
-            self_user_id = str(getattr(self.user, "id", "")) if self.user else ""
             history_rows: list[tuple[bool, str]] = []
             for index in sorted(chat_indices + tool_indices):
                 msg = memory[index]
@@ -15738,8 +15736,8 @@ class DameCurieBot(commands.Bot):
                 if reactions:
                     line = f"{line} {reactions}"
                 history_rows.append((False, line))
-            if history_rows:
-                messages.append({"role": "user", "content": Transcript.render(history_rows, block)})
+            messages.append({"role": "user", "content": Transcript.render(history_rows, history_block)})
+        _mark("history")
         # Self-repetition across turns: the last six messages can all open
         # with the same "jajaja". That pattern is only visible over the
         # transcript, and the model fails to notice it in its own history.

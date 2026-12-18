@@ -795,7 +795,7 @@ def test_cold_turn_without_a_vector_reports_the_gap_to_the_prompt(memory, monkey
     assert gaps[0].endswith(
         "older messages, cached web results and the relevance ranking of "
         "long-term memories and of this person's facts are missing from "
-        "this prompt; the most recent long-term memories still appear"
+        "this prompt"
     )
 
 
