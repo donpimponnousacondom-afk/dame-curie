@@ -21,7 +21,9 @@
 !job_routing.py
 !jobs.py
 !knowledge_graph.py
+!memory_tools.py
 !message_pipeline.py
+!note_recall.py
 !operator_commands.py
 !plugin_manager.py
 !prompt_storage.py

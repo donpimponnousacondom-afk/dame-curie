@@ -42,6 +42,7 @@ class ForegroundTurn:
     request_media: list[dict] = field(default_factory=list)
     posted_updates: list[str] = field(default_factory=list)
     status: TurnStatus | None = None
+    context_usage: tuple[int, int, int] | None = None
     _cleanup: Callable[[], Awaitable[None]] | None = None
 
     @classmethod

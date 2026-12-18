@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 import string
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 
 # The ratio the bot's own budget math already assumes. English prose sits
@@ -247,6 +247,42 @@ def fit_exchange(lines: list[tuple[str, str]], budget: int, other_count: int) ->
     return kept
 
 
+class ChatWindow:
+    """Keep the first chat ID stable while the channel discards older messages."""
+
+    MAX_CHANNELS = 512
+
+    def __init__(self) -> None:
+        """Store only the most recent channel and message IDs for this bot."""
+        self._anchors: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+
+    def select(
+        self, channel_id: str, memory: list[dict], indices: list[int], count: int, block: int,
+    ) -> list[int]:
+        """Select a suffix after the caller excludes live input, quoted posts and tools."""
+        key = (channel_id, count, block)
+        anchor = self._anchors.pop(key, None)
+        if not count or not indices:
+            return []
+        start = max(0, len(indices) - count)
+        if anchor is None:
+            # Keep the original block alignment on the first turn and for rows without IDs.
+            start -= start % block
+        else:
+            # Only these starts keep between count and count + block - 1 posts.
+            # If the anchor left this range, start a new block with the latest count posts.
+            for offset in range(min(start + 1, block)):
+                if str(memory[indices[start - offset]].get("message_id") or "") == anchor:
+                    start -= offset
+                    break
+        first = memory[indices[start]].get("message_id")
+        if first:
+            self._anchors[key] = str(first)
+            if len(self._anchors) > self.MAX_CHANNELS:
+                self._anchors.popitem(last=False)
+        return indices[start:]
+
+
 class Transcript(str):
     """Keep row boundaries for later tool calls. The provider receives one string."""
 
@@ -321,6 +357,102 @@ class Transcript(str):
                 start = end
             kept = kept[start:]
         return Transcript.render(kept, self.block)
+
+
+class Lookup(str):
+    """Carry one lookup and its exact row count without interpreting text from the model."""
+
+    label: str
+    count: int
+
+    @classmethod
+    def render(cls, label: str, count: int, text: str) -> Lookup:
+        """Keep the original string in the provider message."""
+        section = cls(text)
+        section.label = label
+        section.count = count
+        return section
+
+
+class TurnDetails(str):
+    """Keep the boundaries of independent lookups when the catalog grows."""
+
+    parts: tuple[str, ...]
+    metered: bool
+
+    @classmethod
+    def render(
+        cls, parts: list[str] | tuple[str, ...], costs: tuple[int, int, int, int] | None = None,
+    ) -> TurnDetails:
+        """Keep prompt costs in the volatile message. Fixed widths include their own cost."""
+        lines = list(parts)
+        if costs is not None:
+            total, limit, schemas, round_limit = costs
+            lines.insert(1, (
+                f"Harness budget in characters, excluding media: {total:7}/{limit:7} base. "
+                f"Includes {schemas:7} for tool schemas. Up to {round_limit:7} extra for tool rounds."
+            ))
+        text = cls("\n\n".join(lines))
+        text.parts = tuple(parts)
+        text.metered = costs is not None
+        return text
+
+    def fit(self, target: int) -> TurnDetails:
+        """Drop complete lookups before shortening ordinary context, so labels stay with their evidence."""
+        kept = list(self.parts)
+        size = len(self)
+        for i in range(len(kept) - 1, -1, -1):
+            if size <= target:
+                break
+            if isinstance(kept[i], Lookup):
+                size -= len(kept.pop(i)) + 2
+        return TurnDetails.render(kept, (0, 0, 0, 0) if self.metered else None)
+
+
+class ContextReport(str):
+    """Keep local counts with one system string so schema expansion can update the report."""
+
+    snapshot: ContextSnapshot
+    reduced: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ContextSnapshot:
+    """Facts about the room at prompt construction. No text from chat enters this report."""
+
+    available: int
+    tools: int
+    shortened: tuple[bool, ...]
+    recap: int
+    eligible: int | None
+    compaction: str
+    echoes: int = 0
+
+    def report(
+        self, history: Transcript | None, details: TurnDetails | None, *, reduced: bool = False,
+    ) -> ContextReport:
+        """Count only rows and lookups that survived the last fit."""
+        rows = history.rows if history else ()
+        tools = sum(is_tool for is_tool, _ in rows)
+        chat = len(rows) - tools
+        previews = sum(self.shortened[-chat:]) if chat else 0
+        recap = self.recap if history and history.recap else 0
+        recap_info = f"{recap}/{self.eligible} eligible points" if self.eligible is not None else "not loaded"
+        lookups = [item for item in details.parts if isinstance(item, Lookup)] if details else []
+        counts = ", ".join(f"{item.count} {item.label.removesuffix('s') if item.count == 1 else item.label}" for item in lookups)
+        # Later fits only remove rows and sections. The replacement text cannot grow.
+        lookup_info = f"{sum(map(len, lookups))} chars ({counts})" if counts else "none"
+        fit = "trimmed" if reduced else "selected"
+        deliveries = f"Duplicate deliveries omitted: {self.echoes}. " if self.echoes else ""
+        report = ContextReport(
+            f"Local context. Posts {chat}/{self.available} ({previews} shortened), tool notes {tools}/{self.tools - self.echoes}. "
+            f"{deliveries}"
+            f"{len(history or '')} transcript chars. Recap {recap_info}. "
+            f"Lookups {fit}: {lookup_info}. {self.compaction}"
+        )
+        report.snapshot = self
+        report.reduced = reduced
+        return report
 
 
 @dataclass

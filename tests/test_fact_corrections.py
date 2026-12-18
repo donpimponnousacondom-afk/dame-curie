@@ -1,0 +1,191 @@
+"""An explicit correction can retire one earlier automatic fact with evidence."""
+
+import asyncio
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from conversation_memory import SummaryError
+from rag_memory import RAGMemoryManager
+from test_conversation_memory import NOTE, RESPONSE, populate
+
+CHANGE = {
+    "summary": "Hazel renamed her boat to Parsley.",
+    "sources": [1],
+    "quote": "Parsley",
+    "replaces": ["F1"],
+}
+CORRECTION = json.dumps({"recap": [], "facts": [CHANGE]})
+
+
+@pytest.fixture()
+def history(tmp_path: Path) -> Iterator[RAGMemoryManager]:
+    """Start with an automatic note that cites a stored human post."""
+    memory = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(memory))
+    memory._ltm_summarizer_fn = AsyncMock(return_value=RESPONSE)
+    assert asyncio.run(memory.summarize_recent_to_ltm()) == 1
+    memory._ltm_summarizer_fn = AsyncMock(return_value=CORRECTION)
+    yield memory
+    memory._db.close()
+
+
+def send(memory: RAGMemoryManager, channel: str = "10", **fields: object) -> None:
+    """Add a later post that can carry a correction."""
+    row = {
+        "message_id": "201",
+        "guild_id": "20",
+        "author": "Hazel",
+        "author_id": "31",
+        "content": "My boat is Parsley now.",
+        **fields,
+    }
+    asyncio.run(memory.add_to_channel_memory(channel, row))
+
+
+@pytest.mark.parametrize("reply", [True, False])
+def test_correction_keeps_original_evidence(
+    history: RAGMemoryManager, reply: bool
+) -> None:
+    """Find both direct replies and independently stated changes in the same room."""
+    old = history.get_long_term_memory()[0]["id"]
+    if reply:
+        send(history, content="Actually Parsley.", reply_to_message_id="101")
+    else:
+        send(history)
+    assert asyncio.run(history.summarize_recent_to_ltm()) == 1
+    payload = history._ltm_summarizer_fn.await_args.args[0]
+    assert payload.startswith("F1 ")
+    assert json.loads(payload.splitlines()[0][3:])["eligible_lines"] == [1]
+    (current,) = history.get_long_term_memory()
+    assert current["content"] == CHANGE["summary"]
+    assert "superseded 1" in history.compaction_status("20", "10")
+    db = history._db
+    old_row = db.execute(
+        "SELECT kind, content FROM vectors WHERE id=?", (old,)
+    ).fetchone()
+    assert tuple(old_row) == ("ltm_revision", NOTE["summary"])
+    new = current["id"]
+    evidence = db.execute("SELECT message_id, note_id FROM summary_evidence")
+    assert set(map(tuple, evidence)) == {("101", old), ("201", new)}
+    meta = db.execute("SELECT metadata FROM vectors WHERE id=?", (new,)).fetchone()[0]
+    assert json.loads(meta)["supersedes"] == [old]
+    assert asyncio.run(history.summarize_recent_to_ltm()) == 0
+    history._ltm_summarizer_fn.assert_awaited_once()
+    assert asyncio.run(history.edit_long_term_memory(new, "Operator note"))
+    meta = db.execute("SELECT metadata FROM vectors WHERE id=?", (new,)).fetchone()[0]
+    assert "supersedes" not in json.loads(meta)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["author", "room", "bot", "unrelated", "manual", "downvote", "blacklist", "older"],
+)
+def test_replacement_is_narrow(history: RAGMemoryManager, reason: str) -> None:
+    """Only automatic facts from one eligible human are candidates."""
+    old = history.get_long_term_memory()[0]["id"]
+    if reason == "author":
+        send(history, author_id="32")
+    elif reason == "room":
+        send(history, channel="11")
+    elif reason == "bot":
+        send(history, author_is_bot=True, reply_to_message_id="101")
+    elif reason == "unrelated":
+        send(history, content="Parsley soup tonight.")
+    else:
+        send(history)
+        if reason == "manual":
+            assert asyncio.run(history.edit_long_term_memory(old, "Hazel has a boat"))
+        elif reason == "downvote":
+            history._db.execute("UPDATE vectors SET downvotes=1 WHERE id=?", (old,))
+        elif reason == "blacklist":
+            history._summary_input_allowed = lambda g, c, u, mid: mid != "101"
+        else:
+            history._db.execute(
+                "UPDATE vectors SET timestamp=(SELECT timestamp FROM vectors WHERE id='101') WHERE id='201'"
+            )
+            history._db.execute("UPDATE vectors SET id='99' WHERE id='201'")
+    with pytest.raises(SummaryError) as error:
+        asyncio.run(history.summarize_recent_to_ltm())
+    assert "earlier F labels" in str(error.value.__cause__)
+    assert "F1 " not in history._ltm_summarizer_fn.await_args.args[0]
+    assert history.get_long_term_memory()[0]["id"] == old
+
+
+def test_existing_correction_does_not_replace_the_matching_manual_note(
+    history: RAGMemoryManager,
+) -> None:
+    """Keep independent manual evidence. Retire only the older automatic claim."""
+    send(history)
+    previous = history.get_long_term_memory()[0]["id"]
+    manual = asyncio.run(history.add_long_term_memory(CHANGE["summary"]))
+    db = history._db
+    untouched = tuple(
+        db.execute(
+            "SELECT id,metadata,content FROM vectors WHERE id=?", (manual,)
+        ).fetchone()
+    )
+    assert asyncio.run(history.summarize_recent_to_ltm()) == 0
+    assert (
+        tuple(
+            db.execute(
+                "SELECT id,metadata,content FROM vectors WHERE kind='ltm'"
+            ).fetchone()
+        )
+        == untouched
+    )
+    row = db.execute(
+        "SELECT metadata FROM vectors WHERE id=? AND kind='ltm_revision'", (previous,)
+    ).fetchone()
+    assert json.loads(row[0])["superseded_by"] == manual
+    assert json.loads(row[0])["correction_source_ids"] == ["201"]
+    assert "superseded 1" in history.compaction_status("20", "10")
+    assert db.execute("SELECT count(*) FROM summary_inputs").fetchone()[0] == 4
+    assert asyncio.run(history.summarize_recent_to_ltm()) == 0
+    history._ltm_summarizer_fn.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["wrong source", "double", "receipt", "stale"])
+def test_correction_rolls_back_as_one_operation(
+    history: RAGMemoryManager, case: str
+) -> None:
+    """No correction may consume its source or lose a valid predecessor on failure."""
+    send(history)
+    db = history._db
+    old = history.get_long_term_memory()[0]["id"]
+    if case == "wrong source":
+        send(history, message_id="202", author_id="32")
+        history._ltm_summarizer_fn.return_value = json.dumps(
+            {"facts": [{**CHANGE, "sources": [2]}], "recap": []}
+        )
+        expected = "original speaker"
+    elif case == "double":
+        history._ltm_summarizer_fn.return_value = json.dumps(
+            {"facts": [CHANGE, CHANGE], "recap": []}
+        )
+        expected = "same automatic fact twice"
+    elif case == "receipt":
+        db.execute(
+            "CREATE TRIGGER broken BEFORE INSERT ON summary_inputs BEGIN SELECT RAISE(ABORT,'disk error'); END"
+        )
+        expected = "disk error"
+    else:
+
+        async def edit(transcript: str, max_facts: int) -> str:
+            """Edit the predecessor during the provider call."""
+            assert await history.edit_long_term_memory(old, "Operator override")
+            return CORRECTION
+
+        history._ltm_summarizer_fn.side_effect = edit
+        expected = "changed during summarization"
+    with pytest.raises(SummaryError) as error:
+        asyncio.run(history.summarize_recent_to_ltm())
+    assert expected in str(error.value.__cause__)
+    assert (
+        db.execute("SELECT kind FROM vectors WHERE id=?", (old,)).fetchone()[0] == "ltm"
+    )
+    assert db.execute("SELECT count(*) FROM summary_inputs").fetchone()[0] == 3
+    assert len(history.get_long_term_memory()) == 1

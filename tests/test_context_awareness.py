@@ -1,0 +1,665 @@
+"""Check the model's actual view of history, receipts, and omissions."""
+
+import asyncio
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from bot import DameCurieBot
+from context_budget import Transcript
+from providers import OpenAICompatibleProvider
+from rag_memory import RAGMemoryManager
+from test_conversation_memory import EMPTY, NOTE, populate
+from test_prompt_tiers import _bot, _Memory, _message
+from test_providers import FakeResponse, FakeSequenceSession
+
+
+def test_context_report_tracks_the_http_request_after_expansion() -> None:
+    """Only fitted messages count. Local fields must not become provider parameters."""
+    from memory_tools import ContextStatusTool
+
+    memory = _Memory(ltm=[{"content": "The last crossing was cancelled."}])
+    memory.compaction_status.return_value = "Last batch processed 7 posts."
+    memory.get_channel_recap.return_value = [
+        SimpleNamespace(
+            text="The key is still at the ticket office.",
+            time=datetime.now(timezone.utc).isoformat(),
+            sources=(("9", "8"),),
+        )
+    ]
+    rows = [
+        {"message_id": str(i), "author": "Ash", "content": "Trip " + str(i)}
+        for i in range(10, 55)
+    ]
+    rows[6]["content"] = "D" * 1550
+    rows.extend(
+        [
+            {"is_tool": True, "tool_name": "shell", "tool_result": "Success"},
+            {"message_id": "789", "content": "request duplicated by gateway"},
+        ]
+    )
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    bot = _bot(
+        memory,
+        {
+            "memory_history_messages": 40,
+            "long_term_memory_enabled": True,
+            "tools_enabled": True,
+            "native_tool_calls": True,
+        },
+    )
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    bot._native_tools_enabled = DameCurieBot._native_tools_enabled.__get__(bot)
+    bot.tools = {"context_status": ContextStatusTool(bot)}
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    schemas = DameCurieBot._build_openai_tools(bot, message=msg)
+    messages = asyncio.run(
+        DameCurieBot._build_messages(bot, msg, "Where did we leave it?")
+    )
+    memory.compaction_status.assert_called_once_with("22", "123")
+    history = next(
+        m["content"] for m in messages if isinstance(m["content"], Transcript)
+    )
+    report = next(
+        m["content"] for m in messages if m["content"].startswith("Local context.")
+    )
+    assert "Posts 40/45 (1 shortened), tool notes 1/1" in report
+    assert "Recap 1/1" in report and f"{len(history)} transcript chars" in report
+    assert "1 long-term note" in report and "Last batch processed 7" in report
+    assert all("request duplicated" not in m["content"] for m in messages)
+    size = sum(len(m["content"]) for m in messages) + len(
+        json.dumps(schemas, ensure_ascii=False, separators=(",", ":"))
+    )
+    schemas[0]["function"]["description"] += "x" * (
+        72000 - size + len(history.recap) + len(Transcript.RECENT_LABEL) + 1
+    )
+    final = DameCurieBot._apply_prompt_budget(bot, messages, schemas)
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    provider = OpenAICompatibleProvider(
+        "https://provider.invalid/v1", "model", extra_body=settings
+    )
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    asyncio.run(provider.generate_response(final, tools=schemas))
+    payload = json.loads(json.dumps(provider._session.payloads[0]))
+    assert payload == {
+        "model": "model",
+        "tools": schemas,
+        "messages": final,
+        **settings,
+    }
+    assert [s["function"]["name"] for s in schemas] == ["context_status"]
+    assert "channel_id" not in schemas[0]["function"]["parameters"]["properties"]
+    text = "\n".join(m["content"] for m in payload["messages"])
+    assert "give it alone, even if it repeats an earlier answer" in text
+    assert "If they are tired or frustrated, keep it plain" in text
+    assert "Posts 40/45 (1 shortened), tool notes 0/1" in text
+    assert "Recap 0/1" in text and "ticket office" not in text
+    assert "Recap 1/1" in report and "ticket office" in history
+    schema_size = len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")))
+    prompt_size = sum(len(m["content"]) for m in final) + schema_size
+    assert prompt_size <= 72000
+    assert (
+        f"{prompt_size:7}/{72000:7}" in text
+        and f"{schema_size:7} for tool schemas" in text
+    )
+    tail = [
+        {"role": "assistant", "content": "Checking"},
+        {"role": "user", "content": "Some results"},
+    ]
+    with_tail = DameCurieBot._apply_prompt_budget(bot, final + tail, schemas)
+    assert with_tail == final + tail
+    assert f"{96000:7} extra for tool rounds" in text
+
+
+@pytest.mark.parametrize("over", [50, 260])
+def test_lost_lookup_is_reported_as_missing_after_more_tools(over: int) -> None:
+    """Do not cut an earlier note into two unrelated halves or count it as present."""
+    fact = "BEGIN_NOTE" + "middle " * 120 + "END_NOTE"
+    bot = _bot(_Memory(ltm=[{"content": fact}]), {"long_term_memory_enabled": True})
+    messages = asyncio.run(
+        DameCurieBot._build_messages(bot, _message(), "Any old notes?")
+    )
+    size = sum(len(m["content"]) for m in messages)
+    schema = [{"description": ""}]
+    schema[0]["description"] = "z" * (
+        72000 - size + over - len(json.dumps(schema, separators=(",", ":")))
+    )
+    assert fact in "\n".join(m["content"] for m in messages)
+    final = DameCurieBot._apply_prompt_budget(bot, messages, schema)
+    text = "\n".join(m["content"] for m in final)
+    assert "BEGIN_NOTE" not in text and "END_NOTE" not in text
+    assert "Lookups trimmed: none" in text
+    assert "1 long-term note" not in text
+    fitted = sum(len(m["content"]) for m in final) + len(
+        json.dumps(schema, separators=(",", ":"))
+    )
+    assert (
+        f"Harness budget in characters, excluding media: {fitted:7}/{72000:7}" in text
+    )
+
+
+@pytest.mark.parametrize(
+    "setting, value, reason",
+    [
+        ("long_term_memory_enabled", False, "Long-term recall is off"),
+        ("long_term_memory_max_items", 0, "long-term note limit is zero"),
+        ("memory_history_messages", 0, "history limit is zero"),
+        ("short_turn_skip_enabled", True, "short turn skips"),
+    ],
+)
+def test_context_reports_inactive_tiers(setting: str, value: int, reason: str) -> None:
+    """Skip the room query on turns that cannot use a recap."""
+    memory = _Memory()
+    bot = _bot(
+        memory,
+        {"long_term_memory_enabled": True, "short_turn_max_chars": 50, setting: value},
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Hi"))
+    assert any(reason in m["content"] for m in messages)
+    memory.compaction_status.assert_not_called()
+
+
+def test_room_query_failure_names_the_cause_and_keeps_other_notes() -> None:
+    """The report still tells the truth when the receipts cannot be read."""
+    memory = _Memory(ltm=[{"content": "The ferry seats twenty."}])
+    memory.compaction_status.side_effect = sqlite3.DatabaseError("bad ledger")
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(
+        DameCurieBot._build_messages(bot, msg, "Where did we leave it?")
+    )
+    text = "\n".join(m["content"] for m in result)
+    assert "The ferry seats twenty." in text
+    assert "compaction status could not be read (DatabaseError: bad ledger)" in text
+
+
+@pytest.mark.parametrize("ping, cap", [(True, 8000), (False, 400)])
+def test_reply_labels_a_partial_parent(ping: bool, cap: int) -> None:
+    """An incomplete quoted parent must not promise a full message."""
+    import test_reply_parent as replies
+
+    bot = replies._bot()
+    msg, _ = replies._self_reply(bot, ping=ping, parent_content="á" * (cap + 20))
+    lines = bot._reply_parent_context_lines(msg)
+    text = "\n".join(lines)
+    assert f"first {cap} of {cap + 20} characters" in text
+    assert "in full" not in text and text.count("á") == cap
+
+
+def test_reply_labels_a_partial_ancestor() -> None:
+    """Each step in the reply chain states how much it includes."""
+    import test_reply_parent as replies
+
+    bot = replies._bot()
+    author = SimpleNamespace(id=99, display_name="Al")
+    parent = replies._parent(author=author, id=5)
+    grand = replies._parent(author=author, id=2, content="x" * 3021)
+    parent.reference = SimpleNamespace(resolved=grand, message_id=2)
+    msg, _ = replies._self_reply(bot, parent=parent)
+    text = "\n".join(bot._reply_parent_context_lines(msg))
+    assert "first 2500 of 3021 characters" in text
+
+
+def test_status_tool_uses_this_room_and_current_source_eligibility(
+    tmp_path: Path,
+) -> None:
+    """A model-supplied scope cannot select another room or restore a hidden point."""
+    from memory_tools import ContextStatusTool
+
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    asyncio.run(populate(manager, "11", 201))
+    manager._ltm_summarizer_fn = AsyncMock(
+        side_effect=[
+            json.dumps({"recap": [NOTE], "facts": []}),
+            json.dumps(
+                {
+                    "recap": [{**NOTE, "summary": "Private other-channel sentinel"}],
+                    "facts": [],
+                }
+            ),
+        ]
+    )
+    asyncio.run(manager.summarize_recent_to_ltm())
+    msg = SimpleNamespace(guild=SimpleNamespace(id=20), channel=SimpleNamespace(id=10))
+    tool = ContextStatusTool(_bot(manager, {"long_term_memory_enabled": True}))
+    read = asyncio.run(tool.execute(msg, channel_id="11", guild_id="33"))
+    assert "Oregano" in read and "IDs 101" in read and "sentinel" not in read
+    assert "3 retained posts" in read and "wrote 1 recap" in read
+    manager._summary_input_allowed = lambda guild, room, author, mid: mid != "101"
+    denied = asyncio.run(tool.execute(msg))
+    assert "Oregano" not in denied and "IDs 101" not in denied
+    assert "0 eligible recap" in denied
+    asyncio.run(manager.clear_channel_memory("10"))
+    after = asyncio.run(tool.execute(msg))
+    assert "0 retained posts" in after and "Last committed" not in after
+    assert "3 retained posts" in manager.compaction_status("20", "11")
+    manager._db.close()
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({}, "Direct messages"),
+        ({"long_term_memory_enabled": False}, "disabled"),
+        ({"long_term_memory_max_items": 0}, "limit is zero"),
+        ({"memory_history_messages": 0}, "limit is zero"),
+    ],
+)
+def test_status_tool_respects_room_limits(overrides: dict, reason: str) -> None:
+    """No database query when the room cannot use a recap."""
+    from memory_tools import ContextStatusTool
+
+    memory = Mock()
+    msg = _message()
+    if overrides:
+        msg.guild = SimpleNamespace(id=20)
+    tool = ContextStatusTool(
+        _bot(memory, {"long_term_memory_enabled": True, **overrides})
+    )
+    assert reason in asyncio.run(tool.execute(msg))
+    memory.compaction_status.assert_not_called()
+    memory.get_channel_recap.assert_not_called()
+
+
+def test_receipts_persist_when_no_notes_are_needed(tmp_path: Path) -> None:
+    """Zero notes can mean a successful pass. Label earlier runs whose times are unknown."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    manager._ltm_summarizer_fn = AsyncMock(return_value=EMPTY)
+    asyncio.run(manager.summarize_recent_to_ltm())
+    manager._db.close()
+    manager = RAGMemoryManager(str(tmp_path))
+    status = manager.compaction_status("20", "10")
+    assert "processed 3 posts, added 0 global facts and wrote 0 recap points" in status
+    stamp = status.split("Last committed batch at ")[1].split(" processed")[0]
+    assert datetime.fromisoformat(stamp).utcoffset() is not None
+    manager._db.execute("DELETE FROM summary_last_batch")
+    assert "Earlier batches have no recorded run time" in manager.compaction_status(
+        "20", "10"
+    )
+    manager._db.close()
+
+
+@pytest.mark.parametrize(
+    "section,quote,reason",
+    [
+        ("facts", "Oregano", "matched uncited line 1"),
+        ("recap", "oregano", "absent from all new text fields"),
+        ("recap", "I", "at least 6 characters"),
+    ],
+)
+def test_bad_quote_survives_restart_until_verified_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    section: str,
+    quote: str,
+    reason: str,
+) -> None:
+    """A rejected batch gets no receipts. The next eligible pass can verify it without losing evidence."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    bad = {"recap": [], "facts": []}
+    bad[section] = [NOTE, {**NOTE, "sources": [2], "quote": quote}]
+    callback = AsyncMock(side_effect=[json.dumps(bad), EMPTY, EMPTY])
+    manager._ltm_summarizer_fn = callback
+    errors = []
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert len(errors) == 1 and reason in str(errors[0].__cause__)
+    assert not manager.get_channel_recap("20", "10")
+    assert not manager.get_long_term_memory()
+    manager._db.close()
+    manager = RAGMemoryManager(str(tmp_path))
+    manager._ltm_summarizer_fn = callback
+    status = manager.compaction_status("20", "10")
+    assert (
+        f"{section} note 2" in status and reason in status and "Oregano" not in status
+    )
+    assert "0 retained posts" in status and "Retry eligible" in status
+    assert "failed" not in manager.compaction_status("20", "11")
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert callback.await_count == 1
+    future = datetime.now(timezone.utc) + timedelta(hours=2)
+    monkeypatch.setattr("rag_memory._utcnow", lambda: future)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=errors.append))
+    status = manager.compaction_status("20", "10")
+    sizes = [c.args[0].count('"message_id":') for c in callback.await_args_list]
+    assert sizes == [3, 2, 1] and len(errors) == 1
+    assert "3 retained posts" in status and "Retry eligible" not in status
+    manager._db.close()
+
+
+def test_repeated_bad_quote_cannot_starve_the_next_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad citation stays visible and unreceipted. Isolate that post on later scheduled passes."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    errors = []
+    sizes = []
+
+    async def extract(transcript: str, max_facts: int) -> str:
+        """Only one message reliably causes a quote error."""
+        sizes.append(transcript.count('"message_id":'))
+        if '"message_id":"101"' in transcript:
+            return json.dumps({"facts": [{**NOTE, "quote": "thyme!!"}], "recap": []})
+        return EMPTY
+
+    manager._ltm_summarizer_fn = extract
+    now = datetime.now(timezone.utc)
+    for h in range(4):
+        current = now + timedelta(hours=h * 2)
+        monkeypatch.setattr("rag_memory._utcnow", lambda current=current: current)
+        asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert sizes == [3, 2, 1, 2, 1]
+    assert len(errors) == 4
+    received = [
+        row[0]
+        for row in manager._db.execute(
+            "SELECT message_id FROM summary_inputs ORDER BY message_id"
+        )
+    ]
+    assert received == ["102", "103"]
+    assert "Retry eligible" in manager.compaction_status("20", "10")
+    manager._db.close()
+
+
+def test_manual_window_cannot_erase_an_earlier_failure(tmp_path: Path) -> None:
+    """Processing an unrelated hour cannot acknowledge an older failed submission."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    past = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
+    manager._db.execute("UPDATE vectors SET timestamp=?", (past,))
+    errors = []
+    manager._ltm_summarizer_fn = AsyncMock(
+        side_effect=[RuntimeError("busy server"), EMPTY, EMPTY]
+    )
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert len(errors) == 1
+    asyncio.run(populate(manager, start=501))
+    asyncio.run(manager.summarize_recent_to_ltm(hours=1))
+    row = manager._db.execute("SELECT retry_at FROM summary_failures").fetchone()
+    assert row and "busy server" in manager.compaction_status("20", "10")
+    asyncio.run(manager.summarize_recent_to_ltm(hours=5))
+    assert (
+        manager._db.execute("SELECT retry_at FROM summary_failures").fetchone() is None
+    )
+    manager._db.close()
+
+
+def test_non_evidence_failure_keeps_the_normal_batch_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unavailable provider has no reason to split a valid request."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    callback = AsyncMock(side_effect=[TimeoutError("provider timed out"), EMPTY])
+    manager._ltm_summarizer_fn = callback
+    errors = []
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert "provider timed out" in manager.compaction_status("20", "10")
+    future = datetime.now(timezone.utc) + timedelta(hours=2)
+    monkeypatch.setattr("rag_memory._utcnow", lambda: future)
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert (
+        callback.await_count == 2
+        and callback.await_args_list[0] == callback.await_args_list[1]
+    )
+    assert "Retry eligible" not in manager.compaction_status("20", "10")
+    manager._db.close()
+
+
+@pytest.mark.parametrize("kind", ["mismatch", "single", "provider"])
+def test_only_a_smaller_retry_is_eligible_at_the_next_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """An identical request still waits an hour after a failed provider call or singleton."""
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    memory = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(memory))
+    if kind == "single":
+        memory._db.execute("DELETE FROM vectors WHERE id!='101'")
+    bad = json.dumps({"facts": [{**NOTE, "quote": "bad quote"}], "recap": []})
+    response = TimeoutError("provider busy") if kind == "provider" else bad
+    fn = AsyncMock(side_effect=[response, EMPTY, EMPTY])
+    memory._ltm_summarizer_fn = fn
+    errors = []
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    assert len(errors) == 1 and fn.await_count == 1
+    now += timedelta(minutes=11)
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    assert fn.await_count == (3 if kind == "mismatch" else 1)
+    if kind != "mismatch":
+        now += timedelta(minutes=50)
+        asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+        assert fn.await_count == 2
+    assert "Retry eligible" not in memory.compaction_status("20", "10")
+    memory._db.close()
+
+
+@pytest.mark.parametrize("change", ["pruned", "aged", "edited"])
+def test_missing_original_is_reported_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A missing source cannot turn into a false receipt even if the room goes silent."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    callback = AsyncMock(side_effect=[TimeoutError("busy"), EMPTY])
+    manager._ltm_summarizer_fn = callback
+    errors = []
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    assert len(errors) == 1
+    if change == "pruned":
+        manager._db.execute("DELETE FROM vectors WHERE id='101'")
+    elif change == "edited":
+        manager._db.execute("UPDATE vectors SET content='Revised' WHERE id='101'")
+    future = datetime.now(timezone.utc) + timedelta(
+        hours=170 if change == "aged" else 2
+    )
+    monkeypatch.setattr("rag_memory._utcnow", lambda: future)
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    manager._db.close()
+    manager = RAGMemoryManager(str(tmp_path))
+    status = manager.compaction_status("20", "10")
+    if change == "edited":
+        assert "Compaction gap" not in status and "1 edited" in status
+    else:
+        assert f"Compaction gap: {3 if change == 'aged' else 1} original" in status
+    assert "Retry eligible" not in status and "busy" not in status
+    assert "Compaction gap" not in manager.compaction_status("21", "10")
+    asyncio.run(populate(manager, start=501))
+    manager._ltm_summarizer_fn = AsyncMock(return_value=EMPTY)
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    status = manager.compaction_status("20", "10")
+    assert "Compaction gap" not in status and "1 edited" not in status
+    asyncio.run(manager.clear_channel_memory("10"))
+    assert "Compaction gap" not in manager.compaction_status("20", "10")
+    manager._db.close()
+
+
+@pytest.mark.parametrize("change", ["edited", "pruned", "retained"])
+def test_second_failure_keeps_the_first_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A later rejection must not erase the first batch's lost or unverified source versions."""
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    memory = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(memory))
+    bad = json.dumps({"facts": [{**NOTE, "quote": "bad quote"}], "recap": []})
+    errors = []
+    memory._ltm_summarizer_fn = AsyncMock(side_effect=[bad, TimeoutError("busy")])
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    if change == "pruned":
+        memory._db.execute("DELETE FROM vectors WHERE id='103'")
+    elif change == "edited":
+        memory._db.execute("UPDATE vectors SET content='Revised' WHERE id='103'")
+    now += timedelta(minutes=11)
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    assert len(errors) == 2 and "busy" in memory.compaction_status("20", "10")
+    memory._db.close()
+    memory = RAGMemoryManager(str(tmp_path))
+    memory._ltm_summarizer_fn = AsyncMock(return_value=EMPTY)
+    now += timedelta(minutes=61)
+    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    status = memory.compaction_status("20", "10")
+    assert ("Compaction gap: 1 original" in status) is (change == "pruned")
+    assert ("1 edited" in status) is (change == "edited")
+    assert "Retry eligible" not in status and "busy" not in status
+    memory._db.close()
+
+
+@pytest.mark.parametrize("target", [180, 260, 440])
+def test_budget_remains_exact_when_ordinary_context_is_clipped(target: int) -> None:
+    """A tight request can drop the rest of the details without exposing placeholder totals."""
+    from context_budget import TurnDetails
+
+    bot = _bot(_Memory())
+    messages = [
+        {"role": "system", "content": "core"},
+        {
+            "role": "system",
+            "content": TurnDetails.render(["a" * 800, "b" * 400], (0, 0, 0, 0)),
+        },
+        {"role": "user", "content": "hello"},
+    ]
+    tools = [{"description": ""}]
+    length = 72000 - target - len("corehello")
+    tools[0]["description"] = "D" * (
+        length - len(json.dumps(tools, separators=(",", ":")))
+    )
+    final = DameCurieBot._apply_prompt_budget(bot, messages, tools)
+    total = sum(len(row["content"]) for row in final) + length
+    assert total <= 72000
+    assert (
+        f"Harness budget in characters, excluding media: {total:7}/{72000:7}"
+        in final[1]["content"]
+    )
+    assert f"{length:7} for tool schemas" in final[1]["content"]
+
+
+def test_embedding_failure_cannot_impersonate_a_zero_note_limit() -> None:
+    """Compaction has independent receipts, even if the vector service cannot start."""
+    memory = _Memory()
+    memory.rag_search = AsyncMock()
+    memory.embeddings_enabled = Mock(side_effect=RuntimeError("index closed"))
+    bot = _bot(
+        memory, {"long_term_memory_enabled": True, "long_term_memory_max_items": 5}
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(
+        DameCurieBot._build_messages(bot, msg, "What happened yesterday?")
+    )
+    text = "\n".join(m["content"] for m in result)
+    assert "index closed" in text and "long-term note limit is zero" not in text
+    assert "No compaction receipts here." in text
+
+
+def test_context_separates_duplicate_deliveries_from_lost_tool_results() -> None:
+    """A Discord delivery is already on screen. Its duplicate record costs no tool slot in the report."""
+    memory = _Memory()
+    memory.get_channel_memory = AsyncMock(
+        return_value=[
+            {
+                "message_id": "807",
+                "author_id": "1",
+                "author": "Curie",
+                "content": "Found the red kite.",
+            },
+            {
+                "is_tool": True,
+                "tool_name": "send_message",
+                "tool_message_ids": ["807"],
+                "tool_result": "Tool send_message: __MESSAGE_SENT__\nFound the red kite.",
+            },
+        ]
+    )
+    bot = _bot(memory)
+    prompt = asyncio.run(DameCurieBot._build_messages(bot, _message(), "The red one?"))
+    text = "\n".join(m["content"] for m in prompt)
+    assert "Duplicate deliveries omitted: 1." in text and "tool notes 0/0" in text
+    assert text.count("Found the red kite.") == 1
+
+
+def test_only_available_message_search_is_recommended() -> None:
+    """The notes tool also works when Discord search is disabled."""
+    from tool_prompts import tool_system_prompt
+
+    for enabled in (False, True):
+        names = ["search_notes"] + (["search_messages"] if enabled else [])
+        prompt = tool_system_prompt(names, {}, native=True)
+        assert ("Use search_messages for exact Discord posts" in prompt) is enabled
+
+
+def test_tool_round_eviction_cannot_claim_a_lookup_was_lost() -> None:
+    """The report distinguishes overflow in the active tool conversation from dropped background notes."""
+    bot = _bot(
+        _Memory(ltm=[{"content": "Rook has the key."}]),
+        {"long_term_memory_enabled": True},
+    )
+    base = asyncio.run(DameCurieBot._build_messages(bot, _message(), "Any old notes?"))
+    tail = [
+        {"role": "assistant", "content": "first call"},
+        {"role": "user", "content": "=== TOOL RESULTS ===\n" + "t" * 170000},
+        {"role": "assistant", "content": "second call"},
+        {"role": "user", "content": "=== TOOL RESULTS ===\ndone"},
+    ]
+    result = DameCurieBot._apply_prompt_budget(bot, base + tail)
+    text = "\n".join(m["content"] for m in result)
+    assert "Prompt budget removed 1 older tool round" in text
+    assert "Rook has the key." in text and "Lookups selected" in text
+    assert result[-2:] == tail[-2:] and "first call" not in text
+
+
+def test_tool_reports_the_active_request_without_sharing_counts_with_a_job(
+    tmp_path: Path,
+) -> None:
+    """The model can inspect live costs without rewriting the cacheable prompt."""
+    from jobs import JOB_TURN
+    from memory_tools import ContextStatusTool
+    from turn_budget import ForegroundTurn, reset_foreground_turn, set_foreground_turn
+
+    memory = RAGMemoryManager(str(tmp_path))
+    bot = _bot(memory, {"long_term_memory_enabled": True})
+    msg = _message()
+    msg.guild = SimpleNamespace(id=20)
+    reader = ContextStatusTool(bot)
+    token = set_foreground_turn(ForegroundTurn.from_controls({}))
+    try:
+        base = [
+            {"role": "system", "content": "core"},
+            {"role": "user", "content": "hello"},
+        ]
+        tail = [
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "result"},
+        ]
+        tools = [{"type": "function"}]
+        n = len(json.dumps(tools, separators=(",", ":")))
+        assert DameCurieBot._apply_prompt_budget(bot, base + tail, tools) == base + tail
+        report = asyncio.run(reader.execute(msg))
+        assert f"Last fitted request: {17 + n} characters excluding media" in report
+        assert f"{n} for tool schemas and 8 for earlier tool rounds" in report
+        background = JOB_TURN.set(True)
+        try:
+            DameCurieBot._apply_prompt_budget(bot, base)
+            assert "Last fitted request" not in asyncio.run(reader.execute(msg))
+        finally:
+            JOB_TURN.reset(background)
+        assert asyncio.run(reader.execute(msg)) == report
+    finally:
+        reset_foreground_turn(token)
+    assert "Last fitted request" not in asyncio.run(reader.execute(msg))
+    memory._db.close()
