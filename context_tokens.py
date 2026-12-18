@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from threading import Lock
@@ -15,7 +16,17 @@ from control_defaults import DEFAULT_CONTROL
 TOKENIZER_NAME = "DeepSeek V4.1 Flash 1214"
 _TOKENIZER_SHA256 = "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
 _COUNT_CACHE_LIMIT = 8192
-_counts: OrderedDict[bytes, int] = OrderedDict()
+
+
+@dataclass(slots=True)
+class _TextSize:
+    """Keep the count and at most one checked middle cut per digest."""
+
+    tokens: int
+    cut: tuple[int, int, int] | None = None
+
+
+_counts: OrderedDict[bytes, _TextSize] = OrderedDict()
 _count_lock = Lock()
 _TRIM = "\n\n[... prompt budget trimmed ...]\n\n"
 
@@ -30,21 +41,24 @@ def context_tokenizer() -> CompiledTokenizer:
     return Tokenizer.from_str(raw.decode("utf-8")).compile()
 
 
-def token_count(text: str) -> int:
+def _measure(text: str) -> _TextSize:
     """Reuse counts of unchanged history and schemas without keeping another copy of chat."""
-    if not text:
-        return 0
     key = hashlib.sha256(text.encode("utf-8")).digest()
     with _count_lock:
         if key in _counts:
             _counts.move_to_end(key)
             return _counts[key]
-    size = len(context_tokenizer().encode(text, add_special_tokens=False))
+    size = _TextSize(len(context_tokenizer().encode(text, add_special_tokens=False)))
     with _count_lock:
         _counts[key] = size
         if len(_counts) > _COUNT_CACHE_LIMIT:
             _counts.popitem(last=False)
     return size
+
+
+def token_count(text: str) -> int:
+    """Count text tokens without adding message delimiters."""
+    return _measure(text).tokens if text else 0
 
 
 def _edge(text: str, ids: list[int], limit: int, *, tail: bool) -> str:
@@ -92,10 +106,14 @@ def token_suffix(text: str, limit: int, marker: str = "") -> str:
 
 def trim_middle(text: str, limit: int) -> str:
     """Preserve both ends of a long preview and count the omission notice."""
-    if limit <= 0:
+    if limit <= 0 or not text:
         return ""
-    if token_count(text) <= limit:
+    measure = _measure(text)
+    if measure.tokens <= limit:
         return text
+    cut = measure.cut
+    if cut is not None and cut[0] == limit:
+        return text[: cut[1]] + _TRIM + text[len(text) - cut[2] :]
     room = limit - token_count(_TRIM)
     if room < 2:
         return token_prefix(text, limit, "…")
@@ -106,6 +124,7 @@ def trim_middle(text: str, limit: int) -> str:
         result = left + _TRIM + right
         excess = token_count(result) - limit
         if excess <= 0:
+            measure.cut = (limit, len(left), len(right))
             return result
         room -= excess
     return _TRIM
@@ -151,7 +170,11 @@ def migrate_context_limits(loaded: dict) -> None:
         if new in loaded:
             continue
         # Legacy prompt and transcript controls accepted integers written as strings.
-        if old != "short_turn_max_chars" and isinstance(value, str) and value.strip().isdecimal():
+        if (
+            old != "short_turn_max_chars"
+            and isinstance(value, str)
+            and value.strip().isdecimal()
+        ):
             value = int(value)
         if type(value) is not int or value <= 0:
             loaded[new] = value

@@ -2,9 +2,11 @@
 
 import gzip
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+import context_tokens
 from context_tokens import (
     context_tokenizer,
     memory_tokens,
@@ -68,6 +70,25 @@ def test_cut_keeps_original_unicode_and_counts_its_notice(part: str) -> None:
         ):
             assert "\ufffd" not in actual
             assert token_count(actual) <= limit
+
+
+def test_unchanged_preview_reuses_only_verified_positions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit or a different allowance needs a fresh cut. A repeat can reuse the same offsets."""
+    text = "Private opening 🪿" + "新しい文章と numbers 1234 " * 120 + "Private ending"
+    edge = Mock(wraps=context_tokens._edge)
+    monkeypatch.setattr(context_tokens, "_edge", edge)
+    preview = trim_middle(text, 80)
+    calls = edge.call_count
+    assert calls >= 2 and token_count(preview) <= 80
+    assert preview.startswith("Private opening") and preview.endswith("Private ending")
+    assert trim_middle(text, 80) == preview
+    assert edge.call_count == calls
+    assert token_count(trim_middle(text, 36)) <= 36
+    assert edge.call_count > calls
+    assert trim_middle(text + " edited", 36).endswith(" edited")
+    assert "Private opening" not in repr(context_tokens._counts)
 
 
 def test_context_controls_have_explicit_units() -> None:
