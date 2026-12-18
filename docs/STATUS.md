@@ -111,6 +111,7 @@ How to revert one change:
 | #78 | `git log --grep '(#78)'` | 18 December 2026. Chat ranks eligible shared notes before the item limit. A mention can recall the account's latest post here. Discord search accepts an author ID and an earlier page. A miss shows the scope of the search. | Missing memories about someone else or a claim that someone never spoke. |
 | #79 | `git log --grep '(#79)'` | 18 December 2026. A typed name or ID can retrieve the speaker's earlier replies in this channel. Chat follows reply links within the five existing message slots. | Missing context for old exchanges or a post attributed to the wrong speaker. |
 | #80 | `git log --grep '(#80)'` | 18 December 2026. The model chooses web search. Adding a fact keeps existing long-term memory above 999 rows. | Unrequested searches or loss of old facts after a write. |
+| #81 | `git log --grep '(#81)'` | 18 December 2026. Compact public conversations in separate batches by channel. Keep global notes with citations and record processed input. | Repeated summaries after a restart, a missing correction or an incorrect source. |
 
 ### Known open items
 

@@ -26,8 +26,9 @@ import os
 import sqlite3
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -35,6 +36,7 @@ import aiohttp
 import numpy as np
 
 from context_budget import rank_shared_facts
+from conversation_memory import Note, Post, SummaryError, batches, pending_posts, verified_notes
 
 logger = logging.getLogger(__name__)
 
@@ -843,6 +845,8 @@ class RAGMemoryManager:
             self.embed_url, self.embed_model, self.embed_dim
         )
         self._backfill_lock = asyncio.Lock()
+        self._summary_lock = asyncio.Lock()
+        self._ltm_summarizer_fn: Callable[..., Awaitable[str]] | None = None
         from prompt_storage import get_prompt_store
 
         self.prompt_store = get_prompt_store(self.data_dir)
@@ -1050,6 +1054,15 @@ class RAGMemoryManager:
             )
 
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_kind ON vectors(kind)")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_inputs ("
+            "message_id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "CREATE TRIGGER IF NOT EXISTS clear_summary_input AFTER DELETE ON vectors "
+            "WHEN OLD.kind IN ('message','bot_output') BEGIN "
+            "DELETE FROM summary_inputs WHERE message_id=OLD.id; END"
+        )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_ltm_created ON vectors(kind, created_at) WHERE kind='ltm'"
         )
@@ -2119,9 +2132,12 @@ class RAGMemoryManager:
         norm = _strip_for_embedding(content)
         ch = _hashlib.sha256(norm.encode("utf-8")).hexdigest()
         cursor = self._db.execute(
-            "UPDATE vectors SET content=?, content_hash=?, embedding=NULL "
+            "UPDATE vectors SET content=?, content_hash=?, embedding=NULL, "
+            "metadata=CASE WHEN json_extract(metadata, '$.source')='auto_summary' AND content!=? "
+            "THEN json_remove(metadata,'$.source','$.source_message_ids','$.source_timestamp',"
+            "'$.source_author_ids','$.source_guild_id','$.source_channel_id') ELSE metadata END "
             "WHERE id=? AND kind='ltm'",
-            (content, ch, str(memory_id)),
+            (content, ch, content, str(memory_id)),
         )
         if cursor.rowcount > 0:
             self._spawn(self._embed_and_store(str(memory_id), content))
@@ -2912,114 +2928,78 @@ class RAGMemoryManager:
         return cursor.rowcount > 0
 
     async def summarize_recent_to_ltm(
-        self, hours: int = 24, max_facts: int = 20
+        self, hours: int = 24, max_facts: int = 20, *, min_posts: int = 1
     ) -> int:
-        """Tier-3 auto-summarizer: turn recent message traffic into LTM
-        facts via the LLM.
+        """Process each pending public conversation once, even after a restart."""
+        async with self._summary_lock:
+            cutoff = (_utcnow() - timedelta(hours=hours)).isoformat()
+            rooms = self._db.execute(
+                "SELECT DISTINCT guild_id, channel_id FROM vectors "
+                "WHERE kind='message' AND source='user' AND timestamp>? "
+                "AND guild_id!='' AND channel_id!='' AND channel_id NOT LIKE 'tg:%' "
+                "ORDER BY guild_id, channel_id",
+                (cutoff,),
+            ).fetchall()
+            added = 0
+            for guild, channel in rooms:
+                try:
+                    pending = pending_posts(self._db, guild, channel, cutoff)
+                    if len(pending) < min_posts:
+                        continue
+                    if self._ltm_summarizer_fn is None:
+                        raise RuntimeError("no conversation summarizer is configured")
+                    for batch, transcript in batches(pending):
+                        response = await self._ltm_summarizer_fn(transcript, max_facts=max_facts)
+                        notes = verified_notes(response, batch, max_facts)
+                        saved = self._commit_summary(guild, channel, cutoff, batch, notes)
+                        for mid, content in saved:
+                            self._spawn(self._embed_and_store(mid, content))
+                        added += len(saved)
+                        logger.info(
+                            "Conversation summary channel=%s posts=%d new_facts=%d",
+                            channel, len(batch), len(saved),
+                        )
+                except (RuntimeError, ValueError, TypeError, OSError, sqlite3.Error, aiohttp.ClientError) as exc:
+                    raise SummaryError(channel, added) from exc
+            return added
 
-        Pulls every kind='message' row from the last `hours` hours across
-        all channels and guilds, joins them into one transcript, asks the
-        configured LLM to extract durable facts (preferences, identity
-        info, technical facts, ongoing tasks), and upserts each fact as
-        kind='ltm'. Dedupe by content_hash so running twice doesn't
-        double-write.
-
-        Returns the number of new LTM rows written.
-
-        Configurable via `_ltm_summarizer_prompt` (override in subclass
-        or pass explicitly); default prompt below is biased toward
-        pragmatic, terse facts - not verbatim quotes.
-        """
-        # 1. gather recent rows
-        since_dt = _utcnow()
-        from datetime import timedelta as _td
-
-        cutoff = (since_dt - _td(hours=int(hours))).isoformat()
-        rows = self._db.execute(
-            "SELECT id, channel_id, author, content, timestamp FROM vectors "
-            "WHERE kind='message' AND source='user' AND timestamp > ? "
-            "AND IFNULL(guild_id, '') != '' "
-            "AND channel_id NOT LIKE 'tg:%' "
-            "ORDER BY timestamp ASC LIMIT 500",
-            (cutoff,),
-        ).fetchall()
-        if len(rows) < 3:
-            return 0
-
-        transcript_lines = []
-        for r in rows:
-            ts_short = str(r["timestamp"])[:16].replace("T", " ")
-            content_short = str(r["content"])[:280].replace("\n", " ")
-            transcript_lines.append(
-                f"[{ts_short}] #{r['channel_id']} {r['author']}: {content_short}"
+    def _commit_summary(
+        self, guild: str, channel: str, cutoff: str, batch: list[Post], notes: list[Note]
+    ) -> list[tuple[str, str]]:
+        """Verify the source snapshot and commit its notes and receipts together."""
+        saved = []
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            pending = {post.id: post.digest for post in pending_posts(self._db, guild, channel, cutoff)}
+            for post in batch:
+                if pending.get(post.id) != post.digest:
+                    raise ValueError(f"source post {post.id} changed during summarization")
+            for note in notes:
+                content_hash = hashlib.sha256(_strip_for_embedding(note.summary).encode()).hexdigest()
+                mid = uuid.uuid4().hex
+                metadata = json.dumps({
+                    "source": "auto_summary",
+                    "source_guild_id": guild,
+                    "source_channel_id": channel,
+                    "source_message_ids": [post.id for post in note.sources],
+                    "source_author_ids": [post.author_id for post in note.sources],
+                    "source_timestamp": note.sources[-1].timestamp,
+                })
+                cursor = self._db.execute(
+                    "INSERT INTO vectors (id,kind,author,author_id,content,content_hash,"
+                    "metadata,scope,importance,timestamp,created_at) "
+                    "VALUES (?,'ltm','system','system',?,?,?,'global',5,?,?) "
+                    "ON CONFLICT(kind,channel_id,content_hash) WHERE content_hash!='' DO NOTHING",
+                    (mid, note.summary, content_hash, metadata, _utcnow_iso(), time.time()),
+                )
+                if cursor.rowcount:
+                    saved.append((mid, note.summary))
+            self._db.executemany(
+                "INSERT INTO summary_inputs (message_id, digest) VALUES (?,?) "
+                "ON CONFLICT(message_id) DO UPDATE SET digest=excluded.digest",
+                [(post.id, post.digest) for post in batch],
             )
-        transcript = "\n".join(transcript_lines)
-        if len(transcript) > 12000:
-            transcript = transcript[:12000] + "\n…[truncated]"
-
-        # 2. call the LLM
-        try:
-            facts = await self._call_ltm_extractor(transcript, max_facts=max_facts)
-        except Exception as e:
-            logger.warning(f"LTM summarizer LLM call failed: {e}")
-            return 0
-        if not facts:
-            return 0
-
-        # 3. upsert each fact as LTM, dedupe by content_hash
-        import hashlib as _hashlib
-
-        added = 0
-        for fact in facts:
-            fact = str(fact or "").strip()
-            if len(fact) < 8 or len(fact) > MAX_MEMORY_CHARS:
-                continue
-            norm = _strip_for_embedding(fact)
-            ch = _hashlib.sha256(norm.encode("utf-8")).hexdigest()
-            exists = self._db.execute(
-                "SELECT 1 FROM vectors WHERE kind='ltm' AND content_hash=? LIMIT 1",
-                (ch,),
-            ).fetchone()
-            if exists:
-                continue
-            mid = uuid.uuid4().hex
-            self._db.execute(
-                "INSERT INTO vectors (id, kind, channel_id, guild_id, author, "
-                "author_id, source, content, content_hash, embedding, metadata, "
-                "scope, importance, parent_id, chunk_index, downvotes, timestamp, "
-                "created_at) "
-                "VALUES (?, 'ltm', '', '', 'system', 'system', 'user', ?, ?, "
-                "NULL, '{\"source\":\"auto_summary\"}', 'global', 5, '', 0, 0, "
-                "?, ?)",
-                (mid, fact[:MAX_MEMORY_CHARS], ch, _utcnow_iso(), time.time()),
-            )
-            self._spawn(self._embed_and_store(mid, fact))
-            added += 1
-        if added:
-            logger.info(f"LTM summarizer added {added} facts")
-        return added
-
-    async def _call_ltm_extractor(
-        self, transcript: str, max_facts: int = 20
-    ) -> list[str]:
-        """Subclass-overridable hook. Default: ask no-one (no LLM wired).
-
-        Returns a list of fact strings. Bot.py should override this method
-        on the manager instance after creating it, OR pass a real
-        ``_ltm_summarizer_fn`` callback when wiring up. Keeping it as a
-        stub here means the import-and-run path doesn't blow up if the
-        bot hasn't installed the LLM bridge yet.
-        """
-        fn = getattr(self, "_ltm_summarizer_fn", None)
-        if not fn:
-            return []
-        try:
-            result = await fn(transcript, max_facts=max_facts)
-            if isinstance(result, list):
-                return [str(x) for x in result if x]
-        except Exception as e:
-            logger.warning(f"_call_ltm_extractor failed: {e}")
-        return []
+        return saved
 
     # ─── web result store (added 2026-08-09) ─────────────────────────
     # Persist top web search hits as kind='web_result' rows so future
