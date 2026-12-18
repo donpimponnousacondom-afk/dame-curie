@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import discord
 
 from bot import DameCurieBot
+from bot_tools import SendMessageTool
 from error_reporting import PUBLIC_ERROR_TEXT
 import jobs as jobs_module
 from jobs import _post_thread
@@ -293,15 +294,23 @@ def _is_send_lookup(node) -> bool:
 
 
 def _aliases(function) -> set[str]:
-    """Names that a function assigns from a send lookup, for example send_fn = getattr(channel, "send")."""
+    """Names that a function saves from a send lookup, for example send_fn = getattr(channel, "send")."""
+
+    def values(node):
+        if isinstance(node, ast.IfExp):
+            return [*values(node.body), *values(node.orelse)]
+        if isinstance(node, ast.BoolOp):
+            return [v for value in node.values for v in values(value)]
+        return [node]
+
     names = set()
     for node in ast.walk(function):
-        if not isinstance(node, ast.Assign):
-            continue
-        value = node.value
-        values = [value.body, value.orelse] if isinstance(value, ast.IfExp) else [value]
-        if any(_is_send_lookup(v) for v in values):
-            names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is not None and any(
+                _is_send_lookup(v) for v in values(node.value)
+            ):
+                names |= {t.id for t in targets if isinstance(t, ast.Name)}
     return names
 
 
@@ -375,14 +384,16 @@ def test_the_scanner_counts_each_call_through_a_saved_send():
 async def post(bot, channel, message):
     send_fn = getattr(channel, "send", None)
     slow = getattr(bot, "_send_with_slowmode", None) if bot else None
-    edit = message.edit
+    edit: object = message.edit
+    if (reply := getattr(message, "reply", None) or None):
+        await reply("five")
     if callable(getattr(message, "reply", None)):
         await send_fn("one")
         await send_fn("two")
         await slow(channel, "three")
         await edit(content="four")
 """
-    assert _count_sends(ast.parse(source), "x.py") == Counter({("x.py", "post"): 4})
+    assert _count_sends(ast.parse(source), "x.py") == Counter({("x.py", "post"): 5})
 
 
 def test_after_that_does_not_fit_is_its_own_message():
@@ -403,9 +414,32 @@ def test_a_splitter_without_fence_repair_keeps_the_full_limit():
         bot_name="Dame Curie",
     )
     footer = render_footer(template, None, "Dame Curie")
-    text = "y" * (2000 - len(footer) - 1)
+    limit = 2000 - len(footer) - 1
+    text = "```\n" + "y" * (limit - 4) + "\n" + "z" * 100 + "\n```"
     _, wire = prepare_delivery(
-        bot, text, None, None, unmeasured=True, limit=2000, fence_repair=False
+        bot,
+        text,
+        None,
+        SendMessageTool._chunks,
+        unmeasured=True,
+        limit=2000,
+        fence_repair=False,
+    )
+    assert wire == ["```\n" + "y" * (limit - 4), "z" * 100 + "\n```\n" + footer]
+
+
+def test_a_fenced_reply_that_fits_stays_one_message():
+    template = "x" * 280
+    bot = SimpleNamespace(
+        _control={"footer_enabled": True, "footer_format": template},
+        bot_name="Dame Curie",
+    )
+    footer = render_footer(template, None, "Dame Curie")
+    tail = "def run():\n    pass\n```"
+    head = "```py\n"
+    text = head + "#" * (2000 - len(footer) - 1 - len(head) - len(tail)) + tail
+    _, wire = prepare_delivery(
+        bot, text, None, DameCurieBot._split_response, unmeasured=True
     )
     assert wire == [f"{text}\n{footer}"]
 

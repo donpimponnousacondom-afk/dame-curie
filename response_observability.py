@@ -203,10 +203,13 @@ def prepare_delivery(
             str(getattr(bot, "bot_name", "Dame Curie")),
             code_block=code_block,
         )
-    # _split_response can add 8 characters when it closes and opens her own code fence.
-    # Only text with a fence can get them. A splitter that does not repair fences passes fence_repair=False.
-    repair = 8 if fence_repair and not code_block and "```" in text else 0
-    limit = min(limit, 2000 - len(footer) - 1 - repair) if footer else limit
+    if footer:
+        limit = min(limit, 2000 - len(footer) - 1)
+        # _split_response can add 8 characters when it splits her code fence.
+        # Only text with a fence that does not fit can get them.
+        # A splitter that does not repair fences passes fence_repair=False.
+        if fence_repair and not code_block and "```" in text and len(text) > limit:
+            limit -= 8
     if code_block:
         text = escape_fences(text)
         limit = min(limit, 2000) - len(HARNESS_OPEN) - 4
