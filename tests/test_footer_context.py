@@ -274,6 +274,19 @@ def test_search_skips_unavailable_rooms_before_counting_channels(blocked: bool) 
     assert "Cobalt here" in result and "Cobalt there" in result
 
 
+def test_recent_history_skips_the_request_and_refills_the_page() -> None:
+    """Asking for one previous message cannot return the request itself."""
+    from bot_tools import SearchMessagesTool
+
+    current = message("read the previous line")
+    page = AsyncMock()
+    page.__aiter__.return_value = [current, message("the earlier line", message_id=738)]
+    current.channel.history = Mock(return_value=page)
+    result = asyncio.run(SearchMessagesTool(make_bot()).execute(current, limit="1"))
+    assert "738" in result and "789" not in result
+    assert current.channel.history.call_args.kwargs["limit"] >= 2
+
+
 def test_search_by_author_finds_words_the_author_did_not_sign() -> None:
     """An author lookup uses the account ID, even when the name is absent from the message."""
     from bot_tools import SearchMessagesTool

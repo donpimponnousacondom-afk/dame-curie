@@ -178,6 +178,23 @@ def test_chat_guidance_keeps_the_operator_personality_and_reply_limit() -> None:
     assert "when someone asks for detail" in system
 
 
+def test_chat_lookup_guidance_separates_a_match_from_proof_of_absence() -> None:
+    """Keep the useful detail in chat and leave the method for questions about the search."""
+    from tool_prompts import tool_system_prompt
+
+    bot = _bot(FakeMemory())
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "who ran that game?"))
+    system = messages[0]["content"]
+    assert "A missed search" in system and "message IDs" in system
+    assert "own the mistake" in system
+    for native in (True, False):
+        names = ["send_message", "search_messages"]
+        prompt = tool_system_prompt(names, dict.fromkeys(names, "test"), native=native)
+        assert "For quick lookups, call the tool without a progress message" in prompt
+        assert "author_id" in prompt and "public web" in prompt
+        assert "Use one short line about what you are about to do" not in prompt
+
+
 def test_volatile_block_sits_after_the_transcript():
     old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
     memory = FakeMemory(
