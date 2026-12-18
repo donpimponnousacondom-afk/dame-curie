@@ -251,6 +251,66 @@ def test_chat_uses_subject_tags_and_dates_without_reciting_rank(tmp_path: Path) 
     asyncio.run(run())
 
 
+def test_untagged_subject_beats_the_wording_of_the_question(tmp_path: Path) -> None:
+    """A speaker can ask for a name without repeating the words of the saved note."""
+    async def run() -> None:
+        """Check the one available slot without any Discord mentions or topic tags."""
+        manager = RAGMemoryManager(str(tmp_path))
+        for text in ("Hazel won the sprint.", "Do you remember what we agreed about the motor?"):
+            await manager.add_shared_context({"content": text, "scope": "guild:22"})
+        for question in ("What do you remember about Hazel?", "what do you remember about hazel?"):
+            facts = await manager.get_relevant_shared_context(guild_id="22", query=question, max_items=1)
+            assert [row["content"] for row in facts] == ["Hazel won the sprint."]
+        manager._db.close()
+
+    asyncio.run(run())
+
+
+def test_numeric_tags_from_the_watcher_are_text() -> None:
+    """The watcher can save a number as a search term."""
+    from test_prompt_tiers import _bot, _message
+
+    bot = _bot(None)
+    bot._is_admin = lambda uid: False
+    bot._sensitive_context_text = DameCurieBot._sensitive_context_text
+    bot._context_source_kind = DameCurieBot._context_source_kind.__get__(bot)
+    entry = DameCurieBot._normalize_context_entry(bot, _message(), {
+        "should_store": True, "summary": "The ferry runs every Friday.", "tags": ["ferry", 42],
+    })
+    assert entry["tags"] == ["ferry", "42"]
+
+
+def test_a_saved_numeric_tag_cannot_block_a_different_note(tmp_path: Path) -> None:
+    """Load an older tag list together with another note about the subject."""
+    manager = RAGMemoryManager(str(tmp_path))
+    legacy = asyncio.run(manager.add_shared_context({"content": "The ferry leaves at ten."}))
+    manager._db.execute("UPDATE vectors SET metadata=? WHERE id=?", ('{"tags":[42]}', legacy))
+    asyncio.run(manager.add_shared_context({"content": "Hazel held the rope."}))
+    facts = asyncio.run(manager.get_relevant_shared_context(query="Hazel?"))
+    assert [row["content"] for row in facts] == ["Hazel held the rope."]
+    manager._db.close()
+
+
+def test_mention_recall_uses_discord_order_when_an_old_post_arrives_late(tmp_path: Path) -> None:
+    """An edit to an old post can add it to storage after a newer post."""
+    from context_budget import mentioned_posts
+
+    async def run() -> None:
+        """Keep insertion order for the transcript. Select the most recent Discord post for the lookup."""
+        manager = RAGMemoryManager(str(tmp_path))
+        for mid, author, day in (("100", "321", 2), ("99", "321", 1), ("110", "456", 3)):
+            await manager.add_to_channel_memory("123", {
+                "message_id": mid, "author_id": author, "content": f"the post from day {day}",
+                "timestamp": f"2026-10-0{day}T08:00:00+00:00",
+            })
+        history = await manager.get_channel_memory("123")
+        assert [row["message_id"] for row in history] == ["100", "99", "110"]
+        assert mentioned_posts(history, history[-1:], {"321"}, "111") == [history[0]]
+        manager._db.close()
+
+    asyncio.run(run())
+
+
 def test_bad_shared_metadata_cannot_silently_change_the_answer(tmp_path: Path) -> None:
     """A failed scope check must reach the prompt and must not expose the unverified note."""
     from test_prompt_tiers import _bot, _message
@@ -326,6 +386,7 @@ def test_rank_shared_names_in_the_outgoing_chat_prompt(tmp_path: Path) -> None:
         await manager.add_shared_context({
             "content": "The previous deadline was Thursday.", "scope": "guild:22", "importance": 9,
         })
+        await manager.add_shared_context({"content": "Prefers short replies.", "scope": "user:456"})
         bot = _bot(manager, {"cross_context_enabled": True, "entity_memory_enabled": False})
         bot._is_admin = lambda uid: False
         msg = _message()
@@ -335,6 +396,9 @@ def test_rank_shared_names_in_the_outgoing_chat_prompt(tmp_path: Path) -> None:
         prompt = "\n".join(str(m["content"]) for m in result)
         assert "run by member 321" in prompt and "Hazel won" in prompt
         assert "private example" not in prompt and "deadline" not in prompt
+        preference = next(line for line in prompt.splitlines() if "Prefers short replies." in line)
+        assert "[current speaker]" in preference
+        assert "[this server]" in next(line for line in prompt.splitlines() if "Hazel won" in line)
         manager._db.close()
 
     asyncio.run(run())

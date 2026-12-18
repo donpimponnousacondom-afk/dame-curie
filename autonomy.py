@@ -2402,6 +2402,7 @@ class AutonomyEngine:
                 )
         except Exception as e:
             logger.warning("Shared-context section omitted from tick: %s", e)
+            sections.append(f"=== SHARED CONTEXT ===\n(error: {type(e).__name__}: {e})")
 
         # Fill the reserved CONVERSATION FLOOR slot now that every room has
         # been read. Channels that were fetched but produced no snapshot still

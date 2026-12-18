@@ -2667,7 +2667,7 @@ class SearchMessagesTool(Tool):
     def get_description(self) -> str:
         return (
             "Search recent Discord messages. To find what someone said, set author_id to their Discord ID. "
-            "A query matches literal words in the body, even outside the preview. It does not match the author. "
+            "A query matches literal message text, including the footer. It does not match the author. "
             "Check up to 100 posts here. Use before_id for older posts here. A phrase alone can also check "
             "50 posts each in up to eight other channels. A miss says nothing about unsearched history. "
             "Omit all filters to read the latest messages here. Default limit is 5."
@@ -2720,11 +2720,15 @@ class SearchMessagesTool(Tool):
             options = {"before": discord.Object(id=int(before_id))} if before_id is not None else {}
             author = str(int(author_id)) if author_id is not None else None
             scanned = 0
+            skipped_request = False
             oldest_id = ""
             async for msg in chan.history(limit=page_size, **options):
                 scanned += 1
                 oldest_id = str(msg.id)
-                if oldest_id == current_id or (author is not None and str(msg.author.id) != author):
+                if oldest_id == current_id:
+                    skipped_request = True
+                    continue
+                if author is not None and str(msg.author.id) != author:
                     continue
                 content = str(msg.content or "").replace(FOOTER_MARKER, "")
                 if phrase in content.lower():
@@ -2737,7 +2741,7 @@ class SearchMessagesTool(Tool):
                 if not results:
                     return "No recent messages found in this channel"
                 return f"Recent messages ({len(results)}):\n" + "\n".join(results)
-            coverage = f"Read {scanned} here"
+            coverage = f"Read {scanned - int(skipped_request)} here"
             if scanned == page_size or len(results) == search_limit:
                 coverage += f" (older: before_id={oldest_id})"
             if author_id is None and before_id is None and len(results) < search_limit and message.guild:

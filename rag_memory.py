@@ -594,6 +594,16 @@ def _is_system_event_content(content: str, message_type: str | None = None) -> b
     return bool(s.startswith("[Message deleted in"))
 
 
+def shared_note_tags(value: object) -> list[str]:
+    """Use the same tag representation for the watcher and for older saved notes."""
+    if value is None:
+        return []
+    tags = value if isinstance(value, list) else [value]
+    if not all(isinstance(item, (str, int, float)) for item in tags):
+        raise ValueError("tags must contain text or numbers")
+    return [str(item) for item in tags]
+
+
 def _detect_source(message: dict) -> str:
     """Figure out source='user' | 'bot' | 'system' for a message dict.
 
@@ -2786,6 +2796,8 @@ class RAGMemoryManager:
                 meta = json.loads(row["metadata"] or "{}")
                 if not isinstance(meta, dict):
                     raise ValueError("metadata must be an object")
+                if "tags" in meta:
+                    meta["tags"] = shared_note_tags(meta["tags"])
                 entry.update(meta)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"shared fact {row['id']} metadata: {type(exc).__name__}: {exc}") from exc

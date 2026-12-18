@@ -384,6 +384,7 @@ from rag_memory import (  # noqa: E402
     RAGMemoryManager,
     RemEventLog,
     _parse_iso,
+    shared_note_tags,
 )
 from job_routing import JobProvider, create_job_provider, parse_background_request, resolve_job_endpoint  # noqa: E402
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
@@ -8750,11 +8751,6 @@ class DameCurieBot(commands.Bot):
             if not is_admin:
                 scope = f"user:{author_id}"
 
-        tags = data.get("tags", [])
-        if isinstance(tags, str):
-            tags = [tags]
-        if not isinstance(tags, list):
-            tags = []
         expires_at = ""
         try:
             hours = float(data.get("expires_in_hours") or 0)
@@ -8773,7 +8769,7 @@ class DameCurieBot(commands.Bot):
             "source_channel_id": channel_id,
             "source_guild_id": guild_id,
             "source_kind": self._context_source_kind(message),
-            "tags": tags,
+            "tags": shared_note_tags(data.get("tags")),
             "expires_at": expires_at,
         }
 
@@ -15034,7 +15030,12 @@ class DameCurieBot(commands.Bot):
             if str(user.id) not in {self_user_id, str(message.author.id)}
         ]
         mentioned_ids = {str(user.id) for user in people}
-        references = mentioned_ids | {str(user.display_name).casefold() for user in people}
+        references = mentioned_ids | {
+            str(name).casefold()
+            for user in people
+            for name in (user.display_name, getattr(user, "name", None), getattr(user, "global_name", None))
+            if name
+        }
         query = recall_query(
             user_message, parent_text,
             [(str(r.get("author_id") or ""), _stored_chat_text(r)) for r in chat[-4:]],
@@ -15415,10 +15416,16 @@ class DameCurieBot(commands.Bot):
                     ]
                     if warm_recall:
                         rag_recent = rank_warm_matches(rag_recent, user_message)
-                    posts = mentioned_posts(memory, chat, mentioned_ids, live_id)
-                    post_ids = {str(row["message_id"]) for row in posts}
-                    rag_recent = posts + [row for row in rag_recent if str(row.get("id")) not in post_ids]
-                    rag_recent = rag_recent[:5]
+                elif ltm_cap:
+                    # In non-semantic mode only, show recent facts.
+                    recent_ltm = self.memory.get_long_term_memory()[-ltm_cap:]
+                    rag_context = [
+                        row for row in reversed(recent_ltm)
+                        if str(row["content"]).strip() not in shown_facts
+                    ]
+                posts = mentioned_posts(memory, chat, mentioned_ids, live_id)
+                post_ids = {str(row["message_id"]) for row in posts}
+                rag_recent = (posts + [row for row in rag_recent if str(row.get("id")) not in post_ids])[:5]
                 # ─── web results (operator feature 2026-08-09) ───
                 # Recall any web_result rows from previous searches that
                 # are semantically related to the current message. Only
@@ -15468,9 +15475,11 @@ class DameCurieBot(commands.Bot):
                         if rag_lines:
                             shown_facts.update(line.removeprefix("- ") for line in rag_lines)
                             body = "\n".join(rag_lines)
-                            dynamic_parts.append(
-                                "Relevant memories (background, don't recite):\n" + body
+                            title = (
+                                "Relevant memories (background, don't recite)"
+                                if semantic else "Long-term memory (background, newest first)"
                             )
+                            dynamic_parts.append(f"{title}:\n{body}")
                             ctx_plan.note_usage(
                                 "ltm",
                                 len(body),
@@ -15555,27 +15564,6 @@ class DameCurieBot(commands.Bot):
                                 items=len(web_lines),
                                 dropped=web_dropped,
                             )
-                elif not semantic and ltm_cap:
-                    # In non-semantic mode only, show recent facts.
-                    ltm = self.memory.get_long_term_memory()
-                    recent_ltm = ltm[-ltm_cap:] if len(ltm) > ltm_cap else ltm
-                    fallback_lines, fb_dropped = fit_lines(
-                        [str(e["content"]).strip() for e in reversed(recent_ltm)
-                         if str(e["content"]).strip() not in shown_facts],
-                        ctx_plan.budget_for("ltm") + ctx_spare,
-                    )
-                    if fallback_lines:
-                        shown_facts.update(fallback_lines)
-                        body = "\n".join(fallback_lines)
-                        dynamic_parts.append(
-                            "Long-term memory (background, newest first):\n" + body
-                        )
-                        ctx_plan.note_usage(
-                            "ltm",
-                            len(body),
-                            items=len(fallback_lines),
-                            dropped=fb_dropped,
-                        )
             except Exception as e:
                 cause = f"{type(e).__name__}: {e}"
                 logger.warning("Failed to load long-term memory: %s", cause)
@@ -15613,12 +15601,17 @@ class DameCurieBot(commands.Bot):
                 )
                 _mark("shared_context")
                 if facts:
+                    scope_labels = {
+                        "user": "current speaker", "dm": "this DM", "channel": "this channel",
+                        "guild": "this server", "global": "general",
+                    }
                     lines = []
                     for fact in facts:
                         if str(fact.get("content", "")).strip() in shown_facts:
                             continue
                         stamp = _recall_age_label(fact.get("timestamp", ""), "a shared note", memory_gaps)
-                        lines.append(f"-{stamp} {fact.get('content')}")
+                        label = scope_labels[fact["scope"].partition(":")[0]]
+                        lines.append(f"- [{label}]{stamp} {fact.get('content')}")
                     lines, facts_dropped = fit_lines(
                         lines, ctx_plan.budget_for("facts") + ctx_spare
                     )

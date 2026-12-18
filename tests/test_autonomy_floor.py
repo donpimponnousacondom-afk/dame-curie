@@ -8,7 +8,9 @@ verdict actually stops a send.
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import discord
 
@@ -321,6 +323,18 @@ def _ctx_msg(mid, seconds_ago, *, author_id, bot=False, mentions=(), content="hi
         attachments=[],
         embeds=[],
     )
+
+
+def test_planner_sees_the_cause_when_shared_notes_cannot_be_loaded(tmp_path: Path) -> None:
+    """The planner must know when the absence of shared facts is a read error."""
+    bot = _ctx_bot(tmp_path, _CtxChannel())
+    bot.memory = SimpleNamespace(
+        get_relevant_shared_context=AsyncMock(side_effect=ValueError("shared fact 73 metadata: invalid JSON")),
+    )
+    engine = AutonomyEngine(bot)
+    engine.store = _CtxStore()
+    context = asyncio.run(engine.gather_context())
+    assert "ValueError: shared fact 73 metadata: invalid JSON" in context
 
 
 def test_gather_context_renders_the_floor_read(tmp_path):

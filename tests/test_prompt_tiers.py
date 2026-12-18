@@ -262,6 +262,39 @@ def test_two_authors_with_the_same_name_use_the_mentioned_discord_id() -> None:
     assert sum(str(m["content"]).count("I run the ferry quiz.") for m in result) == 1
 
 
+def test_mention_recall_preserves_recent_facts_with_embeddings_off() -> None:
+    """A Discord ID does not need a vector. It shares the existing lookup budget."""
+    memory = _Memory(ltm=[{"content": "The last ferry leaves at six."}])
+    memory.get_channel_memory = AsyncMock(return_value=[
+        {"message_id": "71", "author": "Hazel", "author_id": "321", "content": "I run the ferry quiz."},
+        {"message_id": "72", "author": "bob", "author_id": "222", "content": "good morning"},
+    ])
+    bot = _bot(memory, {"long_term_memory_enabled": True, "memory_history_messages": 1})
+    msg = _message()
+    msg.mentions = [SimpleNamespace(id=321, bot=True, display_name="Hazel")]
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "You remember her?"))
+    prompt = "\n".join(str(m["content"]) for m in result)
+    assert prompt.count("I run the ferry quiz.") == 1
+    assert prompt.count("The last ferry leaves at six.") == 1
+    bot._control["long_term_memory_enabled"] = False
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "You remember her?"))
+    assert "I run the ferry quiz." not in str(result)
+
+
+def test_shared_recall_includes_the_mentioned_accounts_other_names() -> None:
+    """The name in an old note can differ from the current server nickname."""
+    memory = _Memory()
+    memory.get_relevant_shared_context = AsyncMock(return_value=[])
+    bot = _bot(memory, {"cross_context_enabled": True})
+    bot._is_admin = lambda uid: False
+    msg = _message()
+    msg.mentions = [SimpleNamespace(id=321, display_name="Haze", name="hazel77", global_name="Hazel Lake")]
+    asyncio.run(DameCurieBot._build_messages(bot, msg, "Recognise her?"))
+    assert memory.get_relevant_shared_context.await_args.kwargs["references"] == {
+        "321", "haze", "hazel77", "hazel lake",
+    }
+
+
 def test_a_successful_empty_search_never_injects_unrelated_facts() -> None:
     """A topic with no matches should not cause a full read of long-term memory."""
     memory = _Memory(ltm=[{"content": "unrelated workshop schedule"}])

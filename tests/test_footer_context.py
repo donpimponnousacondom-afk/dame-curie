@@ -309,6 +309,7 @@ def test_search_by_author_finds_words_the_author_did_not_sign() -> None:
     answer = asyncio.run(SearchMessagesTool(bot).execute(current, author_id="321", limit="3"))
     assert "786" in answer and "ferry ticket" in answer
     assert "787" not in answer and "789" not in answer
+    assert "Read 2 here" in answer
     elsewhere.assert_not_called()
 
 

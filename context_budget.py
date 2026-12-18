@@ -40,6 +40,11 @@ DEFAULT_PASSIVE_FACTS = 5
 QUERY_MAX_CONTEXT = 320
 QUERY_LIVE_CUTOFF = 240
 WORD_BREAKS = str.maketrans(dict.fromkeys(string.punctuation + "“”‘’…¿¡", " "))
+# Keep the existing retrieval stop words that meet the four-character minimum.
+COMMON_TERMS = frozenset({
+    "that", "this", "with", "what", "when", "where", "were", "from",
+    "have", "just", "like", "about",
+})
 MENTION_POSTS = 2
 
 # Tier order is the order they are filled and, on a tie, the order in which
@@ -115,11 +120,12 @@ def rank_warm_matches(matches: list[dict], live: str) -> list[dict]:
 
 def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> list[dict]:
     """Rank eligible notes by Discord references and distinctive words before taking the item limit."""
-    terms = {word for word in query.casefold().translate(WORD_BREAKS).split() if len(word) >= 4}
+    terms = {word for word in query.casefold().translate(WORD_BREAKS).split() if len(word) >= 4} - COMMON_TERMS
     aliases = {" ".join(name.translate(WORD_BREAKS).split()) for name in references}
     phrases = {f" {name} " for name in aliases if " " in name}
     frequencies: Counter[str] = Counter()
     candidates = []
+    background = []
     seen = set()
     for fact in facts:
         content = str(fact["content"]).strip()
@@ -135,20 +141,18 @@ def rank_shared_facts(facts: list[dict], query: str, references: set[str]) -> li
         if phrases:
             text = " " + " ".join(document) + " "
             direct += sum(phrase in text for phrase in phrases)
-        personal = fact["scope"].startswith(("user:", "dm:", "channel:"))
-        if direct or matches or personal:
-            candidates.append((fact, direct, len(matches.intersection(tags)), matches, personal))
+        if direct or matches:
+            candidates.append((fact, direct, len(matches.intersection(tags)), matches, len(words)))
+        elif fact["scope"].startswith(("user:", "dm:", "channel:")):
+            background.append(fact)
 
     # A rare name carries more evidence than a word in many notes.
+    # Normalize for length so a long note has no advantage for incidental matches.
     # The input order resolves ties by importance and then by date.
     ranked = []
-    background = []
-    for fact, direct, topics, matches, personal in candidates:
-        if direct or matches:
-            score = sum(math.log((len(seen) + 1) / (frequencies[word] + 1)) for word in sorted(matches))
-            ranked.append(((direct, topics, score), fact))
-        elif personal and not background:
-            background.append(fact)
+    for fact, direct, topics, matches, length in candidates:
+        score = sum(math.log((len(seen) + 1) / (frequencies[word] + 1)) for word in sorted(matches))
+        ranked.append(((direct, topics, score / math.sqrt(length)), fact))
     ranked.sort(key=lambda pair: pair[0], reverse=True)
     return [fact for _, fact in ranked] + background
 
@@ -158,16 +162,18 @@ def mentioned_posts(
 ) -> list[dict]:
     """Find a missing speaker's last post in this room even when it does not contain their name."""
     missing = mentioned_ids - {str(row.get("author_id")) for row in chat}
-    posts = []
-    for row in reversed(memory):
-        if not missing or len(posts) >= MENTION_POSTS:
-            break
+    if not missing:
+        return []
+    # Discord IDs contain the creation time. An edit can reach storage out of order.
+    latest: dict[str, dict] = {}
+    for row in memory:
         uid = str(row.get("author_id") or "")
-        if uid not in missing or row.get("is_tool") or str(row.get("message_id")) == live_id:
+        if uid not in missing or row.get("is_tool"):
             continue
-        posts.append(row)
-        missing.remove(uid)
-    return posts
+        mid = str(row.get("message_id") or "")
+        if mid != live_id and mid.isdecimal() and (uid not in latest or int(mid) > int(latest[uid]["message_id"])):
+            latest[uid] = row
+    return sorted(latest.values(), key=lambda post: int(post["message_id"]), reverse=True)[:MENTION_POSTS]
 
 
 class Transcript(str):

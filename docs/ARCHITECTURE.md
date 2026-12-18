@@ -41,11 +41,11 @@ A brief follow-up uses the reply parent or the same speaker's recent exchange as
 
 The default foreground limit is five long-term facts. `long_term_memory_max_items` can set the limit from zero to 100. The profile keeps space for important facts. A duplicate fact needs only one slot. Up to five older chat matches can include their reply attribution. Search excludes the live message and the chat IDs that survive the initial budget check. A later tool expansion can shorten the transcript again.
 
-With semantic recall on, she can recall a mentioned account's latest post here if it is outside the transcript. This uses at most two older message slots. The Discord ID identifies the speaker. This lookup never requests the mentioned person's profile.
+With long-term memory on, she can recall a mentioned account's latest Discord post here if it is outside the transcript. This uses at most two older message slots. The Discord ID identifies the speaker. This lookup works without embeddings. It never requests the mentioned person's profile.
 
-Chat checks the visibility and expiry of shared notes before it ranks them. Discord references, topic tags and distinctive words in the question determine the order. The item limit applies after ranking. The date on a note is the date the system saved it. Other callers keep their importance order.
+Chat checks the visibility and expiry of shared notes before it ranks them. Discord references, topic tags and distinctive words in the question determine the order. Other personal and room notes follow in importance order. The item limit applies after ranking. Each note shows its scope and when the system saved it. Other callers keep their importance order.
 
-Discord `search_messages` accepts a literal body phrase, an `author_id` or both. Use the Discord ID to find posts that do not name their author. A search reads up to 100 posts here. Its result gives the number read. Use `before_id` for an earlier page in this channel. An author or cursor search stays here.
+Discord `search_messages` accepts a literal phrase in the message text, an `author_id` or both. Footers can match. Use the Discord ID to find posts that do not name their author. A search reads up to 100 posts here. Its count excludes the current request. Use `before_id` for an earlier page in this channel. An author or cursor search stays here.
 
 A phrase alone can also check up to 50 posts in each of eight other server channels. In this channel, the excerpt shows the matching passage. In other channels it keeps the original prefix preview. It skips channels on the blacklist and channels where the bot cannot read history. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
