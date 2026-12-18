@@ -10,7 +10,7 @@ from error_reporting import (
     capture_incident,
     get_incident_store,
 )
-from response_observability import prepare_delivery
+from response_observability import HARNESS_OPEN, prepare_delivery, send_harness
 
 PRIVATE_ERROR_REPORT_MARKER = "\u2063\u2060\u2060\u2063"
 
@@ -46,10 +46,10 @@ async def send_public_error(bot, channel) -> None:
         await channel.send(PUBLIC_ERROR_TEXT, allowed_mentions=discord.AllowedMentions.none())
 
 
-async def send_private_error_report(bot, author, text: str, *, report: bool) -> None:
+async def send_private_error_report(bot, author, text: str) -> None:
     channel = await author.create_dm()
     if len(text) <= 1800:
-        _, chunks = prepare_delivery(bot, text, None, unmeasured=False, code_block=report)
+        _, chunks = prepare_delivery(bot, text, None, unmeasured=False, code_block=True)
         for chunk in chunks:
             await channel.send(
                 chunk + "\n" + PRIVATE_ERROR_REPORT_MARKER,
@@ -63,7 +63,7 @@ async def send_private_error_report(bot, author, text: str, *, report: bool) -> 
                 buffer, filename=f"curie-error-{index}-of-{count}.txt"
             )) as attachment:
                 await channel.send(
-                    f"```\nPrivate error report - full details attached ({index}/{count}).\n```\n"
+                    f"{HARNESS_OPEN}Private error report - full details attached ({index}/{count}).\n```\n"
                     + PRIVATE_ERROR_REPORT_MARKER,
                     file=attachment,
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -72,10 +72,9 @@ async def send_private_error_report(bot, author, text: str, *, report: bool) -> 
 
 async def handle_error_command(bot, message, args: str | None) -> None:
     if not bot._is_admin(message.author.id):
-        await message.channel.send("not authorized", allowed_mentions=discord.AllowedMentions.none())
+        await send_harness(bot, message.channel, "not authorized", allowed_mentions=discord.AllowedMentions.none())
         return
     argument = (args or "").strip()
-    report = False
     if not argument:
         text = (
             f"You need to use {bot.command_prefix}error 0 to 9 to recover the last error; "
@@ -89,12 +88,10 @@ async def handle_error_command(bot, message, args: str | None) -> None:
         try:
             incident = await asyncio.to_thread(store.get, int(argument)) if store is not None else None
             text = incident.format_report() if incident is not None else f"No saved error at index {argument}."
-            report = incident is not None
         except IncidentStorageError as exc:
             text = f"Incident history is unavailable:\n{exc}"
-            report = True
     try:
-        await send_private_error_report(bot, message.author, text, report=report)
+        await send_private_error_report(bot, message.author, text)
     except Exception as exc:
         capture_incident(
             "discord.error-report", "Could not deliver private error report", exception=exc,
@@ -108,11 +105,12 @@ async def handle_error_command(bot, message, args: str | None) -> None:
 
 async def handle_forward_command(bot, message, args: str | None) -> None:
     if not bot._is_admin(message.author.id):
-        await message.channel.send("not authorized", allowed_mentions=discord.AllowedMentions.none())
+        await send_harness(bot, message.channel, "not authorized", allowed_mentions=discord.AllowedMentions.none())
         return
     argument = (args or "").strip()
     if not argument.isascii() or not argument.isdecimal() or int(argument) < 1:
-        await message.channel.send(
+        await send_harness(
+            bot, message.channel,
             f"Usage: {bot.command_prefix}forward <positive number of my messages>",
             allowed_mentions=discord.AllowedMentions.none(),
         )

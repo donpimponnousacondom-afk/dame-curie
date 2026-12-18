@@ -83,6 +83,11 @@ def footer_template_error(template: str) -> str | None:
     return error
 
 
+# Root, 18 December 2026: the "dame" tag tells her that the harness wrote the block.
+# Discord does not show the tag.
+HARNESS_OPEN = "```dame\n"
+
+
 def render_footer(
     template: str,
     metrics: CallMetrics | None,
@@ -112,12 +117,13 @@ def render_footer(
     )
     prefix = "" if code_block else "-# "
     if code_block:
-        rendered = re.sub(r"`(?=`)", "`\u200b", rendered)
+        rendered = escape_fences(rendered)
     return prefix + rendered[: 300 - len(prefix) - len(FOOTER_MARKER)] + FOOTER_MARKER
 
 
 def strip_footer(text: str, *, self_authored: bool) -> str:
-    fenced = text.startswith("```\n") and text.endswith("\n```")
+    # Blocks from before 18 December 2026 have no tag. Their footers are stripped too.
+    fenced = text.startswith(("```\n", HARNESS_OPEN)) and text.endswith("\n```")
     body, separator, last_line = (text[:-4] if fenced else text).rpartition("\n")
     if (
         self_authored
@@ -132,7 +138,7 @@ def strip_footer(text: str, *, self_authored: bool) -> str:
 def footer_text(text: str) -> str:
     if strip_footer(text, self_authored=True) == text:
         return ""
-    body = text[:-4] if text.startswith("```\n") and text.endswith("\n```") else text
+    body = text[:-4] if text.startswith(("```\n", HARNESS_OPEN)) and text.endswith("\n```") else text
     return body.rpartition("\n")[2].removesuffix(FOOTER_MARKER).removeprefix("-# ")
 
 
@@ -158,6 +164,17 @@ def clean_message_content(bot, message, content: str | None = None) -> str:
     return strip_footer(text, self_authored=bool(own_id and author_id == own_id))
 
 
+def escape_fences(text: str) -> str:
+    """Break each backtick run, so the text cannot close a code block."""
+    return re.sub(r"`(?=`)", "`\u200b", text)
+
+
+def harness_block(text: str, limit: int = 2000) -> str:
+    """Return harness text as one code block of at most limit characters."""
+    room = limit - len(HARNESS_OPEN) - 4
+    return f"{HARNESS_OPEN}{escape_fences(text)[:room]}\n```"
+
+
 def prepare_delivery(
     bot,
     text: str,
@@ -168,6 +185,7 @@ def prepare_delivery(
     limit: int = 1900,
     unmeasured: bool = False,
     code_block: bool = False,
+    fence_repair: bool = True,
 ) -> tuple[list[str], list[str]]:
     control = getattr(bot, "_control", {}) or {}
     footer = ""
@@ -187,19 +205,32 @@ def prepare_delivery(
         )
     limit = min(limit, 2000 - len(footer) - 1) if footer else limit
     if code_block:
-        text = re.sub(r"`(?=`)", "`\u200b", text)
-        limit = min(limit, 2000) - 8
-    clean_chunks = (
-        splitter(text, limit=limit)
-        if splitter is not None
-        else [text[i : i + limit] for i in range(0, len(text), limit)]
-    )
+        text = escape_fences(text)
+        limit = min(limit, 2000) - len(HARNESS_OPEN) - 4
+
+    def split(size: int) -> list[str]:
+        if splitter is not None:
+            return splitter(text, limit=size)
+        return [text[i : i + size] for i in range(0, len(text), size)]
+
+    clean_chunks = split(limit)
+    # _split_response can add 8 characters to a chunk when it splits her code fence.
+    # Split 8 characters shorter only when the last chunk and the footer do not fit.
+    # A splitter that does not repair fences passes fence_repair=False.
+    if (
+        footer
+        and fence_repair
+        and not code_block
+        and clean_chunks
+        and len(clean_chunks[-1]) + 1 + len(footer) > 2000
+    ):
+        clean_chunks = split(limit - 8)
     wire_chunks = list(clean_chunks)
     if footer and wire_chunks and wire_chunks[-1]:
         wire_chunks[-1] += "\n" + footer
     if code_block:
-        clean_chunks = [f"```\n{chunk}\n```" for chunk in clean_chunks]
-        wire_chunks = [f"```\n{chunk}\n```" for chunk in wire_chunks]
+        clean_chunks = [f"{HARNESS_OPEN}{chunk}\n```" for chunk in clean_chunks]
+        wire_chunks = [f"{HARNESS_OPEN}{chunk}\n```" for chunk in wire_chunks]
     return clean_chunks, wire_chunks
 
 
@@ -218,20 +249,44 @@ async def send_command_response(
     text: str,
     *,
     allowed_mentions,
-    code_block: bool = False,
     unmeasured: bool = True,
 ) -> None:
+    """Post a command reply in harness code blocks."""
     _, chunks = prepare_delivery(
         bot,
         text,
         None,
         getattr(bot, "_split_response", None),
         unmeasured=unmeasured,
-        code_block=code_block,
+        code_block=True,
     )
     for chunk in chunks:
         sent = await channel.send(chunk, allowed_mentions=allowed_mentions)
         record_delivery(bot, channel, sent, None)
+
+
+async def send_harness(bot, channel, text: str, *, suffix: str = "", after: str = "", **kwargs):
+    """Post harness text in code blocks, so nobody reads it as her reply.
+
+    Root, 18 December 2026: all text that is not her reply goes in a code block.
+    PUBLIC_ERROR_TEXT is the only exception. Its senders do not use this function.
+    The first chunk gets all keyword arguments. Later chunks get only allowed_mentions.
+    Each chunk ends with suffix. The last chunk ends with after, outside the block,
+    so that a link in it stays clickable.
+    """
+    _, chunks = prepare_delivery(
+        bot, text, None, getattr(bot, "_split_response", None), code_block=True
+    )
+    chunks = [chunk + suffix for chunk in chunks]
+    if after and len(chunks[-1]) + 1 + len(after) <= 2000:
+        chunks[-1] += f"\n{after}"
+    elif after:
+        chunks.append(after)
+    later = {k: v for k, v in kwargs.items() if k == "allowed_mentions"}
+    sent = None
+    for index, chunk in enumerate(chunks):
+        sent = await channel.send(chunk, **(kwargs if index == 0 else later))
+    return sent
 
 
 class MeasuredActions(list[dict]):

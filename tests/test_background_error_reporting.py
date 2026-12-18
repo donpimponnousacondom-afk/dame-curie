@@ -2,6 +2,7 @@ import asyncio
 import copy
 import io
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,7 @@ import pytest
 
 import error_reporting
 import jobs
+from response_observability import HARNESS_OPEN, harness_block
 from autonomy import AutonomyEngine, GateVerdict, TOOL_OUTPUT_FEEDBACK_CHARS
 from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from jobs import BackgroundJobManager, run_background_job
@@ -150,8 +152,8 @@ def test_job_public_progress_never_echoes_log_results_but_model_gets_full_text(t
     asyncio.run(run_background_job(bot, job.id))
     assert job.status == "done"
     assert raw in str(bot.model_messages[1])
-    progress = next(text for text in thread.sent if text.startswith("step "))
-    assert progress == "step 1 `shell` - 1 tool call(s), 1 result(s) received"
+    progress = harness_block("step 1 shell - 1 tool call(s), 1 result(s) received")
+    assert progress in thread.sent
     assert "historical private log" not in "\n".join(message.channel.sent + thread.sent)
     assert private_store.get(0) is None
 
@@ -172,7 +174,7 @@ def test_job_unrecognized_tool_names_are_not_public_progress(tmp_path):
     name = "unrecognized private payload`\n" + "x" * 500
     bot, job, message, thread = background(tmp_path, [tool_response(name=name), ProviderResult("safe final answer")], [("", ["private body"])])
     asyncio.run(run_background_job(bot, job.id))
-    assert any("step 1 `tools`" in text for text in thread.sent)
+    assert harness_block("step 1 tools - 1 tool call(s), 1 result(s) received") in thread.sent
     assert name not in "\n".join(message.channel.sent + thread.sent)
 
 
@@ -359,7 +361,8 @@ def test_job_terminal_dispatch_exception_is_not_done(tmp_path, private_store):
 def test_job_listing_omits_private_failure_state(tmp_path):
     bot, job, message, thread = background(tmp_path, [])
     bot.bg_jobs.mark(job.id, status="error", progress="private failure diagnostics", result="private partial work")
-    listing = bot.bg_jobs.list_text()
+    listing, users = bot.bg_jobs.list_text()
+    assert users == ["111"]
     assert "[error]" in listing and job.id in listing
     assert "private" not in listing
     assert job.progress == "private failure diagnostics"
@@ -380,7 +383,7 @@ def test_job_cancellation_keeps_existing_notice_and_propagation(tmp_path, privat
         asyncio.run(run_background_job(bot, job.id))
     assert job.status == "cancelled"
     assert message.channel.sent == []
-    assert thread.sent[-1] == f"Job `{job.id}` cancelled."
+    assert thread.sent[-1] == harness_block(f"Job {job.id} cancelled.")
     assert private_store.get(0) is None
 
 
@@ -535,3 +538,22 @@ def test_job_with_a_broken_tool_pairing_fails_with_its_cause(tmp_path, private_s
         "tool-result masking failed at step 1: ValueError: Orphan tool result in tool history"
     )
     assert len(bot.model_messages) == 1
+
+
+def test_job_time_budget_note_is_harness_text_not_her_result(tmp_path, monkeypatch):
+    clock = iter([0.0, 0.0, 0.0])
+    fake_time = SimpleNamespace(
+        monotonic=lambda: next(clock, 10.0**9), time=time.time,
+        strftime=time.strftime, localtime=time.localtime,
+    )
+    monkeypatch.setattr(jobs, "time", fake_time)
+    bot, job, message, thread = background(tmp_path, [tool_response()], [("", ["synthetic result"])])
+    asyncio.run(run_background_job(bot, job.id))
+    note = "I ran out of time budget - partial work is in the thread."
+    assert job.status == "done"
+    delivery = next(text for text in message.channel.sent if text.startswith("<@111>\n"))
+    block, _, rest = delivery.partition("\n```\n")
+    assert block.startswith(f"<@111>\n{HARNESS_OPEN}job {job.id} done (")
+    assert block.endswith(note)
+    assert note not in rest
+    assert harness_block(f"Finished. {note}") in thread.sent

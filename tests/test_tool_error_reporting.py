@@ -11,6 +11,7 @@ from error_reporting import FailureNotices
 import error_reporting
 from bot_tools import ToolFailure
 from error_reporting import PUBLIC_ERROR_TEXT, IncidentLoggingHandler, configure_incident_store
+from response_observability import harness_block
 
 
 @pytest.fixture
@@ -149,7 +150,7 @@ def test_shell_error_replies_switch_keeps_incident_private(incidents, failure):
     result = asyncio.run(tool.execute(message, command="printf synthetic"))
     assert isinstance(result, ToolFailure)
     assert incidents.get(0) is not None
-    assert message.channel.sent[0].content == "working on it…"
+    assert message.channel.sent[0].content == harness_block("working on it…")
     assert PUBLIC_ERROR_TEXT not in message.channel.sent[0].edits
 
 

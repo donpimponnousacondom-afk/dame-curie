@@ -18,7 +18,7 @@ from smoke_runtime import _NoticeInput
 from provider_telemetry import CallMetrics
 from providers import OpenAICompatibleProvider, ProviderIncompleteResponseError, ProviderResult
 from turn_budget import TurnBudgetExceeded, current_foreground_turn
-from response_observability import DeliveryMeasurements, FOOTER_MARKER, RunningBuild
+from response_observability import DeliveryMeasurements, FOOTER_MARKER, HARNESS_OPEN, RunningBuild, harness_block
 from tool_schemas import CORE_TOOL_NAMES, TOOL_DISCOVERY_GROUPS, TOOL_PARAMETERS, build_openai_tools
 
 
@@ -758,8 +758,10 @@ def test_real_foreground_handler_preserves_producing_call(
             assert refused == ["Looking it up now."]
             assert not bot._dispatch_tool_calls.await_args_list
             assert [sent.content for sent in message.channel.sent] == [
-                "Stopped: the progress update could not be posted "
-                "(403 Forbidden (error code: 0): Missing Permissions)."
+                harness_block(
+                    "Stopped: the progress update could not be posted "
+                    "(403 Forbidden (error code: 0): Missing Permissions)."
+                )
             ]
             assert (
                 "failed: the tool loop stopped: the progress update could not be posted. "
@@ -792,7 +794,7 @@ def test_real_foreground_handler_preserves_producing_call(
         if mode == "blank_followup":
             # A tool round followed by a blank answer is stated, not silent.
             assert [sent.content for sent in message.channel.sent] == [
-                "No reply: my final response was empty.",
+                harness_block("No reply: my final response was empty."),
             ]
             assert (
                 "- Your reply to message 7 failed: your final response after the tools was empty. "
@@ -823,8 +825,8 @@ def test_real_foreground_handler_preserves_producing_call(
             # The stop notice names the failure once; the empty reply only
             # gets its public text.
             assert [sent.content for sent in message.channel.sent] == [
-                "Stopped: the tool round limit (0) was reached with 1 tool call(s) not run.",
-                "No reply: my final response was empty.",
+                harness_block("Stopped: the tool round limit (0) was reached with 1 tool call(s) not run."),
+                harness_block("No reply: my final response was empty."),
             ]
             notices = bot._failure_notices.pending("100")[1]
             assert notices.count("- Your reply to message 7 failed") == 1
@@ -835,7 +837,7 @@ def test_real_foreground_handler_preserves_producing_call(
             # stop and the empty reply are both stated, not silent.
             assert session.post.call_count == 5
             assert [sent.content for sent in message.channel.sent] == [
-                "Stopped: the tool round limit (4) was reached with 1 tool call(s) not run.",
+                harness_block("Stopped: the tool round limit (4) was reached with 1 tool call(s) not run."),
             ]
             assert (
                 "failed: the tool loop stopped: the tool round limit (4) was reached"
@@ -898,7 +900,7 @@ def test_real_foreground_handler_preserves_producing_call(
                 assert incomplete.partial_content_truncated == (mode == "incomplete_truncated")
                 assert incomplete.finish_reason == "length"
                 assert message.channel.sent[0].content.startswith(
-                    "INCOMPLETE RESPONSE:"
+                    HARNESS_OPEN + "INCOMPLETE RESPONSE:"
                 )
                 assert bot._delivery_measurements.lookup(
                     "100", str(message.channel.sent[0].id)
@@ -960,8 +962,9 @@ def test_real_foreground_handler_preserves_producing_call(
                     "Cause: ProviderIncompleteResponseError"
                 ) in bot._failure_notices.pending("100")[1]
                 sent = message.channel.sent[1]
-                assert sent.content.startswith("INCOMPLETE RESPONSE:")
-                assert "provider follow-up partial" in sent.content
+                assert sent.content.startswith(HARNESS_OPEN + "INCOMPLETE RESPONSE:")
+                # Her partial text follows the harness block, plain.
+                assert "executed.\n```\nprovider follow-up partial" in sent.content
                 assert sent.content.endswith(FOOTER_MARKER)
                 assert "model-B" in sent.content and "777ms" in sent.content
                 assert bot._delivery_measurements.lookup("100", str(sent.id))[1] is second
@@ -977,14 +980,13 @@ def test_real_foreground_handler_preserves_producing_call(
                     if call.args[1] == "assistant"
                 ]
                 assert len(assistant_events) == 1
-                assert assistant_events[0].args[2] == (
+                assert assistant_events[0].args[2] == harness_block(
                     "INCOMPLETE RESPONSE: The provider stopped at the output-token limit. "
-                    "No tool calls from this response were executed.\n\n"
-                    "provider follow-up partial"
-                )
+                    "No tool calls from this response were executed."
+                ) + "\nprovider follow-up partial"
             elif mode == "reasoning_only":
                 assert len(message.channel.sent) == 1
-                assert "reasoning without a usable answer" in message.channel.sent[0].content
+                assert message.channel.sent[0].content.startswith(HARNESS_OPEN + "The provider returned reasoning without a usable answer.")
                 assert "private reasoning sentinel" not in message.channel.sent[0].content
                 assert message.channel.sent[0].content.endswith(FOOTER_MARKER)
                 notices = bot._failure_notices.pending("100")[1]
@@ -995,7 +997,7 @@ def test_real_foreground_handler_preserves_producing_call(
                 )[1] is first
             elif mode == "incomplete_empty":
                 assert len(message.channel.sent) == 1
-                assert "stopped at the output-token limit" in message.channel.sent[0].content
+                assert message.channel.sent[0].content.startswith(HARNESS_OPEN + "The provider stopped at the output-token limit")
                 assert "INCOMPLETE RESPONSE" not in message.channel.sent[0].content
                 assert message.channel.sent[0].content.endswith(FOOTER_MARKER)
             elif mode == "attempts_exhausted":
@@ -1067,7 +1069,7 @@ def test_real_foreground_handler_preserves_producing_call(
             # without a footer; the empty follow-up is stated, not silent.
             assert [sent.content for sent in message.channel.sent] == [
                 "partial answer",
-                "No reply: my final response was empty.",
+                harness_block("No reply: my final response was empty."),
             ]
             assert (
                 "- Your reply to message 7 failed: your final response after the tools was empty. "

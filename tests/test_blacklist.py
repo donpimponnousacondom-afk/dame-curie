@@ -14,6 +14,8 @@ import pytest
 from discord.ext import commands
 
 from bot import DameCurieBot
+from operator_commands import PRIVATE_ERROR_REPORT_MARKER
+from response_observability import HARNESS_OPEN
 
 SERVER, OTHER_SERVER = 100, 200
 CATEGORY, RSS, CHAT, THREAD, OTHER_CHAT = 110, 111, 112, 113, 211
@@ -322,7 +324,9 @@ def test_the_command_takes_servers_channels_and_users(tmp_path):
     labels = [f"Red Room ({server})", f"rss-channel ({channel})", f"user {user}"]
     assert bot._blacklist == {server, user}
     assert set(json.loads((tmp_path / "blacklist.json").read_text())) == {server, user}
-    assert [answer.rstrip("⁣⁠") for answer in answers] == [
+    tail = "\n```\n" + PRIVATE_ERROR_REPORT_MARKER
+    assert all(answer.startswith(HARNESS_OPEN) and answer.endswith(tail) for answer in answers)
+    assert [answer.removeprefix(HARNESS_OPEN).removesuffix(tail) for answer in answers] == [
         *(f"Blacklisted {label}" for label in labels),
         "Blacklisted: " + ", ".join(labels),
         f"Unblacklisted {labels[1]}",
@@ -346,11 +350,26 @@ def test_the_answers_of_the_command_stay_out_of_her_memory(tmp_path):
         assert is_private_error_report(hers, 1), content
 
 
+def test_each_chunk_of_a_long_answer_stays_out_of_her_memory(tmp_path):
+    from operator_commands import is_private_error_report
+
+    entries = [str(10**17 + index) for index in range(100)]
+    _bot, answers = _run_command(
+        tmp_path, *(("blacklist", f"<@{entry}>") for entry in entries), ("blacklist", None)
+    )
+    listing = answers[len(entries):]
+    assert len(listing) > 1
+    for content in listing:
+        assert len(content) <= 2000
+        hers = SimpleNamespace(author=SimpleNamespace(id=1), content=content)
+        assert is_private_error_report(hers, 1), content
+
+
 @pytest.mark.parametrize("args", ["rss-channel", "123", "", "<#12>"])
 def test_the_command_refuses_a_value_that_is_not_an_id(tmp_path, args):
     bot, answers = _run_command(tmp_path, ("blacklist", args))
     assert bot._blacklist == set()
-    assert answers[0].startswith("usage: `!blacklist")
+    assert answers[0].startswith(HARNESS_OPEN + "usage: `!blacklist")
 
 
 def test_a_command_is_saved_before_its_answer(tmp_path):

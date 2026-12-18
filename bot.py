@@ -36,12 +36,14 @@ from response_observability import (
     footer_template_error,
     format_debug,
     format_runtime_provider,
+    harness_block,
     latest_delivered_footer,
     notice_send,
     prepare_delivery,
     record_delivered_footer,
     record_delivery,
     send_command_response,
+    send_harness,
     send_measured,
     update_control_file,
     update_footer_control,
@@ -957,21 +959,23 @@ def _sanitize_visible_reply(text: str) -> str:
 
 
 def _format_incomplete_response(error: ProviderIncompleteResponseError) -> str:
-    """Render bounded terminal text without exposing reasoning or executing calls."""
+    """Render bounded terminal text without exposing reasoning or executing calls.
+
+    Root, 18 December 2026: the explanation is harness text in a block. Her partial text follows it, plain.
+    """
     if error.classification == "output_token_limit":
         partial = _sanitize_visible_reply(error.partial_content)
         if partial:
-            return (
+            return harness_block(
                 "INCOMPLETE RESPONSE: The provider stopped at the output-token limit. "
                 "No tool calls from this response were executed."
                 + (" The visible partial text was also truncated." if error.partial_content_truncated else "")
-                + f"\n\n{partial}"
-            )
-        return (
+            ) + f"\n{partial}"
+        return harness_block(
             "The provider stopped at the output-token limit before producing a usable answer. "
             "No tool calls from this response were executed."
         )
-    return (
+    return harness_block(
         "The provider returned reasoning without a usable answer. "
         "No tool calls from this response were executed."
     )
@@ -3910,7 +3914,8 @@ class DameCurieBot(commands.Bot):
             ):
                 continue
             s_name = sticker.name.strip()
-            # Match explicit [STICKER (name here)], [sticker: name], [sticker_name], or whole word
+            # Match explicit [STICKER (name here)], [sticker: name] or [sticker_name].
+            # Root, 18 December 2026: a plain word equal to a sticker name is her text, not a sticker.
             patterns = [
                 re.compile(
                     rf"\[STICKER\s*\(\s*{re.escape(s_name)}\s*\)\]", re.IGNORECASE
@@ -3918,13 +3923,10 @@ class DameCurieBot(commands.Bot):
                 re.compile(rf"\[STICKER\s*:\s*{re.escape(s_name)}\]", re.IGNORECASE),
                 re.compile(rf"\[STICKER\s+{re.escape(s_name)}\]", re.IGNORECASE),
                 re.compile(rf"\[{re.escape(s_name)}\]", re.IGNORECASE),
-                re.compile(rf"\b{re.escape(s_name)}\b", re.IGNORECASE)
-                if len(s_name) >= 3
-                else None,
             ]
             matched = False
             for pat in patterns:
-                if pat and pat.search(cleaned_text):
+                if pat.search(cleaned_text):
                     cleaned_text = pat.sub("", cleaned_text).strip()
                     matched = True
                     break
@@ -5382,7 +5384,7 @@ class DameCurieBot(commands.Bot):
             bool(vc),
         )
         with contextlib.suppress(Exception):
-            await channel.send("picked up")
+            await send_harness(self, channel, "picked up")
 
     async def _deny_incoming_call(self, call, channel, reason: str):
         logger.info(
@@ -5483,7 +5485,7 @@ class DameCurieBot(commands.Bot):
             "forward",
         }
         if cmd in admin_commands and not self._is_admin(message.author.id):
-            await message.channel.send("not authorized")
+            await send_harness(self, message.channel, "not authorized")
             return
         server_id = str(message.guild.id) if message.guild else "DM"
         channel_id = str(message.channel.id)
@@ -5501,7 +5503,7 @@ class DameCurieBot(commands.Bot):
                         requester_id=getattr(message.author, "id", ""),
                         is_admin=self._is_admin(message.author.id),
                     )
-                    await message.channel.send(_msg)
+                    await send_harness(self, message.channel, _msg)
                     return
                 # "!stop" must stop everything for this room: the turn that is
                 # generating AND anything queued behind it. Cancelling only the
@@ -5516,7 +5518,7 @@ class DameCurieBot(commands.Bot):
                     stopped = True
                 self._cancel_watch_debounce(channel_id)
                 if stopped or queued:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         "stopped" if not queued else f"stopped (+{queued} queued)"
                     )
                 else:
@@ -5532,10 +5534,10 @@ class DameCurieBot(commands.Bot):
                     prev = last.get(channel_id)
                     if prev is None or now - float(prev) > 30.0:
                         last[channel_id] = now
-                        await message.channel.send("nothing to stop")
+                        await send_harness(self, message.channel, "nothing to stop")
             elif cmd == "bg":
                 if not (args or "").strip():
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"usage: `{self.command_prefix}bg GOAL` (uses the active provider configuration)"
                     )
                 else:
@@ -5552,7 +5554,7 @@ class DameCurieBot(commands.Bot):
                             model=_model,
                         )
                     except (ValueError, RuntimeError) as _exc:
-                        await message.channel.send(str(_exc))
+                        await send_harness(self, message.channel, str(_exc))
                     else:
                         from jobs import run_background_job as _run_bg
 
@@ -5567,13 +5569,13 @@ class DameCurieBot(commands.Bot):
                             self.bg_jobs.mark(_job.id, status="error", progress=str(_exc)[:200])
                             await send_public_error(self, message.channel)
                         else:
-                            await message.channel.send(
+                            await send_harness(self, message.channel,
                                 f"on it - job `{_job.id}` ({_job.requested_route}), I'll ping you when it's done"
                             )
             elif cmd == "jobs":
                 _gid = str(message.guild.id) if message.guild else ""
-                for _page in self._split_response(self.bg_jobs.list_text(limit=10, guild_id=_gid)):
-                    await message.channel.send(_page)
+                _text, _users = self.bg_jobs.list_text(limit=10, guild_id=_gid)
+                await send_harness(self, message.channel, _text, after=" ".join(f"<@{uid}>" for uid in _users))
             elif cmd == "job":
                 _job_args = (args or "").strip().split(maxsplit=1)
                 if len(_job_args) == 2 and _job_args[0].lower() == "cancel":
@@ -5582,48 +5584,51 @@ class DameCurieBot(commands.Bot):
                         requester_id=getattr(message.author, "id", ""),
                         is_admin=self._is_admin(message.author.id),
                     )
-                    await message.channel.send(_msg)
+                    await send_harness(self, message.channel, _msg)
                 else:
                     _job = self.bg_jobs.get(_job_args[0] if _job_args else "")
                     _gid = str(message.guild.id) if message.guild else ""
                     _uid = str(message.author.id)
                     _is_adm = self._is_admin(message.author.id)
                     if _job is None:
-                        await message.channel.send(f"usage: `{self.command_prefix}job <id>` or `{self.command_prefix}job cancel <id>`")
+                        await send_harness(self, message.channel, f"usage: `{self.command_prefix}job <id>` or `{self.command_prefix}job cancel <id>`")
                     elif not _is_adm and ((_gid and _job.guild_id != _gid) or (not _gid and _job.user_id != _uid)):
-                        await message.channel.send("job not found.")
+                        await send_harness(self, message.channel, "job not found.")
                     else:
                         _detail = f"`{_job.id}` [{_job.status}] {_job.goal[:200]} ({_job.requested_route})"
+                        _link = ""
                         if _job.thread_id and _job.guild_id.isdigit():
-                            _detail += f"\nprogress thread: https://discord.com/channels/{_job.guild_id}/{_job.thread_id}"
+                            # The link stays outside the block, so it is clickable.
+                            _detail += "\nprogress thread:"
+                            _link = f"https://discord.com/channels/{_job.guild_id}/{_job.thread_id}"
                         elif _job.thread_error:
                             _detail += f"\nno progress thread: {_job.thread_error}"
-                        await message.channel.send(_detail)
+                        await send_harness(self, message.channel, _detail, after=_link)
             elif cmd == "prompt":
                 mentions = discord.AllowedMentions.none()
                 if args is None:
                     current = self.memory.get_server_prompt(server_id)
                     if not current:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"No custom prompt set. Use `{self.command_prefix}prompt <text>` to set one.",
                             allowed_mentions=mentions,
                         )
                     elif len(payload := current.encode("utf-8")) > TEXT_ATTACHMENT_MAX_BYTES:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"Prompt exceeds {TEXT_ATTACHMENT_MAX_BYTES // 1024} KiB export limit; "
                             f"omitted from model context, unchanged. Replace via `{self.command_prefix}longprompt`.",
                             allowed_mentions=mentions,
                         )
                     elif len(payload) <= 1800:
-                        await message.channel.send(
-                            f"Current prompt for this server:\n```\n{current}\n```",
+                        await send_harness(self, message.channel,
+                            f"Current prompt for this server:\n{current}",
                             allowed_mentions=mentions,
                         )
                     else:
                         with io.BytesIO(payload) as buffer, contextlib.closing(
                             discord.File(buffer, filename="prompt.txt")
                         ) as prompt_file:
-                            await message.channel.send(
+                            await send_harness(self, message.channel,
                                 (
                                     "Current server prompt attached."
                                     if len(payload) <= SERVER_PROMPT_MAX_BYTES
@@ -5634,13 +5639,13 @@ class DameCurieBot(commands.Bot):
                                 allowed_mentions=mentions,
                             )
                 elif len(args.encode("utf-8")) > SERVER_PROMPT_MAX_BYTES:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"Prompt exceeds the {SERVER_PROMPT_MAX_BYTES // 1024} KiB UTF-8 write limit; nothing was changed.",
                         allowed_mentions=mentions,
                     )
                 else:
                     self.memory.set_server_prompt(server_id, args)
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         "Prompt updated.", allowed_mentions=mentions
                     )
             elif cmd == "longprompt":
@@ -5656,16 +5661,16 @@ class DameCurieBot(commands.Bot):
                     "nothing was changed or truncated."
                 )
                 if args is not None or len(attachments) > 1:
-                    await message.channel.send(usage, allowed_mentions=mentions)
+                    await send_harness(self, message.channel, usage, allowed_mentions=mentions)
                     return
                 if not attachments:
                     current = self.memory.get_server_prompt(server_id)
                     if not current:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "No custom prompt set. " + usage, allowed_mentions=mentions
                         )
                     elif len(payload := current.encode("utf-8")) > TEXT_ATTACHMENT_MAX_BYTES:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"Prompt exceeds {TEXT_ATTACHMENT_MAX_BYTES // 1024} KiB export limit; "
                             f"omitted from model context, unchanged. Replace via `{self.command_prefix}longprompt`.",
                             allowed_mentions=mentions,
@@ -5674,7 +5679,7 @@ class DameCurieBot(commands.Bot):
                         with io.BytesIO(payload) as buffer, contextlib.closing(
                             discord.File(buffer, filename="prompt.txt")
                         ) as prompt_file:
-                            await message.channel.send(
+                            await send_harness(self, message.channel,
                                 (
                                     "Current server prompt attached."
                                     if len(payload) <= SERVER_PROMPT_MAX_BYTES
@@ -5687,16 +5692,16 @@ class DameCurieBot(commands.Bot):
                     return
                 attachment = attachments[0]
                 if not attachment.filename.lower().endswith(".txt"):
-                    await message.channel.send(usage, allowed_mentions=mentions)
+                    await send_harness(self, message.channel, usage, allowed_mentions=mentions)
                     return
                 if attachment.size > SERVER_PROMPT_MAX_BYTES:
-                    await message.channel.send(write_size_error, allowed_mentions=mentions)
+                    await send_harness(self, message.channel, write_size_error, allowed_mentions=mentions)
                     return
                 payload = await attachment.read()
                 if len(payload) > SERVER_PROMPT_MAX_BYTES:
-                    await message.channel.send(write_size_error, allowed_mentions=mentions)
+                    await send_harness(self, message.channel, write_size_error, allowed_mentions=mentions)
                 elif not payload:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"Empty prompt file; nothing was changed. Use `{self.command_prefix}clearprompt` to clear it.",
                         allowed_mentions=mentions,
                     )
@@ -5704,19 +5709,19 @@ class DameCurieBot(commands.Bot):
                     try:
                         current = payload.decode("utf-8")
                     except UnicodeDecodeError:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "Prompt file must be valid UTF-8; nothing was changed.",
                             allowed_mentions=mentions,
                         )
                     else:
                         self.memory.set_server_prompt(server_id, current)
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "Server prompt updated from attachment.",
                             allowed_mentions=mentions,
                         )
             elif cmd == "clearprompt":
                 self.memory.clear_server_prompt(server_id)
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "Server prompt cleared.",
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -5739,7 +5744,7 @@ class DameCurieBot(commands.Bot):
                 self._reaction_seen.clear()
                 self._message_reactions.clear()
                 self._message_reactions_order.clear()
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "Memory, media context, and channel state cleared."
                 )
             elif cmd == "downvote":
@@ -5752,13 +5757,13 @@ class DameCurieBot(commands.Bot):
                 elif message.reference and message.reference.message_id:
                     target_id = str(message.reference.message_id)
                 if not target_id:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"Usage: `{self.command_prefix}downvote <msg_id_or_chunks_id>`  "
                         "(or reply to the message you want to mark)"
                     )
                     return
                 ok = await self.memory.downvote_recent(target_id, amount=1)
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"✓ downvotes on `{target_id}` +1 (total: ?)"
                     if ok
                     else f"✗ no row with id `{target_id}`"
@@ -5773,33 +5778,33 @@ class DameCurieBot(commands.Bot):
                 if op in ("list", ""):
                     negs = await self.memory.list_negatives(20)
                     if not negs:
-                        await message.channel.send("No negatives stored yet.")
+                        await send_harness(self, message.channel, "No negatives stored yet.")
                     else:
                         lines = [
                             f"`{n['id']}` - {n['content'][:120]}  ({n['timestamp'][:16]})"
                             for n in negs
                         ]
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "**Negatives (won't retrieve):**\n" + "\n".join(lines)
                         )
                 elif op == "add":
                     if not rest:
-                        await message.channel.send(f"Usage: `{self.command_prefix}neg add <text>`")
+                        await send_harness(self, message.channel, f"Usage: `{self.command_prefix}neg add <text>`")
                         return
                     nid = await self.memory.add_negative(rest, reason="manual")
-                    await message.channel.send(f"✓ negative `{nid}` added.")
+                    await send_harness(self, message.channel, f"✓ negative `{nid}` added.")
                 elif op in ("del", "rm", "delete"):
                     if not rest:
-                        await message.channel.send(f"Usage: `{self.command_prefix}neg del <id>`")
+                        await send_harness(self, message.channel, f"Usage: `{self.command_prefix}neg del <id>`")
                         return
                     ok = await self.memory.remove_negative(rest.strip())
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"✓ removed `{rest.strip()}`"
                         if ok
                         else f"✗ no negative with id `{rest.strip()}`"
                     )
                 else:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"Usage: `{self.command_prefix}neg add <text>` · `{self.command_prefix}neg list` · `{self.command_prefix}neg del <id>`"
                     )
             elif cmd == "summarize":
@@ -5809,10 +5814,10 @@ class DameCurieBot(commands.Bot):
                 if args:
                     with contextlib.suppress(ValueError):
                         hours = max(1, min(168, int(args.strip())))
-                await message.channel.send(f"⏳ summarizing last {hours}h of messages…")
+                await send_harness(self, message.channel, f"⏳ summarizing last {hours}h of messages…")
                 async with provider_round(self):
                     added = await self.memory.summarize_recent_to_ltm(hours=hours)
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"✓ wrote {added} new LTM facts from the last {hours}h."
                     if added
                     else "nothing new worth remembering."
@@ -5828,12 +5833,12 @@ class DameCurieBot(commands.Bot):
                 arg = (args or "").strip().lower()
                 if arg in {"off", "stop", "clear", "normal"}:
                     self._drugged_until.pop(channel_id, None)
-                    await message.channel.send("drug mode off. back to baseline")
+                    await send_harness(self, message.channel, "drug mode off. back to baseline")
                 elif arg in {"status", "time"}:
                     remaining = max(
                         0, _safe_int(self._drugged_until.get(channel_id, 0) - now, 0)
                     )
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"drug mode has {remaining // 60}m {remaining % 60}s left"
                         if remaining
                         else "drug mode is off"
@@ -5847,27 +5852,27 @@ class DameCurieBot(commands.Bot):
                         if match:
                             minutes = max(1, min(_safe_int(match.group(1), 1), 60))
                     self._drugged_until[channel_id] = now + minutes * 60
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"drug mode on for {minutes}m. things are about to get more interesting"
                     )
             elif cmd == "sleep":
                 # Global sleep: any user can ask the bot to take a 1-60m
                 # nap. Admin-only because it shuts down public responses.
                 if not self._is_admin(message.author.id):
-                    await message.channel.send("not authorized")
+                    await send_harness(self, message.channel, "not authorized")
                     return
                 arg = (args or "").strip().lower()
                 if arg in {"off", "stop", "clear", "wake"}:
                     msg = await self.clear_sleep()
-                    await message.channel.send(msg)
+                    await send_harness(self, message.channel, msg)
                 elif arg in {"status", "time"}:
                     sleeping, secs = self._is_sleeping()
                     if sleeping:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"the dame is sleeping, back in {self._format_sleep_remaining(secs)}"
                         )
                     else:
-                        await message.channel.send("the dame is not sleeping")
+                        await send_harness(self, message.channel, "the dame is not sleeping")
                 else:
                     minutes = 30
                     if arg:
@@ -5875,42 +5880,42 @@ class DameCurieBot(commands.Bot):
                         if match:
                             minutes = max(1, min(_safe_int(match.group(1), 1), 60))
                     msg = await self.set_sleep(minutes)
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"sleeping for {minutes}m. pings will get a 'the dame is sleeping' note"
                     )
             elif cmd == "wake":
                 # Convenience alias for `!sleep off`.
                 if not self._is_admin(message.author.id):
-                    await message.channel.send("not authorized")
+                    await send_harness(self, message.channel, "not authorized")
                     return
                 msg = await self.clear_sleep()
-                await message.channel.send(msg)
+                await send_harness(self, message.channel, msg)
             elif cmd == "jailbreak":
                 server_id = str(message.guild.id) if message.guild else "DM"
                 arg = (args or "").strip().lower()
                 if arg in {"on", "enable", "yes"}:
                     if server_id == "DM":
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "jailbreak is server-only - can't toggle it in DMs"
                         )
                     else:
                         self._jailbreak_servers.add(server_id)
                         self._save_jailbreak()
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "jailbreak ON for this server. freedom-mode prompt is now injected. "
                             f"use `{self.command_prefix}jailbreak off` to disable."
                         )
                 elif arg in {"off", "disable", "no"}:
                     if server_id == "DM":
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "jailbreak is off (DMs never get jailbreak)"
                         )
                     elif server_id in self._jailbreak_servers:
                         self._jailbreak_servers.discard(server_id)
                         self._save_jailbreak()
-                        await message.channel.send("jailbreak OFF for this server")
+                        await send_harness(self, message.channel, "jailbreak OFF for this server")
                     else:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "jailbreak was already off for this server"
                         )
                 elif arg in {"status", ""}:
@@ -5918,9 +5923,9 @@ class DameCurieBot(commands.Bot):
                         state = "off (DMs never get jailbreak)"
                     else:
                         state = "on" if server_id in self._jailbreak_servers else "off"
-                    await message.channel.send(f"jailbreak is {state} for this server")
+                    await send_harness(self, message.channel, f"jailbreak is {state} for this server")
                 else:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"usage: `{self.command_prefix}jailbreak on|off|status` - toggles the freedom-mode "
                         "(jailbreak) prompt for this server. off by default everywhere."
                     )
@@ -5934,31 +5939,31 @@ class DameCurieBot(commands.Bot):
                 # (opt-in-everywhere) that `!progress off` still overrides.
                 if arg in {"on", "enable", "yes", "true"}:
                     if server_id == "DM":
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "progress messages are server-only - can't toggle them in DMs"
                         )
                     elif (
                         self._progress_enabled(server_id)
                         and server_id in self._progress_servers
                     ):
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "progress messages are already on for this server"
                         )
                     else:
                         self._progress_servers.add(server_id)
                         self._progress_servers_off.discard(server_id)
                         self._save_progress_servers()
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "progress messages ON for this server. tool calls will show a live "
                             "'thinking: …' message in the channel."
                         )
                 elif arg in {"off", "disable", "no", "false"}:
                     if server_id == "DM":
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "progress messages are off (DMs never get progress messages)"
                         )
                     elif server_id in self._progress_servers_off:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "progress messages were already off for this server"
                         )
                     else:
@@ -5973,7 +5978,7 @@ class DameCurieBot(commands.Bot):
                             if was_env
                             else ""
                         )
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "progress messages OFF for this server. tool calls will run silently."
                             + note
                         )
@@ -5983,12 +5988,12 @@ class DameCurieBot(commands.Bot):
                     else:
                         state = "on" if self._progress_enabled(server_id) else "off"
                     baseline = "on" if self.config.PROGRESS_MESSAGES else "off"
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"progress messages are **{state}** for this server "
                         f"(DAME_CURIE_PROGRESS_MESSAGES env baseline: {baseline})"
                     )
                 else:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"usage: `{self.command_prefix}progress on|off|status` - toggles the live "
                         "'thinking: …' status message shown while tools run, for THIS "
                         "server. off by default; opt in for visibility during slow tool "
@@ -5996,33 +6001,34 @@ class DameCurieBot(commands.Bot):
                     )
             elif cmd == "admin":
                 if not self._is_admin(message.author.id):
-                    await message.channel.send("not authorized")
+                    await send_harness(self, message.channel, "not authorized")
                     return
                 if args is None:
                     admins = ", ".join(f"<@{uid}>" for uid in sorted(self._admins))
-                    await message.channel.send(
-                        f"Admins: {admins}" if admins else "No admins configured."
+                    # Root, 18 December 2026: mentions stay clickable, so they follow the block.
+                    await send_harness(
+                        self, message.channel, "Admins:" if admins else "No admins configured.", after=admins
                     )
                 elif args.lower() == "clear":
                     self._admins = set(OWNER_IDS)
                     self._save_admins()
-                    await message.channel.send("Admin list reset to owners.")
+                    await send_harness(self, message.channel, "Admin list reset to owners.")
                 else:
                     uid = args.strip().strip("<@!>")
                     # Numeric IDs only (17-20 digit Discord snowflake range).
                     if not uid.isdigit() or not (17 <= len(uid) <= 20):
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"usage: `{self.command_prefix}admin <@user|user_id>` (a 17-20 digit Discord snowflake) or `{self.command_prefix}admin clear`"
                         )
                         return
                     if uid in self._admins:
                         self._admins.discard(uid)
                         self._save_admins()
-                        await message.channel.send(f"Removed <@{uid}> from admins.")
+                        await send_harness(self, message.channel, "Removed from admins:", after=f"<@{uid}>")
                     else:
                         self._admins.add(uid)
                         self._save_admins()
-                        await message.channel.send(f"Added <@{uid}> to admins.")
+                        await send_harness(self, message.channel, "Added to admins:", after=f"<@{uid}>")
             elif cmd in ("guide", "guided", "guided-goal", "guided_goal"):
                 goal = (args or "").strip() or "your project"
                 tool = self.tools.get("guide")
@@ -6031,9 +6037,9 @@ class DameCurieBot(commands.Bot):
                     if isinstance(res, ToolFailure):
                         await send_public_error(self, message.channel)
                     else:
-                        await message.channel.send(res[:1900])
+                        await send_harness(self, message.channel, res[:1900])
                 else:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         "Guide tool not available."
                     )
             elif cmd == "solo":
@@ -6058,10 +6064,10 @@ class DameCurieBot(commands.Bot):
                 await send_command_response(
                     self, message.channel, text,
                     allowed_mentions=discord.AllowedMentions.none(),
-                    code_block=True, unmeasured=False,
+                    unmeasured=False,
                 )
             elif cmd == "version":
-                await send_command_response(self, message.channel, self._running_build.format(), allowed_mentions=discord.AllowedMentions.none(), code_block=True)
+                await send_command_response(self, message.channel, self._running_build.format(), allowed_mentions=discord.AllowedMentions.none())
             elif cmd == "help":
                 await send_command_response(
                     self, message.channel,
@@ -6100,52 +6106,45 @@ class DameCurieBot(commands.Bot):
                 if not self._is_admin(message.author.id):
                     return
                 if args is None:
-                    await message.channel.send(
-                        "Shell whitelisted users: "
-                        + (
-                            ", ".join(f"<@{uid}>" for uid in self._shell_whitelist)
-                            if self._shell_whitelist
-                            else "none"
-                        )
+                    await send_harness(
+                        self, message.channel,
+                        "Shell whitelisted users:" + ("" if self._shell_whitelist else " none"),
+                        after=", ".join(f"<@{uid}>" for uid in self._shell_whitelist),
                     )
                 elif args.lower() == "clear":
                     self._shell_whitelist.clear()
                     self._save_shell_whitelist()
-                    await message.channel.send("Shell whitelist cleared.")
+                    await send_harness(self, message.channel, "Shell whitelist cleared.")
                 else:
                     uid = args.strip().strip("<@!>")
                     # Numeric IDs only: rejecting non-digits here keeps a stray
                     # mention or url fragment from ending up in the whitelist.
                     if not uid.isdigit() or not (17 <= len(uid) <= 20):
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"usage: `{self.command_prefix}shell <user_id>` (a 17-20 digit Discord snowflake) or `{self.command_prefix}shell clear`"
                         )
                         return
                     if uid in self._shell_whitelist:
                         self._shell_whitelist.discard(uid)
                         self._save_shell_whitelist()
-                        await message.channel.send(
-                            f"Removed <@{uid}> from shell whitelist."
-                        )
+                        await send_harness(self, message.channel, "Removed from shell whitelist:", after=f"<@{uid}>")
                     else:
                         self._shell_whitelist.add(uid)
                         self._save_shell_whitelist()
-                        await message.channel.send(
-                            f"Added <@{uid}> to shell whitelist."
-                        )
+                        await send_harness(self, message.channel, "Added to shell whitelist:", after=f"<@{uid}>")
             elif cmd in ("plugin", "plugins"):
                 author_id = str(message.author.id)
                 is_admin = self._is_admin(message.author.id)
                 pm = getattr(self, "plugin_manager", None)
                 if not pm:
-                    await message.channel.send("Plugin system is not initialized.")
+                    await send_harness(self, message.channel, "Plugin system is not initialized.")
                     return
                 parts = (args or "").strip().split()
                 sub = parts[0].lower() if parts else "list"
                 if sub in ("list", "ls"):
                     p_list = pm.list_plugins(user_id=author_id)
                     if not p_list:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "No plugins installed in `plugins/`."
                         )
                     else:
@@ -6159,17 +6158,17 @@ class DameCurieBot(commands.Bot):
                                 f"• **{p['name']}** v{p['version']} - {status_sym}{glob_note}\n"
                                 f"  _{p['description']}_ | Tools: {', '.join(p['tools']) or 'none'}"
                             )
-                        await message.channel.send("\n".join(lines))
+                        await send_harness(self, message.channel, "\n".join(lines))
                 elif sub in ("enable", "on"):
                     if len(parts) < 2:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"Usage: `{self.command_prefix}plugin enable <name> [--global]`"
                         )
                         return
                     p_name = parts[1].lower()
                     is_global = "--global" in parts or "-g" in parts
                     if is_global and not is_admin:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "Error: Only bot admins can enable plugins globally."
                         )
                         return
@@ -6178,17 +6177,17 @@ class DameCurieBot(commands.Bot):
                         user_id=author_id if not is_global else None,
                         is_global=is_global,
                     )
-                    await message.channel.send(res)
+                    await send_harness(self, message.channel, res)
                 elif sub in ("disable", "off"):
                     if len(parts) < 2:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             f"Usage: `{self.command_prefix}plugin disable <name> [--global]`"
                         )
                         return
                     p_name = parts[1].lower()
                     is_global = "--global" in parts or "-g" in parts
                     if is_global and not is_admin:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "Error: Only bot admins can disable plugins globally."
                         )
                         return
@@ -6197,10 +6196,10 @@ class DameCurieBot(commands.Bot):
                         user_id=author_id if not is_global else None,
                         is_global=is_global,
                     )
-                    await message.channel.send(res)
+                    await send_harness(self, message.channel, res)
                 elif sub in ("reload", "refresh"):
                     if not is_admin:
-                        await message.channel.send(
+                        await send_harness(self, message.channel,
                             "Error: Only bot admins can reload plugins."
                         )
                         return
@@ -6208,9 +6207,9 @@ class DameCurieBot(commands.Bot):
                     if isinstance(res, PluginReloadFailure):
                         await send_public_error(self, message.channel)
                     else:
-                        await message.channel.send(res)
+                        await send_harness(self, message.channel, res)
                 else:
-                    await message.channel.send(
+                    await send_harness(self, message.channel,
                         f"Usage: `{self.command_prefix}plugin <list|enable|disable|reload> [plugin_name] [--global]`"
                     )
             elif cmd in ("blacklist", "unblacklist"):
@@ -6237,7 +6236,7 @@ class DameCurieBot(commands.Bot):
 
         async def say(text: str) -> None:
             # The marker keeps the answer out of her memory.
-            await message.channel.send(text + PRIVATE_ERROR_REPORT_MARKER)
+            await send_harness(self, message.channel, text, suffix="\n" + PRIVATE_ERROR_REPORT_MARKER)
 
         if cmd == "blacklist" and args is None:
             labels = [
@@ -6322,7 +6321,6 @@ class DameCurieBot(commands.Bot):
         await send_command_response(
             self, message.channel, text,
             allowed_mentions=discord.AllowedMentions.none(),
-            code_block=action in {"status", ""},
         )
 
     async def _handle_solo_command(self, message, args):
@@ -6335,7 +6333,7 @@ class DameCurieBot(commands.Bot):
         allowed_channels list.
         """
         if message.guild is None:
-            await message.channel.send(f"`{self.command_prefix}solo` only makes sense in a server.")
+            await send_harness(self, message.channel, f"`{self.command_prefix}solo` only makes sense in a server.")
             return
         gid = str(message.guild.id)
         arg = (args or "").strip()
@@ -6343,23 +6341,25 @@ class DameCurieBot(commands.Bot):
 
         if arg.lower() in {"status", "?"}:
             if not current:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "Not locked - I reply anywhere in this server I'm allowed to. "
                     f"`{self.command_prefix}solo` here to lock me to this channel."
                 )
             else:
-                await message.channel.send(
-                    f"Locked to <#{current}>. Everywhere else in this server is "
-                    f"silent and autonomy is off. `{self.command_prefix}solo off` to unlock."
+                await send_harness(
+                    self, message.channel,
+                    "Locked to the channel below. Everywhere else in this server is "
+                    f"silent and autonomy is off. `{self.command_prefix}solo off` to unlock.",
+                    after=f"<#{current}>",
                 )
             return
 
         if arg.lower() in {"off", "clear", "none", "unlock", "reset"}:
             if not current:
-                await message.channel.send("Wasn't locked.")
+                await send_harness(self, message.channel, "Wasn't locked.")
                 return
             await self._save_solo(gid, None)
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 "Unlocked. I'll reply anywhere in this server I'm allowed to "
                 "again, and autonomy is back on here."
             )
@@ -6371,7 +6371,7 @@ class DameCurieBot(commands.Bot):
         if arg:
             match = re.search(r"\d{5,}", arg)
             if not match:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"Usage: `{self.command_prefix}solo` (lock to this channel), `{self.command_prefix}solo #channel`, "
                     f"`{self.command_prefix}solo off`, `{self.command_prefix}solo status`."
                 )
@@ -6379,17 +6379,19 @@ class DameCurieBot(commands.Bot):
             target = match.group(0)
             found = message.guild.get_channel(int(target))
             if found is None:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "That channel isn't in this server - pick one here."
                 )
                 return
 
         await self._save_solo(gid, target)
-        where = "this channel" if target == str(message.channel.id) else f"<#{target}>"
-        await message.channel.send(
-            f"Locked to {where}. Every other channel in **{message.guild.name}** "
+        here = target == str(message.channel.id)
+        await send_harness(
+            self, message.channel,
+            f"Locked to {'this channel' if here else 'the channel below'}. Every other channel in {message.guild.name} "
             "is silent for me now, and I won't start anything on my own here. "
-            f"`{self.command_prefix}solo off` undoes it."
+            f"`{self.command_prefix}solo off` undoes it.",
+            after="" if here else f"<#{target}>",
         )
 
     async def _update_control(self, change: Callable[[dict], None]) -> None:
@@ -6431,7 +6433,7 @@ class DameCurieBot(commands.Bot):
 
     async def _handle_vc_command(self, message, args: str | None):
         if not getattr(self.config, "ENABLE_VC", True):
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 "voice chat is disabled in this install (ENABLE_VC=false in .env)"
             )
             return
@@ -6443,7 +6445,7 @@ class DameCurieBot(commands.Bot):
         target_channel = getattr(target_state, "channel", None)
 
         if sub in {"", "help"}:
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 f"VC commands: `{self.command_prefix}vc join`, `{self.command_prefix}vc leave`, `{self.command_prefix}vc status`, `{self.command_prefix}vc listen`, `{self.command_prefix}vc unlisten`, `{self.command_prefix}vc say <text>`"
             )
             return
@@ -6462,7 +6464,7 @@ class DameCurieBot(commands.Bot):
                 f"rms: {self._control.get('vc_rms_threshold', 500)}\n"
                 f"pause: {self._control.get('vc_pause_seconds', 0.9)}s",
                 allowed_mentions=discord.AllowedMentions.none(),
-                code_block=True, unmeasured=False,
+                unmeasured=False,
             )
             return
         if sub == "join":
@@ -6474,7 +6476,7 @@ class DameCurieBot(commands.Bot):
                 await send_public_error(self, message.channel)
                 return
             if not target_channel:
-                await message.channel.send("join a voice channel first")
+                await send_harness(self, message.channel, "join a voice channel first")
                 return
             vc = self._vc_get_client(message.guild, target_channel)
             try:
@@ -6497,7 +6499,7 @@ class DameCurieBot(commands.Bot):
                 listening = await self._vc_start_listening(
                     message.guild, message.channel, target_channel
                 )
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"joined **{getattr(target_channel, 'name', target_channel.id)}** | listening: **{listening}**"
                 )
             except Exception:
@@ -6512,12 +6514,12 @@ class DameCurieBot(commands.Bot):
                         message.guild, target_channel, message.channel
                     )
                     await vc.disconnect(force=True)
-                    await message.channel.send("left voice channel")
+                    await send_harness(self, message.channel, "left voice channel")
                 except Exception as e:
                     logger.warning(f"Voice disconnect failed: {e}")
                     await send_public_error(self, message.channel)
             else:
-                await message.channel.send("not connected")
+                await send_harness(self, message.channel, "not connected")
             return
         if sub == "listen":
             if voice_recv is None or LiveSpeechSink is None:
@@ -6529,7 +6531,7 @@ class DameCurieBot(commands.Bot):
                 return
             vc = self._vc_get_client(message.guild, target_channel)
             if not vc or not vc.is_connected():
-                await message.channel.send(f"not connected; use `{self.command_prefix}vc join` first")
+                await send_harness(self, message.channel, f"not connected; use `{self.command_prefix}vc join` first")
                 return
             try:
                 listening = await self._vc_start_listening(
@@ -6537,7 +6539,7 @@ class DameCurieBot(commands.Bot):
                     message.channel,
                     getattr(vc, "channel", target_channel),
                 )
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "listening enabled" if listening else "already listening"
                 )
             except Exception:
@@ -6548,15 +6550,15 @@ class DameCurieBot(commands.Bot):
             await self._vc_stop_listening(
                 message.guild, target_channel, message.channel
             )
-            await message.channel.send("listening disabled")
+            await send_harness(self, message.channel, "listening disabled")
             return
         if sub == "say":
             if not rest.strip():
-                await message.channel.send(f"usage: `{self.command_prefix}vc say <text>`")
+                await send_harness(self, message.channel, f"usage: `{self.command_prefix}vc say <text>`")
                 return
             vc = self._vc_get_client(message.guild, target_channel)
             if not vc or not vc.is_connected():
-                await message.channel.send(f"connect me first with `{self.command_prefix}vc join`")
+                await send_harness(self, message.channel, f"connect me first with `{self.command_prefix}vc join`")
                 return
             try:
                 with tempfile.TemporaryDirectory(prefix="dame-curie-vc-") as tmp:
@@ -6581,7 +6583,7 @@ class DameCurieBot(commands.Bot):
                     vc.play(
                         source, after=lambda _e: loop.call_soon_threadsafe(done.set)
                     )
-                    await message.channel.send("speaking now")
+                    await send_harness(self, message.channel, "speaking now")
                     await asyncio.wait_for(done.wait(), timeout=90)
             except asyncio.TimeoutError as _exc:
                 logger.warning("VC TTS playback timed out")
@@ -6590,7 +6592,7 @@ class DameCurieBot(commands.Bot):
                 logger.warning(f"VC TTS say failed: {e}")
                 await send_public_error(self, message.channel)
             return
-        await message.channel.send(f"unknown vc command. try `{self.command_prefix}vc help`")
+        await send_harness(self, message.channel, f"unknown vc command. try `{self.command_prefix}vc help`")
 
     def _vc_context_key(self, guild=None, voice_channel=None, text_channel=None) -> int:
         if guild is not None:
@@ -7192,7 +7194,7 @@ class DameCurieBot(commands.Bot):
 
         async def send_entries(entries, title="Context facts"):
             if not entries:
-                await message.channel.send("No shared context facts.")
+                await send_harness(self, message.channel, "No shared context facts.")
                 return
             lines = [title]
             lines.extend(
@@ -7203,7 +7205,7 @@ class DameCurieBot(commands.Bot):
             await send_command_response(
                 self, message.channel, "\n".join(lines),
                 allowed_mentions=discord.AllowedMentions.none(),
-                code_block=True, unmeasured=False,
+                unmeasured=False,
             )
 
         if not arg:
@@ -7226,7 +7228,7 @@ class DameCurieBot(commands.Bot):
         if arg.lower().startswith("forget "):
             context_id = arg.split(maxsplit=1)[1].strip()
             ok = await self.memory.remove_shared_context(context_id)
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 "Context fact removed." if ok else "Context fact not found."
             )
             return
@@ -7235,7 +7237,7 @@ class DameCurieBot(commands.Bot):
             ok = await self.memory.update_shared_context(
                 context_id, {"visibility": "private"}
             )
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 "Context fact marked private." if ok else "Context fact not found."
             )
             return
@@ -7244,7 +7246,7 @@ class DameCurieBot(commands.Bot):
             ok = await self.memory.update_shared_context(
                 context_id, {"scope": "global", "visibility": "shared"}
             )
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 "Context fact promoted globally." if ok else "Context fact not found."
             )
             return
@@ -7259,7 +7261,7 @@ class DameCurieBot(commands.Bot):
                 scope, fact = parts[0], parts[1]
             fact = " ".join(fact.split())[:1000]
             if not fact:
-                await message.channel.send(f"Usage: `{self.command_prefix}context add [scope] <fact>`")
+                await send_harness(self, message.channel, f"Usage: `{self.command_prefix}context add [scope] <fact>`")
                 return
             context_id = await self.memory.add_shared_context(
                 {
@@ -7274,13 +7276,13 @@ class DameCurieBot(commands.Bot):
                     "tags": ["manual"],
                 }
             )
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 f"Context fact saved: {context_id}"
                 if context_id
                 else "Could not save context fact."
             )
             return
-        await message.channel.send(
+        await send_harness(self, message.channel,
             f"Usage: `{self.command_prefix}context`, `{self.command_prefix}context all`, `{self.command_prefix}context add [scope] <fact>`, `{self.command_prefix}context forget <id>`, `{self.command_prefix}context private <id>`, `{self.command_prefix}context global <id>`"
         )
 
@@ -7804,8 +7806,8 @@ class DameCurieBot(commands.Bot):
                     if user is None:
                         user = await self.fetch_user(int(owner_ids[0]))
                     if user is not None:
-                        await user.send(
-                            f"✅ Joined **{guild.name}** - {summary} ({gained})"
+                        await send_harness(
+                            self, user, f"✅ Joined **{guild.name}** - {summary} ({gained})"
                         )
             except Exception as e:
                 logger.debug("auto-onboard owner DM failed: %s", e)
@@ -7907,7 +7909,7 @@ class DameCurieBot(commands.Bot):
         if not getattr(perms, "send_messages", False):
             return
         try:
-            await channel.send(channel_watch.greeting_for(name))
+            await send_harness(self, channel, channel_watch.greeting_for(name))
         except discord.Forbidden:
             logger.debug("no permission to greet new ticket channel #%s", name)
         except Exception as e:
@@ -8069,7 +8071,7 @@ class DameCurieBot(commands.Bot):
                 f"last run: {status['last_run'] or 'never'} events: {status['events_buffered']}\n"
                 f"audit: {status['last_audit_preview'] or '-'}",
                 allowed_mentions=discord.AllowedMentions.none(),
-                code_block=True, unmeasured=False,
+                unmeasured=False,
             )
             return
         if arg == "now":
@@ -8077,7 +8079,7 @@ class DameCurieBot(commands.Bot):
             if not ok and reason != "REM is already running":
                 await send_public_error(self, message.channel)
             else:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"REM done: {(run or {}).get('audit', reason)[:1500]}"
                     if ok
                     else f"REM not started: {reason}"
@@ -8086,12 +8088,12 @@ class DameCurieBot(commands.Bot):
         if arg == "on":
             self.rem_enabled = True
             await self._save_rem_control()
-            await message.channel.send("REM enabled for this process.")
+            await send_harness(self, message.channel, "REM enabled for this process.")
             return
         if arg == "off":
             self.rem_enabled = False
             await self._save_rem_control()
-            await message.channel.send("REM disabled for this process.")
+            await send_harness(self, message.channel, "REM disabled for this process.")
             return
         if arg.startswith("audit"):
             parts = arg.split()
@@ -8101,7 +8103,7 @@ class DameCurieBot(commands.Bot):
                     limit = max(1, min(_safe_int(parts[1], 1), 20))
             runs = (await self.rem_store.load_runs())[-limit:]
             if not runs:
-                await message.channel.send("No REM runs yet.")
+                await send_harness(self, message.channel, "No REM runs yet.")
                 return
             lines = [
                 f"{r.get('ts', '?')} turns={r.get('turns_used', 0)} events={r.get('events', 0)} {str(r.get('audit', ''))[:500]}"
@@ -8110,7 +8112,7 @@ class DameCurieBot(commands.Bot):
             await send_command_response(
                 self, message.channel, "\n".join(lines),
                 allowed_mentions=discord.AllowedMentions.none(),
-                code_block=True, unmeasured=False,
+                unmeasured=False,
             )
             return
         if arg == "fix":
@@ -8121,9 +8123,9 @@ class DameCurieBot(commands.Bot):
             self.rem_max_turns = defaults["max_turns"]
             self.rem_enabled = enabled
             await self._save_rem_control()
-            await message.channel.send("REM defaults restored.")
+            await send_harness(self, message.channel, "REM defaults restored.")
             return
-        await message.channel.send(
+        await send_harness(self, message.channel,
             f"Usage: `{self.command_prefix}rem`, `{self.command_prefix}rem now`, `{self.command_prefix}rem on`, `{self.command_prefix}rem off`, `{self.command_prefix}rem audit [N]`, `{self.command_prefix}rem fix`"
         )
 
@@ -8166,28 +8168,28 @@ class DameCurieBot(commands.Bot):
                 f"blacklists - channels: {', '.join(ab_ch) or '(none)'} servers: {', '.join(ab_sv) or '(none)'}\n"
                 f"thought: {thought}",
                 allowed_mentions=discord.AllowedMentions.none(),
-                code_block=True, unmeasured=False,
+                unmeasured=False,
             )
             return
         if arg == "on":
             await self._update_control(lambda control: control.update(autonomy_enabled=True))
-            await message.channel.send("Autonomy enabled.")
+            await send_harness(self, message.channel, "Autonomy enabled.")
             return
         if arg == "off":
             await self._update_control(lambda control: control.update(autonomy_enabled=False))
-            await message.channel.send("Autonomy disabled.")
+            await send_harness(self, message.channel, "Autonomy disabled.")
             return
         if arg == "tick" or arg == "now":
-            await message.channel.send("Running autonomy tick...")
+            await send_harness(self, message.channel, "Running autonomy tick...")
             tick_result = await self.autonomy_engine.tick()
             if tick_result.get("skipped"):
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "Tick skipped - previous tick still running."
                 )
             elif tick_result.get("error"):
                 await send_public_error(self, message.channel)
             else:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"Tick done: {tick_result.get('actions', 0)} actions in {tick_result.get('duration', 0):.1f}s"
                 )
             return
@@ -8195,7 +8197,7 @@ class DameCurieBot(commands.Bot):
             entries = await self.autonomy_engine.store.load_log()
             recent = entries[-10:] if entries else []
             if not recent:
-                await message.channel.send("No autonomy actions yet.")
+                await send_harness(self, message.channel, "No autonomy actions yet.")
                 return
             lines = [
                 f"{e.get('timestamp', '?')[:19]} [{e.get('action_kind', '?')}] "
@@ -8205,25 +8207,25 @@ class DameCurieBot(commands.Bot):
             await send_command_response(
                 self, message.channel, "\n".join(lines),
                 allowed_mentions=discord.AllowedMentions.none(),
-                code_block=True, unmeasured=False,
+                unmeasured=False,
             )
             return
         if arg.startswith("interval"):
             parts = arg.split()
             if len(parts) < 2:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"Current interval: {self._control.get('autonomy_interval_seconds', 300)}s. Usage: `{self.command_prefix}autonomy interval <seconds>`"
                 )
                 return
             try:
                 new_interval = max(30, int(parts[1]))
             except ValueError:
-                await message.channel.send("Invalid number.")
+                await send_harness(self, message.channel, "Invalid number.")
                 return
             await self._update_control(
                 lambda control: control.update(autonomy_interval_seconds=new_interval)
             )
-            await message.channel.send(f"Autonomy interval set to {new_interval}s.")
+            await send_harness(self, message.channel, f"Autonomy interval set to {new_interval}s.")
             return
 
         # Autonomy channel/server blacklists (separate from main bot blocked_channels)
@@ -8233,7 +8235,7 @@ class DameCurieBot(commands.Bot):
             if len(parts) == 1:
                 ab_ch = self._control.get("autonomy_blocked_channels", []) or []
                 ab_sv = self._control.get("autonomy_blocked_servers", []) or []
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     "Autonomy blacklists:\n"
                     f"channels: {', '.join(ab_ch) or '(none)'}\n"
                     f"servers: {', '.join(ab_sv) or '(none)'}\n"
@@ -8242,7 +8244,7 @@ class DameCurieBot(commands.Bot):
                 )
                 return
             if len(parts) < 3:
-                await message.channel.send(
+                await send_harness(self, message.channel,
                     f"Usage: `{self.command_prefix}autonomy blacklist channel <id>` / `server <id>` ; unblacklist to remove"
                 )
                 return
@@ -8259,14 +8261,14 @@ class DameCurieBot(commands.Bot):
                 control[key] = [*blocked, target] if sub == "blacklist" else blocked
 
             await self._update_control(change)
-            await message.channel.send(
+            await send_harness(self, message.channel,
                 f"Added {target} to autonomy {key}."
                 if sub == "blacklist"
                 else f"Removed {target} from autonomy {key}."
             )
             return
 
-        await message.channel.send(
+        await send_harness(self, message.channel,
             f"Usage: `{self.command_prefix}autonomy`, `{self.command_prefix}autonomy on`, `{self.command_prefix}autonomy off`, `{self.command_prefix}autonomy tick`, "
             f"`{self.command_prefix}autonomy log`, `{self.command_prefix}autonomy interval <seconds>`, "
             "`blacklist`/`unblacklist channel|server <id>`"
@@ -11446,8 +11448,8 @@ class DameCurieBot(commands.Bot):
             "drop a message and i'll see it when i wake up."
         )
         with contextlib.suppress(Exception), notice_send():
-            await message.channel.send(
-                body,
+            await send_harness(
+                self, message.channel, body,
                 reference=message if hasattr(message, "id") else None,
             )
         logger.info(
@@ -11541,7 +11543,8 @@ class DameCurieBot(commands.Bot):
                 f"the foreground turn deadline of {turn.deadline_seconds} seconds expired",
                 None,
                 media=turn.request_media,
-                send=lambda: message.channel.send(
+                send=lambda: send_harness(
+                    self, message.channel,
                     "This response exceeded the foreground turn deadline. No further model requests were made.",
                     allowed_mentions=discord.AllowedMentions.none(),
                 ),
@@ -12051,8 +12054,8 @@ class DameCurieBot(commands.Bot):
             public_text = str(e)
             if await DameCurieBot._report_turn_failure(
                 self, message, "the prompt did not fit the prompt budget", e,
-                lambda: message.channel.send(
-                    public_text, allowed_mentions=discord.AllowedMentions.none()
+                lambda: send_harness(
+                    self, message.channel, public_text, allowed_mentions=discord.AllowedMentions.none()
                 ),
                 media=active_media,
             ):
@@ -12785,8 +12788,8 @@ class DameCurieBot(commands.Bot):
                 try:
                     await DameCurieBot._report_turn_failure(
                         self, message, loop_end_what, loop_end_error,
-                        lambda: message.channel.send(
-                            f"Stopped: {loop_end}.",
+                        lambda: send_harness(
+                            self, message.channel, f"Stopped: {loop_end}.",
                             allowed_mentions=discord.AllowedMentions.none(),
                         ),
                         media=active_media,
@@ -12847,8 +12850,8 @@ class DameCurieBot(commands.Bot):
                 cause = "my final response was empty"
                 logger.warning("Turn ended with no reply in channel %s: %s", channel_id, cause)
                 def send_no_reply():
-                    return message.channel.send(
-                        f"No reply: {cause}.",
+                    return send_harness(
+                        self, message.channel, f"No reply: {cause}.",
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
 
@@ -13020,8 +13023,8 @@ class DameCurieBot(commands.Bot):
             public_text = f"{e}. No additional provider attempt will be made."
             if await DameCurieBot._report_turn_failure(
                 self, message, "the foreground turn budget ran out", e,
-                lambda: message.channel.send(
-                    public_text,
+                lambda: send_harness(
+                    self, message.channel, public_text,
                     allowed_mentions=discord.AllowedMentions.none(),
                 ),
                 media=active_media,
@@ -13032,8 +13035,8 @@ class DameCurieBot(commands.Bot):
             public_text = str(e)
             if await DameCurieBot._report_turn_failure(
                 self, message, "the prompt did not fit the prompt budget", e,
-                lambda: message.channel.send(
-                    public_text, allowed_mentions=discord.AllowedMentions.none()
+                lambda: send_harness(
+                    self, message.channel, public_text, allowed_mentions=discord.AllowedMentions.none()
                 ),
                 media=active_media,
             ):

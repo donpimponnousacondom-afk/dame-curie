@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 import discord
 
+from response_observability import send_harness
 from tools import Tool
 from .checkers_game import CheckersGame
 
@@ -96,12 +97,16 @@ class CheckersStartTool(Tool):
         )
         png_bytes = game.render_board_png()
         file = discord.File(io.BytesIO(png_bytes), filename="checkers_board.png")
-        await message.channel.send(
-            f"🔴 **Checkers match started!** {game.red_player} (Red) vs "
-            f"{game.black_player} (Black).\n"
-            f"{opening + ' ' if opening else ''}"
-            f"It is {game.turn.capitalize()}'s turn. Use "
-            "`checkers_move(move='c3-d4')` or notation like `c3-d4`.",
+        # Root, 18 December 2026: game status is harness text, so it goes in a code block.
+        await send_harness(
+            self.bot, message.channel,
+            (
+                f"🔴 Checkers match started! {game.red_player} (Red) vs "
+                f"{game.black_player} (Black).\n"
+                f"{opening + ' ' if opening else ''}"
+                f"It is {game.turn.capitalize()}'s turn. Use "
+                "checkers_move(move='c3-d4') or notation like c3-d4."
+            ),
             file=file,
         )
         set_game(channel_id, game)
@@ -166,12 +171,12 @@ class CheckersMoveTool(Tool):
 
         png_bytes = game.render_board_png()
         file = discord.File(io.BytesIO(png_bytes), filename="checkers_board.png")
-        status_text = f"**Checkers**: {msg}{ai_msg}"
+        status_text = f"Checkers: {msg}{ai_msg}"
         if game.winner:
-            status_text += f"\n🏆 **{game.winner.capitalize()} wins the match!**"
+            status_text += f"\n🏆 {game.winner.capitalize()} wins the match!"
             remove_game(channel_id)
 
-        await message.channel.send(status_text, file=file)
+        await send_harness(self.bot, message.channel, status_text, file=file)
         return f"Move executed. {msg}{ai_msg}"
 
 
@@ -198,12 +203,15 @@ class CheckersStateTool(Tool):
 
         png_bytes = game.render_board_png()
         file = discord.File(io.BytesIO(png_bytes), filename="checkers_board.png")
-        await message.channel.send(
-            f"**Checkers Game State**:\n"
-            f"• Red: {game.red_player}\n"
-            f"• Black: {game.black_player}\n"
-            f"• Active Turn: **{game.turn.capitalize()}**\n"
-            f"• Moves Played: {len(game.history)}",
+        await send_harness(
+            self.bot, message.channel,
+            (
+                f"Checkers Game State:\n"
+                f"• Red: {game.red_player}\n"
+                f"• Black: {game.black_player}\n"
+                f"• Active Turn: {game.turn.capitalize()}\n"
+                f"• Moves Played: {len(game.history)}"
+            ),
             file=file,
         )
         return f"Checkers active: {game.turn.capitalize()}'s turn."
@@ -239,5 +247,5 @@ class CheckersResignTool(Tool):
             return "Error: only the player who started this match can resign."
         user_name = getattr(message.author, "display_name", "Player")
         remove_game(channel_id)
-        await message.channel.send(f"🏳️ {user_name} has resigned the Checkers match. Game over.")
+        await send_harness(self.bot, message.channel, f"🏳️ {user_name} has resigned the Checkers match. Game over.")
         return f"{user_name} resigned the game."

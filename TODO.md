@@ -45,7 +45,7 @@ Root, 16 December 2026: remove it. The containers, the image, the model volume a
 - [ ] Tool-call batching, remaining part: the Codex and Claude Code partition (read-only calls in parallel, mutating calls serial in order). Today every call in a batch starts at once, but `shell` takes one bot-wide class lock, so batched shells run serially and one long shell blocks shells in every channel.
 - [ ] Recall can duplicate rows that are already in the current-channel transcript.
 - [ ] The automatic web search runs on the smoke-task preamble text and stores junk web results.
-- [ ] Word triggers that remain: 9 places act on words in her output and 13 on words in user input (inventory of 1 November 2026). Root decides each one. The list is in the known open items of [docs/STATUS.md](docs/STATUS.md).
+- [ ] Word triggers that remain: 8 places act on words in her output and 13 on words in user input (inventory of 1 November 2026; #75 removed the sticker word match). Root decides each one. The list is in the known open items of [docs/STATUS.md](docs/STATUS.md).
 
 ## Held by root, not tasks
 

@@ -20,7 +20,7 @@ from operator_commands import (
     is_private_error_report,
 )
 from plugin_manager import PluginReloadFailure
-from response_observability import FOOTER_MARKER
+from response_observability import FOOTER_MARKER, HARNESS_OPEN, harness_block
 
 
 class Channel:
@@ -97,7 +97,7 @@ def test_guild_administrator_is_not_implicitly_bot_admin(operator_case, command)
     message.content = command
     store.record("private", "never disclose")
     asyncio.run(DameCurieBot._handle_command(bot, message))
-    assert [item["content"] for item in message.channel.sent] == ["not authorized"]
+    assert [item["content"] for item in message.channel.sent] == [harness_block("not authorized")]
     assert not dm.sent and not message.channel.history_calls
     message.author.create_dm.assert_not_awaited()
 
@@ -108,12 +108,11 @@ def test_bare_error_keeps_roots_requested_usage_text_private(operator_case):
     asyncio.run(DameCurieBot._handle_command(bot, message))
     assert not message.channel.sent
     text = dm.sent[0]["content"]
-    assert text == (
+    assert text == harness_block(
         "You need to use !error 0 to 9 to recover the last error; "
         "root made this call because is lazy and one extra number doesn't hurt as much "
-        "as losing time and asking the agent again what was the syntax he made up in a rush\n"
-        + PRIVATE_ERROR_REPORT_MARKER
-    )
+        "as losing time and asking the agent again what was the syntax he made up in a rush"
+    ) + "\n" + PRIVATE_ERROR_REPORT_MARKER
     assert store.get(0) is None
 
 
@@ -144,7 +143,7 @@ def test_large_reports_are_complete_utf8_attachments_in_bounded_parts(operator_c
         assert len(item["file_bytes"].decode("utf-8")) <= 1_000_000
         assert item["filename"].endswith(".txt")
         assert item["file"].fp.closed
-        assert item["content"].startswith("```\n")
+        assert item["content"].startswith(HARNESS_OPEN)
         assert item["content"].count("```") == 2
         assert PRIVATE_ERROR_REPORT_MARKER in item["content"]
         assert FOOTER_MARKER not in item["content"]
@@ -348,7 +347,7 @@ def test_guide_projects_only_structured_failures_not_arbitrary_text(operator_cas
     result = ToolFailure(text, None) if structured else text
     bot.tools["guide"] = SimpleNamespace(execute=AsyncMock(return_value=result))
     asyncio.run(DameCurieBot._handle_command(bot, message))
-    assert message.channel.sent[0]["content"] == (PUBLIC_ERROR_TEXT if structured else text)
+    assert message.channel.sent[0]["content"] == (PUBLIC_ERROR_TEXT if structured else harness_block(text))
     assert str(result) == text
 
 
@@ -374,7 +373,7 @@ def test_help_is_bounded_and_lists_operator_commands(operator_case):
     message.content = "?job"
     bot.bg_jobs = SimpleNamespace(get=lambda _job_id: None)
     asyncio.run(DameCurieBot._handle_command(bot, message))
-    assert message.channel.sent[0]["content"] == "usage: `?job <id>` or `?job cancel <id>`"
+    assert message.channel.sent[0]["content"] == harness_block("usage: `?job <id>` or `?job cancel <id>`")
 
 
 def test_job_status_does_not_echo_stored_failure_progress(operator_case):
@@ -389,6 +388,21 @@ def test_job_status_does_not_echo_stored_failure_progress(operator_case):
     assert "PRIVATE JOB PROGRESS" not in message.channel.sent[0]["content"]
 
 
+def test_job_status_keeps_the_thread_link_clickable_outside_the_block(operator_case):
+    bot, message, dm, store = operator_case
+    message.content = "!job synthetic-job"
+    job = SimpleNamespace(
+        id="synthetic-job", status="done", goal="safe goal", requested_route="main",
+        guild_id="31", user_id="7", thread_id="555", thread_error="",
+    )
+    bot.bg_jobs = SimpleNamespace(get=lambda job_id: job)
+    asyncio.run(DameCurieBot._handle_command(bot, message))
+    assert [item["content"] for item in message.channel.sent] == [
+        harness_block("`synthetic-job` [done] safe goal (main)\nprogress thread:")
+        + "\nhttps://discord.com/channels/31/555"
+    ]
+
+
 @pytest.mark.parametrize("error_replies", [False, True])
 def test_rem_runtime_failure_is_generic_but_already_running_remains_validation(operator_case, error_replies):
     bot, message, dm, store = operator_case
@@ -399,7 +413,7 @@ def test_rem_runtime_failure_is_generic_but_already_running_remains_validation(o
     message.channel.sent.clear()
     bot._run_rem_once_guarded.return_value = (False, "REM is already running", None)
     asyncio.run(DameCurieBot._handle_rem_command(bot, message, "now"))
-    assert [item["content"] for item in message.channel.sent] == ["REM not started: REM is already running"]
+    assert [item["content"] for item in message.channel.sent] == [harness_block("REM not started: REM is already running")]
 
 
 def test_vc_real_failures_use_generic_public_projection(operator_case, monkeypatch):

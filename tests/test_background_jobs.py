@@ -27,6 +27,7 @@ from turn_budget import (
     set_foreground_turn,
 )
 import jobs as jobs_module
+from response_observability import HARNESS_OPEN, harness_block
 from jobs import (
     JOB_COMPACT_PROMPT,
     JOB_SUMMARY_HEADER,
@@ -58,7 +59,7 @@ class FakeThread:
 
     async def send(self, text):
         self.sent.append(text)
-        if self.native_result_owner is not None and text.startswith("step "):
+        if self.native_result_owner is not None and text.startswith(HARNESS_OPEN + "step "):
             self.foreign_overwrites += 1
             self.native_result_owner._last_native_followup_messages = [
                 {"role": "assistant", "content": "FOREIGN_ROUND"},
@@ -501,7 +502,10 @@ def test_runner_delivers_final_reply_with_mention(
     if discover:
         assert "FOREIGN_" not in json.dumps(bot.generated_messages)
         assert [tool["function"]["name"] for tool in bot.generated_with["tools"]] == ["more_tools", "extra_tool"]
-    assert any("<@111>" in text and job.id in text for text in channel.sent)
+    delivery = next(text for text in channel.sent if text.startswith("<@111>\n"))
+    header, _, answer = delivery.partition("\n```\n")
+    assert header.startswith(f"<@111>\n{HARNESS_OPEN}job {job.id} done (")
+    assert answer and not answer.startswith("```")
     assert any("http://example.local/site" in text for text in channel.sent)
     if long_steps:
         # Older steps are replaced by a model-written summary; the newest four
@@ -516,7 +520,7 @@ def test_runner_delivers_final_reply_with_mention(
         final = bot.generated_messages
         assert final[2]["content"].startswith(JOB_SUMMARY_HEADER)
         assert final[2]["role"] == "assistant"
-        assert any(f"summary {compactions} of the older steps" == text for text in channel.thread.sent)
+        assert harness_block(f"summary {compactions} of the older steps") in channel.thread.sent
         assert f"summary {compactions} of the older steps" in final[2]["content"]
         assert len(final) == 3 + 2 * 4
         assert [m["tool_calls"][0]["id"] for m in final[3::2]] == [m["tool_call_id"] for m in final[4::2]]
@@ -681,7 +685,7 @@ def test_runner_puts_progress_thread_in_parent_channel_for_thread_origin(tmp_pat
     assert [entry["name"] for entry in parent.created_threads] == ["build: a portfolio site"]
     assert job.thread_id == "thread-1"
     assert job.thread_error == ""
-    assert parent.thread.sent[0].startswith(f"Job `{job.id}` running")
+    assert parent.thread.sent[0].startswith(f"<@111>\n{HARNESS_OPEN}Job {job.id} running")
     assert not any("no progress thread" in text for text in channel.sent)
 
 

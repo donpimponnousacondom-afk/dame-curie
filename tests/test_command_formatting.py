@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from bot import DameCurieBot
-from response_observability import FOOTER_MARKER
+from response_observability import FOOTER_MARKER, HARNESS_OPEN
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ def test_dense_reports_emit_balanced_bounded_code_blocks(command_report, footer_
     assert len(calls) > 1 if handler != "_handle_vc_command" else len(calls) == 1
     for call in calls:
         content = call.args[0]
-        assert content.startswith("```\n") and content.endswith("\n```")
+        assert content.startswith(HARNESS_OPEN) and content.endswith("\n```")
         assert content.count("```") == 2 and len(content) <= 2000
         assert FOOTER_MARKER not in content and "**" not in content
         assert not call.kwargs["allowed_mentions"].everyone
@@ -63,17 +63,18 @@ def test_dense_reports_emit_balanced_bounded_code_blocks(command_report, footer_
     ("_handle_rem_command", "audit", "No REM runs yet."),
     ("_handle_autonomy_command", "log", "No autonomy actions yet."),
 ])
-def test_short_command_responses_stay_plain(command_report, handler, args, expected):
+def test_short_command_responses_are_harness_code_blocks(command_report, handler, args, expected):
     bot, message = command_report
     bot.memory.get_relevant_shared_context.return_value = []
     bot.rem_store.load_runs.return_value = []
     bot.autonomy_engine.store.load_log.return_value = []
     asyncio.run(getattr(DameCurieBot, handler)(bot, message, args))
-    message.channel.send.assert_awaited_once_with(expected)
+    message.channel.send.assert_awaited_once_with(f"{HARNESS_OPEN}{expected}\n```")
 
 
-def test_link_and_command_help_keeps_inline_markdown(command_report):
+def test_command_help_is_one_harness_code_block(command_report):
     bot, message = command_report
     asyncio.run(DameCurieBot._handle_vc_command(bot, message, "help"))
     content = message.channel.send.await_args.args[0]
-    assert "`!vc join`" in content and "```" not in content
+    assert content.startswith(HARNESS_OPEN) and content.endswith("\n```")
+    assert "`!vc join`" in content and content.count("```") == 2

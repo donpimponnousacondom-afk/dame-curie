@@ -50,7 +50,7 @@ from error_reporting import (
 from job_routing import JobProvider
 from tools import Tool
 from turn_budget import TOOL_GROUPS_CONTEXT, TurnBudgetExceeded, current_foreground_turn
-from response_observability import TURN_INPUT, prepare_delivery, record_delivery
+from response_observability import TURN_INPUT, harness_block, prepare_delivery, record_delivery
 from utils import _spawn_background
 
 if TYPE_CHECKING:
@@ -543,19 +543,23 @@ class BackgroundJobManager:
     def get(self, job_id: str) -> BackgroundJob | None:
         return self._jobs.get(str(job_id or "").strip().lower())
 
-    def list_text(self, limit: int = 10, *, guild_id: Any = None) -> str:
+    def list_text(self, limit: int = 10, *, guild_id: Any = None) -> tuple[str, list[str]]:
+        """Return the job lines and the requester IDs, in order of first appearance.
+
+        The caller puts the requester mentions after the harness block, so they stay clickable.
+        """
         if not self._jobs:
-            return "no background jobs yet."
+            return "no background jobs yet.", []
         gid = str(guild_id or "").strip()
         jobs = [j for j in self._jobs.values() if not gid or j.guild_id == gid]
         if not jobs:
-            return "no background jobs in this server yet."
+            return "no background jobs in this server yet.", []
         ordered = sorted(jobs, key=lambda j: j.created_at, reverse=True)[: max(1, limit)]
         lines = []
         for job in ordered:
             age = time.strftime("%H:%M", time.localtime(job.created_at)) if job.created_at else "??:??"
-            lines.append(f"`{job.id}` [{job.status}] <@{job.user_id}> {_short(job.goal, 60)} ({age}; {job.requested_route})")
-        return "\n".join(lines)
+            lines.append(f"{job.id} [{job.status}] user {job.user_id} {_short(job.goal, 60)} ({age}; {job.requested_route})")
+        return "\n".join(lines), list(dict.fromkeys(str(job.user_id) for job in ordered))
 
     def cleanup_runtime(self, job_id: str) -> None:
         jid = str(job_id)
@@ -712,16 +716,34 @@ def _call_name(call: Any) -> str:
     return ""
 
 
-async def _post_thread(thread, text: str, *, context: dict[str, str] | None = None) -> bool:
-    """Post one progress line and report whether it actually landed."""
+async def _post_thread(
+    thread, text: str, *, context: dict[str, str] | None = None, mention: str = "", reply: str = ""
+) -> bool:
+    """Post one job message and report whether all of it landed.
+
+    Root, 18 December 2026: harness text goes in code blocks. PUBLIC_ERROR_TEXT stays plain.
+    The mention goes before the block, because a mention in a code block does not ping.
+    Her reply goes after the block as plain text.
+    """
     if thread is None or not text:
         return False
+    if text == PUBLIC_ERROR_TEXT:
+        messages = [text]
+    else:
+        _, messages = prepare_delivery(None, str(text), None, code_block=True)
+    if mention:
+        messages[0] = f"{mention}\n{messages[0]}"
+    if reply and len(messages[-1]) + 1 + len(reply) <= 2000:
+        messages[-1] += f"\n{reply}"
+    elif reply:
+        messages.append(reply)
     try:
-        await thread.send(str(text)[:1900])
+        for content in messages:
+            await thread.send(content)
     except Exception as exc:
         capture_incident(
             "jobs", "Background job message delivery failed", exception=exc,
-            details="Unsent job message:\n" + text + "\n" + str(getattr(exc, "text", "") or ""), context=context,
+            details="Unsent job message:\n" + "\n".join(messages) + "\n" + str(getattr(exc, "text", "") or ""), context=context,
         )
         logger.debug("background job thread post failed: %s", type(exc).__name__)
         return False
@@ -896,11 +918,12 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         manager.mark(job.id, thread_id=str(getattr(thread, "id", "") or ""))
         if not await _post_thread(
             thread,
-            f"Job `{job.id}` running for <@{job.user_id}> - `{_short(job.goal, 120)}`\n"
+            f"Job {job.id} running - {_short(job.goal, 120)}\n"
             f"{job.requested_route}.\n"
             f"Job limits: {timeout}s timeout, {max_iters} steps. "
             "An originating foreground budget, if any, still applies. Progress lands here.",
             context=job_context,
+            mention=f"<@{job.user_id}>",
         ):
             # A thread whose first post failed carries no progress, and it is
             # not retried for this job: stop advertising it as the progress
@@ -918,7 +941,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             if (getattr(bot, "_control", {}) or {}).get("error_replies", True):
                 await _post_thread(
                     channel,
-                    f"job `{job.id}` is running, but there is no progress thread ({thread_err}). "
+                    f"job {job.id} is running, but there is no progress thread ({thread_err}). "
                     "The job continues; its result lands here.",
                     context=job_context,
                 )
@@ -935,6 +958,8 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         pass
 
     final_text = ""
+    # Harness text for the job header. It never goes out as her result.
+    harness_note = ""
     final_metrics = None
     succeeded = False
     terminal_failure = None
@@ -958,7 +983,8 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     break
                 if time.monotonic() > deadline:
                     manager.mark(job.id, progress=f"time budget ({timeout}s) hit at step {step}")
-                    final_text = final_text or "I ran out of time budget - partial work is in the thread."
+                    if not final_text:
+                        harness_note = "I ran out of time budget - partial work is in the thread."
                     break
 
                 try:
@@ -1080,7 +1106,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                 manager.mark(job.id, progress=f"step {step + 1}: {', '.join(safe_names) or 'tools'}")
                 await _post_thread(
                     thread,
-                    f"step {step + 1} `{', '.join(safe_names) or 'tools'}` - {len(calls)} tool call(s), {len(tool_results)} result(s) received",
+                    f"step {step + 1} {', '.join(safe_names) or 'tools'} - {len(calls)} tool call(s), {len(tool_results)} result(s) received",
                     context=job_context,
                 )
                 # An ending-only batch (e.g. the model wrapped up via send_message)
@@ -1177,8 +1203,8 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                         "the newest steps are kept word for word.",
                         context=job_context,
                     )
-                    for start_at in range(0, len(summary), 1900):
-                        if not await _post_thread(thread, summary[start_at:start_at + 1900], context=job_context):
+                    for start_at in range(0, len(summary), 1800):
+                        if not await _post_thread(thread, summary[start_at:start_at + 1800], context=job_context):
                             logger.error(
                                 "background job %s: summary posting stopped at character %d of %d",
                                 job.id, start_at, len(summary),
@@ -1191,7 +1217,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         failure_text = str(TurnBudgetExceeded("deadline"))
     except asyncio.CancelledError:
         manager.mark(job.id, status="cancelled", progress="cancelled on request")
-        await _post_thread(thread, f"Job `{job.id}` cancelled.", context=job_context)
+        await _post_thread(thread, f"Job {job.id} cancelled.", context=job_context)
         raise
     finally:
         TOOL_GROUPS_CONTEXT.reset(tool_groups_token)
@@ -1204,12 +1230,13 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         terminal_failure = RuntimeError(failure_text)
     if terminal_failure is not None or not succeeded:
         await _fail(
-            failure_text or final_text or "the model never returned anything.", terminal_failure,
+            failure_text or final_text or harness_note or "the model never returned anything.", terminal_failure,
             partial=final_text, reply_in_thread=True,
         )
         return
 
-    final_text = str(final_text or "").strip() or "Done - details are in the thread."
+    model_text = str(final_text or "").strip()
+    final_text = model_text or harness_note or "Done - details are in the thread."
     manager.mark(job.id, status="done", result=final_text[:8000], progress="done")
 
     # Deliver: mention the requester in the ORIGIN channel with the data.
@@ -1219,13 +1246,16 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         max_chars = max(500, min(int((getattr(bot, "_control", {}) or {}).get("max_response_chars", 4000) or 4000), 1900 * 4))
     except Exception:
         pass
-    body = final_text[:max_chars]
+    body = model_text[:max_chars]
     thread_ref = ""
     try:
         thread_ref = getattr(thread, "jump_url", None) or getattr(thread, "mention", "") or ""
     except Exception:
         pass
-    delivery = f"<@{job.user_id}> job `{job.id}` done ({job.requested_route}) - {body}"
+    # Root, 18 December 2026: the harness header is a code block and her result is plain text.
+    # The mention and the thread link stay outside the block, so they ping and link.
+    header = f"job {job.id} done ({job.requested_route})" + ("" if body else f". {harness_note or 'Details are in the thread.'}")
+    delivery = f"<@{job.user_id}>\n{harness_block(header)}" + (f"\n{body}" if body else "")
     if thread_ref:
         delivery += f"\n{thread_ref}"
     try:
@@ -1252,4 +1282,5 @@ async def run_background_job(bot: Any, job_id: str) -> None:
             "The job thread" if thread is not None and thread is not channel else "The channel",
         )
         return
-    await _post_thread(thread, f"Finished.\n{body[:1500]}", context=job_context)
+    finished = f"Finished. {harness_note}" if harness_note and not body else "Finished."
+    await _post_thread(thread, finished, context=job_context, reply=body[:1500])
