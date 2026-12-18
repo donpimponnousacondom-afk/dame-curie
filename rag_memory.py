@@ -40,7 +40,7 @@ from context_budget import rank_shared_facts
 from note_recall import MAX_SUBJECT_NOTES, NoteQuery, note_time, rank_room_posts, rank_subject_notes
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
-    SUMMARY_BACKOFF_MINUTES, SUMMARY_INTERVAL_MINUTES,
+    Activity, SUMMARY_BACKOFF_MINUTES, SUMMARY_IDLE_SECONDS, SUMMARY_MAX_WAIT_MINUTES, SUMMARY_SPLIT_MINUTES,
     MAX_NOTE_CHARS, MAX_RECAP_POINTS, MAX_SUMMARY_HOURS, EvidenceError, Note, Post, PriorFact, Recap, Room, SourceAllowed, SummaryError,
     batches, earlier_facts, fact_hold_reason, pending_posts, recap_input, scheduled_batches, verified_summary, verify_sources,
 )
@@ -834,6 +834,8 @@ class RAGMemoryManager:
         self._backfill_lock = asyncio.Lock()
         self._summary_lock = asyncio.Lock()
         self._summary_self_id = ""
+        self._summary_activity: dict[tuple[str, str], Activity] = {}
+        self._summary_active: tuple[str, str, int] | None = None
         self._summary_input_allowed: SourceAllowed | None = None
         self._ltm_summarizer_fn: Callable[..., Awaitable[str]] | None = None
         from prompt_storage import get_prompt_store
@@ -1117,6 +1119,10 @@ class RAGMemoryManager:
         )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_ltm_created ON vectors(kind, created_at) WHERE kind='ltm'"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_room_posts ON vectors(guild_id,channel_id,kind,timestamp,id) "
+            "WHERE kind IN ('message','bot_output')"
         )
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_channel ON vectors(channel_id)"
@@ -2066,6 +2072,9 @@ class RAGMemoryManager:
             ),
         )
 
+        if not metadata.get("is_tool") and not metadata.get("tool_name"):
+            self._record_summary_activity(guild_id, channel_id, msg_id)
+
         # Prune old messages for this channel
         count_row = self._db.execute(
             "SELECT COUNT(*) as c FROM vectors WHERE kind IN ('message','bot_output') AND channel_id=?",
@@ -2097,6 +2106,9 @@ class RAGMemoryManager:
             self._db.execute("DELETE FROM summary_last_batch WHERE channel_id=?", (str(channel_id),))
             self._db.execute("DELETE FROM summary_failures WHERE channel_id=?", (str(channel_id),))
             self._db.execute("DELETE FROM summary_failure_notice WHERE channel_id=?", (str(channel_id),))
+        for key in list(self._summary_activity):
+            if key[1] == str(channel_id):
+                del self._summary_activity[key]
 
     # ─── long-term memory ─────────────────────────────────────────
 
@@ -3073,15 +3085,31 @@ class RAGMemoryManager:
         )
         return cursor.rowcount > 0
 
+    def _record_summary_activity(self, guild: str, channel: str, mid: str) -> None:
+        """Track the first wait and latest edit without changing the durable receipt."""
+        if not guild or not channel or channel.lower().startswith("tg:"):
+            return
+        when = _utcnow().timestamp()
+        changes = self._summary_activity.setdefault((guild, channel), {})
+        first, _ = changes.get(mid, (when, when))
+        changes[mid] = (first, when)
+
     def record_summary_link(self, channel_id: str, message_id: str, parent_id: str) -> None:
         """Link a confirmed chunk to its input even when Discord delivers the gateway event later."""
-        self._db.execute(
+        saved = self._db.execute(
             "INSERT INTO summary_links (message_id,channel_id,parent_id,linked_at) VALUES (?,?,?,?) "
             "ON CONFLICT(message_id) DO NOTHING",
             (message_id, channel_id, parent_id, time.time()),
         )
+        if saved.rowcount:
+            row = self._db.execute(
+                "SELECT guild_id FROM vectors WHERE id=? AND channel_id=? AND kind='bot_output'",
+                (message_id, channel_id),
+            ).fetchone()
+            if row:
+                self._record_summary_activity(row[0], channel_id, message_id)
 
-    def compaction_status(self, guild: str, channel: str) -> str:
+    def compaction_status(self, guild: str, channel: str, *, details: bool = False) -> str:
         """Report committed work for this room even when its recap is outside the current prompt."""
         covered, completed, posts, facts, points, revised, retry, cause, split_at = self._db.execute(
             "SELECT c.n, b.completed, b.posts, b.facts, b.points, b.revised, f.retry_at, n.cause, n.split_at "
@@ -3094,6 +3122,12 @@ class RAGMemoryManager:
             (guild, channel, guild, channel, guild, channel, channel, guild),
         ).fetchone()
         text = f"Compaction here has receipts for {covered} retained posts."
+        if self._summary_active and self._summary_active[:2] == (guild, channel):
+            text += f" Processing {self._summary_active[2]} posts now. That batch has not committed."
+        if details:
+            cutoff = self._summary_cutoff(_utcnow(), hours=24, background=True)
+            pending = pending_posts(self._db, guild, channel, cutoff, self._summary_input_allowed)
+            text += f" In the background window, {len(pending)} eligible posts await a receipt, including any active batch."
         if completed:
             stamp = datetime.fromisoformat(completed).astimezone().isoformat(timespec="seconds")
             text += f" Last committed batch at {stamp} processed {posts} posts, added {facts} global facts and wrote {points} recap points."
@@ -3139,6 +3173,59 @@ class RAGMemoryManager:
             result.append(Recap(mid, when, content, sources))
         return result
 
+    def _summary_cutoff(self, start: datetime, *, hours: int, background: bool) -> str:
+        """Use the same recovery window for scheduled work and the detailed status tool."""
+        cutoff = (start - timedelta(hours=min(hours, MAX_SUMMARY_HOURS))).isoformat()
+        if background:
+            last_full = self._db.execute("SELECT last_full FROM summary_window WHERE id=1").fetchone()[0]
+            cutoff = max((start - timedelta(hours=MAX_SUMMARY_HOURS)).isoformat(), min(last_full, cutoff))
+        return cutoff
+
+    def _summary_due(self, room: Room, cutoff: str, min_posts: int) -> bool:
+        """Count only eligible changes. Keep later arrivals separate while the current batch awaits the provider."""
+        key = room.guild, room.channel
+        changes = self._summary_activity.pop(key, {})
+        if room.retry_at or min_posts == 1:
+            return True
+        pending = pending_posts(self._db, *key, cutoff, self._summary_input_allowed, changes=changes)
+        eligible = {post.id: changes[post.id] for post in pending}
+        if not eligible:
+            return False
+        now = _utcnow().timestamp()
+        if (
+            len(eligible) >= min_posts
+            or now - max(last for _, last in eligible.values()) >= SUMMARY_IDLE_SECONDS
+            or now - min(first for first, _ in eligible.values()) >= SUMMARY_MAX_WAIT_MINUTES * 60
+        ):
+            return True
+        self._summary_activity[key] = eligible
+        return False
+
+    def _summary_rooms(self, cutoff: str, *, background: bool, incremental: bool) -> deque[Room]:
+        """Check changed rooms between full passes. Keep retries even after their last source disappears."""
+        if incremental:
+            keys = self._summary_activity.keys()
+        else:
+            keys = self._db.execute(
+                "SELECT DISTINCT guild_id, channel_id FROM vectors WHERE kind IN ('message','bot_output') "
+                "AND timestamp>? AND guild_id!='' AND channel_id!='' AND channel_id NOT LIKE 'tg:%'",
+                (cutoff,),
+            )
+        rooms = {(guild, channel): Room(guild, channel, None) for guild, channel in keys}
+        # Older failures have no notice. Get their room from the retained transcript.
+        failures = self._db.execute(
+            "SELECT coalesce(n.guild_id, (SELECT guild_id FROM vectors WHERE channel_id=f.channel_id "
+            "AND kind IN ('message','bot_output') AND timestamp>? AND guild_id!='' "
+            "AND channel_id!='' AND channel_id NOT LIKE 'tg:%' LIMIT 1)), "
+            "f.channel_id, f.retry_at, n.inputs, n.split_at FROM summary_failures f "
+            "LEFT JOIN summary_failure_notice n USING(channel_id,retry_at)",
+            (cutoff,),
+        )
+        for guild, channel, retry, inputs, split in failures:
+            if guild and (background or (guild, channel) in rooms):
+                rooms[guild, channel] = Room(guild, channel, retry, inputs, split)
+        return deque(rooms[key] for key in sorted(rooms))
+
     async def summarize_recent_to_ltm(
         self, hours: int = 24, max_facts: int = 20, *, min_posts: int = 1,
         on_error: Callable[[SummaryError], None] | None = None,
@@ -3146,24 +3233,12 @@ class RAGMemoryManager:
         """Take one batch per room in turn. Background failures stop only the affected room."""
         async with self._summary_lock:
             start = _utcnow()
-            cutoff = (start - timedelta(hours=min(hours, MAX_SUMMARY_HOURS))).isoformat()
-            if on_error is not None:
-                last_full = self._db.execute("SELECT last_full FROM summary_window WHERE id=1").fetchone()[0]
-                cutoff = max((start - timedelta(hours=MAX_SUMMARY_HOURS)).isoformat(), min(last_full, cutoff))
-            rooms = self._db.execute(
-                "SELECT DISTINCT v.guild_id, v.channel_id, f.retry_at, n.inputs, n.split_at FROM vectors v "
-                "LEFT JOIN summary_failures f ON v.channel_id=f.channel_id "
-                "LEFT JOIN summary_failure_notice n ON n.channel_id=f.channel_id AND n.retry_at=f.retry_at AND n.guild_id=v.guild_id "
-                "WHERE kind IN ('message','bot_output') AND timestamp>? "
-                "AND v.guild_id!='' AND v.channel_id!='' AND v.channel_id NOT LIKE 'tg:%' "
-                "UNION SELECT n.guild_id, n.channel_id, f.retry_at, n.inputs, n.split_at "
-                "FROM summary_failure_notice n JOIN summary_failures f USING(channel_id,retry_at) "
-                "WHERE ? ORDER BY 1, 2",
-                (cutoff, on_error is not None),
-            ).fetchall()
+            cutoff = self._summary_cutoff(start, hours=hours, background=on_error is not None)
+            work = self._summary_rooms(
+                cutoff, background=on_error is not None, incremental=on_error is not None and min_posts > 1
+            )
             added = 0
             failed = False
-            work = deque(Room(*row) for row in rooms)
             while work:
                 room = work.popleft()
                 guild, channel = room.guild, room.channel
@@ -3173,8 +3248,10 @@ class RAGMemoryManager:
                 batch = []
                 try:
                     if room.remaining is None:
+                        if on_error is not None and not self._summary_due(room, cutoff, min_posts):
+                            continue
                         pending = pending_posts(self._db, guild, channel, cutoff, self._summary_input_allowed)
-                        if not room.retry_at and len(pending) < min_posts:
+                        if on_error is None and not room.retry_at and len(pending) < min_posts:
                             continue
                         room.remaining = scheduled_batches(pending, room) if on_error else batches(pending)
                     item = next(room.remaining, None)
@@ -3193,9 +3270,13 @@ class RAGMemoryManager:
                         < (first.timestamp, len(first.id), first.id)
                     ]
                     targets = earlier_facts(self._db, guild, channel, batch, self._summary_input_allowed)
-                    response = await self._ltm_summarizer_fn(
-                        recap_input(transcript, earlier, targets), max_facts=max_facts
-                    )
+                    self._summary_active = guild, channel, len(batch)
+                    try:
+                        response = await self._ltm_summarizer_fn(
+                            recap_input(transcript, earlier, targets), max_facts=max_facts
+                        )
+                    finally:
+                        self._summary_active = None
                     notes, recap = verified_summary(response, batch, max_facts, earlier, targets)
                     saved = self._commit_summary(guild, channel, batch, notes, recap, earlier, targets)
                     for mid, content in saved:
@@ -3218,8 +3299,8 @@ class RAGMemoryManager:
                     earlier_versions = room.rejected_versions().difference(rejected.items())
                     inputs = json.dumps({"batch": rejected, "previous": sorted(earlier_versions)})
                     split_at = (len(batch) + 1) // 2 if isinstance(exc, EvidenceError) else 0
-                    # A smaller batch gets the next check. Avoid repeating an identical failed request every tick.
-                    delay = SUMMARY_INTERVAL_MINUTES if 0 < split_at < len(batch) else SUMMARY_BACKOFF_MINUTES
+                    # Preserve the retry delays independently of the faster room checks.
+                    delay = SUMMARY_SPLIT_MINUTES if 0 < split_at < len(batch) else SUMMARY_BACKOFF_MINUTES
                     retry = (_utcnow() + timedelta(minutes=delay)).isoformat()
                     with self._db:
                         self._db.execute("BEGIN IMMEDIATE")

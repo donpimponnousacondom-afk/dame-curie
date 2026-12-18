@@ -65,7 +65,9 @@ A global note is separate from the room recap, the profile and Discord history. 
 
 ### Conversation summaries
 
-The first pass starts five minutes after startup. Its initial window covers the 24 hours before database startup. Later passes use the last full checkpoint to cover a restart. Automatic catch-up stops at 168 hours. A channel with at least 40 pending posts qualifies every ten minutes. The first pass after 04:00 local time also takes smaller groups. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.
+The first full pass starts 90 seconds after startup. Its initial window covers the 24 hours before database startup. Later passes use the last full checkpoint to cover a restart. Automatic catch-up stops at 168 hours. The first pass after 04:00 local time also takes all pending groups. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.
+
+Between full passes, the scheduler checks changed rooms and retries about every 30 seconds. It checks new posts, edits and late reply links against the receipts and current visibility. A room qualifies after 90 seconds without an eligible change, 40 pending posts or ten minutes of waiting. The scheduler then reads the pending conversation for that room. Provider waits can delay the next check. The context report distinguishes an active batch from a completed one. The status tool also counts eligible posts that await a receipt. Its count includes active work.
 
 Each channel has separate batches. Root kept all existing server sources, including restricted channels, private threads and voice transcripts. DMs, blacklisted sources, recorded smoke turns and tool records do not supply input. Discord authorship identifies bot posts. A phrase in the message cannot change that identity.
 
@@ -73,7 +75,7 @@ A bot reply needs a chain back to a human message in this channel. The extractor
 
 The scheduler takes one batch per room in turn. Each batch contains up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. A note must cite numbered lines and quote at least six characters from one cited post. A fact needs a quote from another speaker, who can be another bot. If the fact cites a reply from Dame Curie, the entry stays in the archive as a revision. The context report gives the count. Older notes citing only her replies keep their text and show their origin. The check confirms the citation. It cannot prove the interpretation.
 
-A failure stops that room and reports its cause. Automatic processing waits one hour before it retries that room. Other rooms continue. An explicit command stops at the failure. Failed input stays pending while its source messages remain available in the window.
+A failure stops that room and reports its cause. Automatic processing waits ten minutes before it retries a rejected citation in smaller groups. Other failures wait one hour. Other rooms continue. An explicit command stops at the failure. Failed input stays pending while its source messages remain available in the window.
 
 The notes keep the existing global visibility. Metadata records the channel, server, source post IDs, speaker IDs and time of the last cited post. The extractor checks the quote in memory. An explicit edit to a note removes the old attribution.
 
@@ -87,7 +89,7 @@ The next batch includes up to eight earlier points for that channel. Only number
 
 The database keeps the latest eight points per channel. A correction inherits the source links of the point it replaces. When a source leaves stored channel memory or its text changes, the linked recap point expires. A cleared channel loses its recap. The reader rechecks the source blacklist. The separate global facts can outlive the transcript.
 
-When history and long-term recall are active, a server prompt can include the recap without a query match. A zero fact limit also disables the recap. It skips points whose cited posts are all visible in full. The newest complete entries get up to 1,400 characters and at most one third of the existing long-term budget. The prompt shows them oldest first inside the channel transcript. Under pressure the recap goes before the recent chat.
+When history and long-term recall are active, a server prompt can include the recap without a query match. A zero fact limit also disables the recap. It skips points whose cited posts are all visible in full. The newest complete entries get up to 1,400 characters and at most one third of the existing long-term budget. The prompt shows them oldest first inside the channel transcript. The fitter checks source coverage again when a tool group expands. All recent chat wins when it fits. If chat already overflowed, the recap can use one more block of older posts. The ten newest posts never yield space to a recap.
 
 Recaps start with new batches. Posts that already have a receipt do not get a second extraction on upgrade. A rollback to #81 leaves the recap table, triggers and source links in place. Posts processed on that version also keep their receipts after the next upgrade.
 

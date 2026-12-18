@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -146,8 +147,9 @@ def test_ltm_summary_overrides_shared_main_policy(monkeypatch, shared_bot, night
     assert bot.ai_provider.disable_reasoning is False
 
 
+@pytest.mark.parametrize("idle", [False, True])
 def test_summary_payload_at_the_http_boundary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_bot: DameCurieBot, idle: bool
 ) -> None:
     """The real summary bridge keeps messages and the configured main model options only."""
     from providers import OpenAICompatibleProvider
@@ -173,11 +175,17 @@ def test_summary_payload_at_the_http_boundary(
     monkeypatch.setattr(bot_mod, "InboxStore", Mock())
     bot._setup_memory()
     bot.memory._summary_self_id = "99"
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
     asyncio.run(bot.memory.add_to_channel_memory("10", {
         "message_id": "11", "guild_id": "20", "author_id": "30",
         "content": "The lake is beautiful today.",
     }))
-    assert asyncio.run(bot.memory.summarize_recent_to_ltm()) == 0
+    if idle:
+        now += timedelta(seconds=90)
+        assert asyncio.run(bot.memory.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail)) == 0
+    else:
+        assert asyncio.run(bot.memory.summarize_recent_to_ltm()) == 0
     payload, = session.payloads
     system, transcript = payload["messages"]
     assert system["role"] == "system" and "quote" in system["content"]
@@ -206,9 +214,11 @@ def test_background_summary_error_reaches_the_channel(
         "message_id":"11", "guild_id":"20", "author_id":"30","content":"I like lanterns.",
     }))
     bot.memory._ltm_summarizer_fn = AsyncMock(return_value="this is not JSON")
-    monkeypatch.setattr(bot_mod.asyncio, "sleep", AsyncMock(side_effect=[None, asyncio.CancelledError]))
+    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(bot._conversation_summary_loop())
+    assert [entry.args[0] for entry in sleep.await_args_list] == [90, 30]
     _, notice = bot._failure_notices.pending("10")
     assert notice and "JSONDecodeError" in notice and "Expecting value" in notice
     assert "JSONDecodeError" in caplog.text

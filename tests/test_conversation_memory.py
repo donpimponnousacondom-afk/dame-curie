@@ -462,6 +462,192 @@ def test_bad_room_cannot_starve_other_rooms_or_retry_every_tick(
     manager._db.close()
 
 
+def test_idle_checks_only_read_changed_posts_until_each_room_qualifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second room cannot postpone the first. Empty checks leave the full checkpoint and history alone."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+    callback = AsyncMock(return_value=EMPTY)
+    manager._ltm_summarizer_fn = callback
+    asyncio.run(populate(manager))
+    asyncio.run(populate(manager, "11", 201))
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=pytest.fail))
+    callback.reset_mock()
+    allowed = Mock(return_value=True)
+    manager._summary_input_allowed = allowed
+    first = now
+    asyncio.run(populate(manager, start=301))
+    now += timedelta(seconds=60)
+    asyncio.run(populate(manager, "11", 401))
+    now += timedelta(seconds=29)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_not_awaited()
+    assert {call.args[3] for call in allowed.call_args_list} == {
+        "301", "302", "303", "401", "402", "403"
+    }
+    now += timedelta(seconds=1)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_awaited_once()
+    assert '"301"' in callback.await_args.args[0]
+    now += timedelta(seconds=60)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    assert callback.await_count == 2 and '"401"' in callback.await_args.args[0]
+    allowed.reset_mock()
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    allowed.assert_not_called()
+    checkpoint = manager._db.execute("SELECT last_full FROM summary_window").fetchone()
+    assert checkpoint[0] == first.isoformat()
+    manager._db.close()
+
+
+def test_wait_for_one_room_counts_towards_silence_in_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recheck the clock after a slow provider call in another room."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+
+    async def delayed(transcript: str, max_facts: int) -> str:
+        """Simulate a provider wait during which the next room becomes eligible."""
+        nonlocal now
+        now += timedelta(seconds=45)
+        return EMPTY
+
+    manager._ltm_summarizer_fn = delayed
+    asyncio.run(populate(manager))
+    now += timedelta(seconds=45)
+    asyncio.run(populate(manager, "11", 201))
+    now += timedelta(seconds=45)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    assert "3 retained posts" in manager.compaction_status("20", "11")
+    manager._db.close()
+
+
+@pytest.mark.parametrize(("count", "spacing"), [(40, 1), (11, 60)])
+def test_continuous_traffic_qualifies_by_count_or_oldest_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int, spacing: int
+) -> None:
+    """Fresh arrivals cannot keep a busy room waiting past ten minutes or forty eligible posts."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+    callback = AsyncMock(return_value=EMPTY)
+    manager._ltm_summarizer_fn = callback
+    post = {"guild_id": "20", "author_id": "31", "content": "The lake is calm."}
+    for i in range(count):
+        asyncio.run(
+            manager.add_to_channel_memory("10", {**post, "message_id": str(101 + i)})
+        )
+        asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+        assert callback.await_count == int(i == count - 1)
+        now += timedelta(seconds=spacing)
+    assert callback.await_args.args[0].count('"message_id":') == count
+    manager._db.close()
+
+
+def test_ineligible_events_neither_wake_a_room_nor_reset_its_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Discard excluded activity before applying the count and silence thresholds."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+    manager._ltm_summarizer_fn = callback = AsyncMock(return_value=EMPTY)
+    allowed = Mock(side_effect=lambda guild, room, author, mid: room != "11" and mid != "201")
+    manager._summary_input_allowed = allowed
+    asyncio.run(populate(manager))
+    now += timedelta(seconds=75)
+    asyncio.run(populate(manager, "11", 301))
+    bot = {"author_is_bot": True}
+    for mid, update in enumerate(
+        ({}, bot, {**bot, "reply_to_message_id": "201"}, {"is_tool": True}, {"guild_id": ""}),
+        201,
+    ):
+        asyncio.run(
+            manager.add_to_channel_memory(
+                "10",
+                {"guild_id": "20", "message_id": str(mid), "content": "Excluded", **update},
+            )
+        )
+    now += timedelta(seconds=15)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_awaited_once()
+    assert "Excluded" not in callback.await_args.args[0]
+    now += timedelta(seconds=90)
+    allowed.reset_mock()
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    allowed.assert_not_called()
+    callback.assert_awaited_once()
+    manager._db.close()
+
+
+def test_late_reply_link_wakes_a_bot_chain_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confirmed link can arrive after an unlinked delivery left the activity list."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+    manager._ltm_summarizer_fn = callback = AsyncMock(return_value=EMPTY)
+    asyncio.run(populate(manager))
+    reply = {"guild_id": "20", "author_is_bot": True, "author_id": "41"}
+    asyncio.run(
+        manager.add_to_channel_memory(
+            "10", {**reply, "message_id": "104", "reply_to_message_id": "101", "content": "Good choice!"}
+        )
+    )
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=pytest.fail))
+    asyncio.run(
+        manager.add_to_channel_memory("10", {**reply, "message_id": "105", "content": "I agree."})
+    )
+    now += timedelta(seconds=90)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_awaited_once()
+    manager.record_summary_link("10", "105", "104")
+    now += timedelta(seconds=89)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    callback.assert_awaited_once()
+    now += timedelta(seconds=1)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    assert callback.await_count == 2
+    text = callback.await_args.args[0]
+    assert "I agree." in text and "Good choice!" in text and text.count('"message_id":') == 1
+    manager._db.close()
+
+
+def test_idle_flush_preserves_edits_and_arrivals_during_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first batch cannot consume a later change signal or duplicate a receipt."""
+    now = datetime.now().astimezone()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: now)
+    manager = RAGMemoryManager(str(tmp_path))
+    post = {"guild_id": "20", "message_id": "104", "timestamp": now.isoformat(), "content": "First"}
+
+    async def deliver(transcript: str, max_facts: int) -> str:
+        """Insert a post after the scheduler selected the batch."""
+        await manager.add_to_channel_memory("10", post)
+        return EMPTY
+
+    asyncio.run(populate(manager))
+    manager._ltm_summarizer_fn = deliver
+    now += timedelta(seconds=90)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    manager._ltm_summarizer_fn = callback = AsyncMock(return_value=EMPTY)
+    for content in (None, "First", "Revised"):
+        if content:
+            asyncio.run(manager.add_to_channel_memory("10", {**post, "content": content}))
+        now += timedelta(seconds=90)
+        asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=pytest.fail))
+    assert callback.await_count == 2
+    assert "First" in callback.await_args_list[0].args[0]
+    assert "Revised" in callback.await_args_list[1].args[0]
+    manager._db.close()
+
+
 def test_large_room_yields_and_rechecks_only_its_batch(tmp_path: Path) -> None:
     """Each room has one transcript scan. The second room must run before the first drains."""
     manager = RAGMemoryManager(str(tmp_path))
@@ -1097,3 +1283,58 @@ def test_bad_recap_keeps_independent_lookups_and_reports_a_gap(disabled: bool) -
             and "corrupt recap" in prompt
         )
         assert "The marina is open." in prompt
+
+
+def test_status_distinguishes_waiting_active_and_committed_work(tmp_path: Path) -> None:
+    """A provider call is not a commit. Later edits and other rooms keep separate counts."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    manager._summary_input_allowed = lambda g, c, u, mid: mid != "103"
+    before = manager.compaction_status("20", "10", details=True)
+    assert "2 eligible posts await a receipt" in before
+    assert "Processing" not in before
+
+    async def delayed(transcript: str, max_facts: int) -> str:
+        """Observe the report between slot admission and source verification."""
+        assert "Processing 2 posts" in manager.compaction_status("20", "10")
+        assert "Processing" not in manager.compaction_status("20", "11")
+        return EMPTY
+
+    manager._ltm_summarizer_fn = delayed
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=pytest.fail))
+    after = manager.compaction_status("20", "10", details=True)
+    assert "Processing" not in after and "0 eligible posts await a receipt" in after
+    assert "2 retained posts" in after
+    asyncio.run(populate(manager, start=201))
+    manager._ltm_summarizer_fn = AsyncMock(side_effect=RuntimeError("busy"))
+    errors = []
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=errors.append))
+    failed = manager.compaction_status("20", "10", details=True)
+    assert "Processing" not in failed and "3 eligible posts await a receipt" in failed
+    assert "busy" in failed and len(errors) == 1
+    asyncio.run(manager.clear_channel_memory("10"))
+    assert not manager._summary_activity
+    manager._db.close()
+
+
+def test_recent_batch_reads_only_its_window_and_reply_ancestors(tmp_path: Path) -> None:
+    """An old row with no relationship to new chat should not enter the eligibility pass."""
+    manager = RAGMemoryManager(str(tmp_path))
+    now = datetime.now().astimezone()
+    old = (now - timedelta(days=3)).isoformat()
+    for i in range(40):
+        asyncio.run(manager.add_to_channel_memory("10", {
+            "message_id": str(101+i), "author_id":"31", "author":"Hazel",
+            "content":f"Original post {i}", "timestamp":old, "guild_id":"20",
+        }))
+    asyncio.run(manager.add_to_channel_memory("10", {
+        "message_id":"201", "author_id":"40", "author":"Jo", "content":"Agreed.",
+        "reply_to_message_id":"101", "guild_id":"20",
+    }))
+    allowed = Mock(return_value=True)
+    manager._summary_input_allowed = allowed
+    manager._ltm_summarizer_fn = AsyncMock(return_value=EMPTY)
+    asyncio.run(manager.summarize_recent_to_ltm())
+    assert {call.args[3] for call in allowed.call_args_list} == {"101","201"}
+    assert "Original post 0" in manager._ltm_summarizer_fn.await_args.args[0]
+    manager._db.close()

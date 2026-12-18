@@ -11,12 +11,41 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from bot import DameCurieBot
-from context_budget import Transcript
+from context_budget import RecapLine, RecapPlan, Transcript
 from providers import OpenAICompatibleProvider
 from rag_memory import RAGMemoryManager
 from test_conversation_memory import EMPTY, NOTE, populate
 from test_prompt_tiers import _bot, _Memory, _message
 from test_providers import FakeResponse, FakeSequenceSession
+
+
+@pytest.mark.parametrize(
+    ("count", "recap_size", "saved", "kept"),
+    [
+        (40, 120, True, 35),
+        (40, 600, True, 30),
+        (40, 1100, False, 35),
+        (15, 600, False, 10),
+    ],
+)
+def test_overfull_chat_reserves_at_most_one_older_block_for_the_recap(
+    count: int, recap_size: int, saved: bool, kept: int
+) -> None:
+    """Keep up to ten fresh posts. Never sacrifice two extra blocks for the recap."""
+    rows = [(False, f"line {i:02} " + "x" * 92) for i in range(count)]
+    recap = "r" * recap_size
+    limit = len(Transcript.render(rows, 5)) - 1
+    plan = RecapPlan((RecapLine(recap, recap, count + 1),), 1400, count)
+    original = plan.apply(Transcript.render([(True, "work done"), *rows], 5), 50000)
+    fitted = original.fit(limit)
+    assert fitted.rows == tuple(rows[-kept:])
+    assert fitted.included == ((recap,) if saved else ())
+    assert len(fitted) <= limit
+    assert fitted.fit(limit) == fitted
+    if count == 40 and recap_size == 600:
+        smaller = fitted.fit(len(fitted) - 1)
+        assert not smaller.recap and len(smaller.rows) == kept
+    assert recap in original.recap and len(original.rows) == count + 1
 
 
 def test_context_report_tracks_the_http_request_after_expansion() -> None:
@@ -236,6 +265,8 @@ def test_status_tool_uses_this_room_and_current_source_eligibility(
     read = asyncio.run(tool.execute(msg, channel_id="11", guild_id="33"))
     assert "Oregano" in read and "IDs 101" in read and "sentinel" not in read
     assert "3 retained posts" in read and "wrote 1 recap" in read
+    assert "every 30 seconds" in read and "90 seconds of silence" in read
+    assert "40 eligible posts" in read and "10 minutes of waiting" in read
     manager._summary_input_allowed = lambda guild, room, author, mid: mid != "101"
     denied = asyncio.run(tool.execute(msg))
     assert "Oregano" not in denied and "IDs 101" not in denied
@@ -437,12 +468,17 @@ def test_only_a_smaller_retry_is_eligible_at_the_next_check(
     errors = []
     asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
     assert len(errors) == 1 and fn.await_count == 1
-    now += timedelta(minutes=11)
-    asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+    now += timedelta(minutes=9, seconds=59)
+    asyncio.run(memory.summarize_recent_to_ltm(min_posts=40, on_error=errors.append))
+    assert fn.await_count == 1
+    now += timedelta(seconds=1)
+    asyncio.run(memory.summarize_recent_to_ltm(min_posts=40, on_error=errors.append))
     assert fn.await_count == (3 if kind == "mismatch" else 1)
     if kind != "mismatch":
         now += timedelta(minutes=50)
-        asyncio.run(memory.summarize_recent_to_ltm(on_error=errors.append))
+        asyncio.run(
+            memory.summarize_recent_to_ltm(min_posts=40, on_error=errors.append)
+        )
         assert fn.await_count == 2
     assert "Retry eligible" not in memory.compaction_status("20", "10")
     memory._db.close()
@@ -663,3 +699,63 @@ def test_tool_reports_the_active_request_without_sharing_counts_with_a_job(
         reset_foreground_turn(token)
     assert "Last fitted request" not in asyncio.run(reader.execute(msg))
     memory._db.close()
+
+
+@pytest.mark.parametrize("expand", [True, False])
+def test_channel_recap_can_follow_a_source_out_of_the_prompt(expand: bool) -> None:
+    """Check local and final schema pressure at the provider boundary."""
+    memory = _Memory()
+    line = "Oregano needs a spare sail."
+    memory.get_channel_recap.return_value = [
+        SimpleNamespace(
+            text=line,
+            time=datetime.now().astimezone().isoformat(),
+            sources=(("12", "8"),),
+        )
+    ]
+    rows = [
+        {"message_id": str(i), "author": "Ash", "content": f"entry {i} " + "x" * 122}
+        for i in range(10, 50)
+    ]
+    memory.get_channel_memory = AsyncMock(return_value=rows)
+    bot = _bot(
+        memory,
+        {
+            "memory_history_messages": 40,
+            "long_term_memory_enabled": True,
+            "memory_context_budget": 30000,
+        },
+    )
+    msg = _message()
+    msg.guild = SimpleNamespace(id=22)
+    result = asyncio.run(DameCurieBot._build_messages(bot, msg, "What happened next?"))
+    history = next(m["content"] for m in result if isinstance(m["content"], Transcript))
+    assert "entry 12 " in history and line not in history
+    block_size = sum(len(text) + 1 for _, text in history.rows[:5])
+    if expand:
+        tools = [
+            {"type": "function", "function": {"name": "lookup", "description": ""}}
+        ]
+        size = len(json.dumps(tools, separators=(",", ":"))) + sum(
+            len(m["content"]) for m in result
+        )
+        tools[0]["function"]["description"] = "x" * (72000 - size + block_size - 12)
+        final = DameCurieBot._apply_prompt_budget(bot, result, tools)
+    else:
+        tools = []
+        bot._control["memory_context_budget"] = len(history) - block_size + 12
+        final = asyncio.run(
+            DameCurieBot._build_messages(bot, msg, "What happened next?")
+        )
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model")
+    provider.available = True
+    provider._session = FakeSequenceSession([FakeResponse()])
+    asyncio.run(provider.generate_response(final, tools=tools))
+    (payload,) = provider._session.payloads
+    output = "\n".join(m["content"] for m in payload["messages"])
+    assert "entry 12 " not in output
+    assert line in output and "Recap 1/1" in output
+    assert "Posts 30/40" in output
+    assert "entry 40 " in output and "entry 49 " in output
+    assert "What happened next?" in output
+    assert len(history.rows) == 40 and line not in history
