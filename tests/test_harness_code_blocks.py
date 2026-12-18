@@ -13,6 +13,7 @@ import discord
 
 from bot import DameCurieBot
 from error_reporting import PUBLIC_ERROR_TEXT
+import jobs as jobs_module
 from jobs import _post_thread
 from response_observability import (
     FOOTER_MARKER,
@@ -85,6 +86,19 @@ def test_long_harness_text_is_split_and_only_the_first_chunk_gets_the_file():
     assert "\n".join(bodies) == text
 
 
+def test_the_suffix_ends_each_chunk_and_after_ends_the_last_outside_the_block():
+    bot = SimpleNamespace(_control={}, _split_response=DameCurieBot._split_response)
+    channel = Channel()
+    text = "\n".join(f"line {index} " + "x" * 80 for index in range(60))
+    asyncio.run(send_harness(bot, channel, text, suffix="\nMARK", after="https://link"))
+    contents = [content for content, _ in channel.sent]
+    assert len(contents) > 1
+    assert all(content.startswith(HARNESS_OPEN) for content in contents)
+    assert all(content.endswith("\n```\nMARK") for content in contents[:-1])
+    assert contents[-1].endswith("\n```\nMARK\nhttps://link")
+    assert all(len(content) <= 2000 for content in contents)
+
+
 def test_harness_block_stays_inside_its_limit():
     block = harness_block("``" * 2000, 1990)
     assert len(block) == 1990
@@ -123,6 +137,20 @@ def test_job_posts_keep_the_mention_before_and_her_reply_after_the_block():
     ]
 
 
+def test_a_failed_job_post_records_her_reply_in_the_incident(monkeypatch):
+    captured = []
+    monkeypatch.setattr(
+        jobs_module, "capture_incident", lambda *args, **kwargs: captured.append(kwargs)
+    )
+
+    class Refusing:
+        async def send(self, content):
+            raise RuntimeError("refused")
+
+    assert not asyncio.run(_post_thread(Refusing(), "Finished.", reply="Her answer."))
+    assert "Her answer." in captured[0]["details"]
+
+
 def test_long_job_posts_are_split_and_not_cut():
     thread = Thread()
     text = "s" * 4000
@@ -157,14 +185,15 @@ REVIEWED_SENDS = Counter(
         ("bot_tools.py", "SendFileTool._send_blob"): 2,
         ("bot_tools.py", "SendMediaTool.execute"): 1,
         ("bot_tools.py", "SendMemeTool.execute"): 1,
-        ("bot_tools.py", "SendMessageTool.execute"): 3,
+        ("bot_tools.py", "SendMessageTool.execute"): 4,
         ("bot_tools.py", "ShellTool._send_container_file"): 1,
+        ("bot_tools.py", "TtsTool.execute.send_discord_voice_message"): 1,
         ("bot_tools.py", "_chess_post_board"): 1,
         ("response_observability.py", "send_measured"): 1,
         ("tool_progress.py", "ToolProgress._deliver_final"): 2,
         # Harness text in a block, made by harness_block or prepare_delivery(code_block=True).
         ("bot_tools.py", "GuideTool.execute"): 2,
-        ("bot_tools.py", "ShellTool._flush_shell_progress_unlocked"): 2,
+        ("bot_tools.py", "ShellTool._flush_shell_progress_unlocked"): 3,
         ("jobs.py", "_post_thread"): 1,
         ("jobs.py", "run_background_job"): 1,
         ("operator_commands.py", "send_private_error_report"): 2,
@@ -175,12 +204,31 @@ REVIEWED_SENDS = Counter(
         ("response_observability.py", "send_command_response"): 1,
         ("response_observability.py", "send_harness"): 1,
         ("tool_progress.py", "ToolProgress._flush"): 1,
+        ("tool_progress.py", "ToolProgress._post_reply"): 2,
         # The tears text, the only plain harness text that root allows.
         ("operator_commands.py", "send_public_error"): 1,
         # The smoke test input. Its bot mention must ping, so root decides its format.
         ("smoke_runtime.py", "SmokeRuntime._handle"): 1,
     }
 )
+
+
+def _is_send(node) -> bool:
+    """A direct send, reply, content edit or HTTP send, or a getattr of one of them."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        if func.attr in {"send", "reply", "send_message"}:
+            return True
+        return func.attr == "edit" and any(k.arg == "content" for k in node.keywords)
+    return (
+        isinstance(func, ast.Name)
+        and func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value in {"send", "reply", "edit"}
+    )
 
 
 def _sends(path: Path) -> Counter:
@@ -191,17 +239,7 @@ def _sends(path: Path) -> Counter:
             inner = name
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 inner = f"{name}.{child.name}" if name else child.name
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Attribute)
-                and (
-                    child.func.attr in {"send", "reply"}
-                    or (
-                        child.func.attr == "edit"
-                        and any(k.arg == "content" for k in child.keywords)
-                    )
-                )
-            ):
+            if _is_send(child):
                 found[(path.relative_to(ROOT).as_posix(), inner)] += 1
             visit(child, inner)
 

@@ -117,7 +117,7 @@ def render_footer(
     )
     prefix = "" if code_block else "-# "
     if code_block:
-        rendered = re.sub(r"`(?=`)", "`\u200b", rendered)
+        rendered = escape_fences(rendered)
     return prefix + rendered[: 300 - len(prefix) - len(FOOTER_MARKER)] + FOOTER_MARKER
 
 
@@ -251,16 +251,21 @@ async def send_command_response(
         record_delivery(bot, channel, sent, None)
 
 
-async def send_harness(bot, channel, text: str, **kwargs):
+async def send_harness(bot, channel, text: str, *, suffix: str = "", after: str = "", **kwargs):
     """Post harness text in code blocks, so nobody reads it as her reply.
 
     Root, 18 December 2026: all text that is not her reply goes in a code block.
     PUBLIC_ERROR_TEXT is the only exception. Its senders do not use this function.
     The first chunk gets all keyword arguments. Later chunks get only allowed_mentions.
+    Each chunk ends with suffix. The last chunk ends with after, outside the block,
+    so that a link in it stays clickable.
     """
     _, chunks = prepare_delivery(
         bot, text, None, getattr(bot, "_split_response", None), code_block=True
     )
+    chunks = [chunk + suffix for chunk in chunks]
+    if after:
+        chunks[-1] += f"\n{after}"
     later = {k: v for k, v in kwargs.items() if k == "allowed_mentions"}
     sent = None
     for index, chunk in enumerate(chunks):

@@ -2,6 +2,7 @@ import asyncio
 import copy
 import io
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,7 +11,7 @@ import pytest
 
 import error_reporting
 import jobs
-from response_observability import harness_block
+from response_observability import HARNESS_OPEN, harness_block
 from autonomy import AutonomyEngine, GateVerdict, TOOL_OUTPUT_FEEDBACK_CHARS
 from error_reporting import FailureNotices, PUBLIC_ERROR_TEXT
 from jobs import BackgroundJobManager, run_background_job
@@ -536,3 +537,22 @@ def test_job_with_a_broken_tool_pairing_fails_with_its_cause(tmp_path, private_s
         "tool-result masking failed at step 1: ValueError: Orphan tool result in tool history"
     )
     assert len(bot.model_messages) == 1
+
+
+def test_job_time_budget_note_is_harness_text_not_her_result(tmp_path, monkeypatch):
+    clock = iter([0.0, 0.0, 0.0])
+    fake_time = SimpleNamespace(
+        monotonic=lambda: next(clock, 10.0**9), time=time.time,
+        strftime=time.strftime, localtime=time.localtime,
+    )
+    monkeypatch.setattr(jobs, "time", fake_time)
+    bot, job, message, thread = background(tmp_path, [tool_response()], [("", ["synthetic result"])])
+    asyncio.run(run_background_job(bot, job.id))
+    note = "I ran out of time budget - partial work is in the thread."
+    assert job.status == "done"
+    delivery = next(text for text in message.channel.sent if text.startswith("<@111>\n"))
+    block, _, rest = delivery.partition("\n```\n")
+    assert block.startswith(f"<@111>\n{HARNESS_OPEN}job {job.id} done (")
+    assert block.endswith(note)
+    assert note not in rest
+    assert harness_block("Finished.") in thread.sent

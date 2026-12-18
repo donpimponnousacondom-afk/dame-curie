@@ -388,6 +388,21 @@ def test_job_status_does_not_echo_stored_failure_progress(operator_case):
     assert "PRIVATE JOB PROGRESS" not in message.channel.sent[0]["content"]
 
 
+def test_job_status_keeps_the_thread_link_clickable_outside_the_block(operator_case):
+    bot, message, dm, store = operator_case
+    message.content = "!job synthetic-job"
+    job = SimpleNamespace(
+        id="synthetic-job", status="done", goal="safe goal", requested_route="main",
+        guild_id="31", user_id="7", thread_id="555", thread_error="",
+    )
+    bot.bg_jobs = SimpleNamespace(get=lambda job_id: job)
+    asyncio.run(DameCurieBot._handle_command(bot, message))
+    assert [item["content"] for item in message.channel.sent] == [
+        harness_block("`synthetic-job` [done] safe goal (main)\nprogress thread:")
+        + "\nhttps://discord.com/channels/31/555"
+    ]
+
+
 @pytest.mark.parametrize("error_replies", [False, True])
 def test_rem_runtime_failure_is_generic_but_already_running_remains_validation(operator_case, error_replies):
     bot, message, dm, store = operator_case

@@ -5573,8 +5573,7 @@ class DameCurieBot(commands.Bot):
                             )
             elif cmd == "jobs":
                 _gid = str(message.guild.id) if message.guild else ""
-                for _page in self._split_response(self.bg_jobs.list_text(limit=10, guild_id=_gid)):
-                    await send_harness(self, message.channel, _page)
+                await send_harness(self, message.channel, self.bg_jobs.list_text(limit=10, guild_id=_gid))
             elif cmd == "job":
                 _job_args = (args or "").strip().split(maxsplit=1)
                 if len(_job_args) == 2 and _job_args[0].lower() == "cancel":
@@ -5595,11 +5594,14 @@ class DameCurieBot(commands.Bot):
                         await send_harness(self, message.channel, "job not found.")
                     else:
                         _detail = f"`{_job.id}` [{_job.status}] {_job.goal[:200]} ({_job.requested_route})"
+                        _link = ""
                         if _job.thread_id and _job.guild_id.isdigit():
-                            _detail += f"\nprogress thread: https://discord.com/channels/{_job.guild_id}/{_job.thread_id}"
+                            # The link stays outside the block, so it is clickable.
+                            _detail += "\nprogress thread:"
+                            _link = f"https://discord.com/channels/{_job.guild_id}/{_job.thread_id}"
                         elif _job.thread_error:
                             _detail += f"\nno progress thread: {_job.thread_error}"
-                        await send_harness(self, message.channel, _detail)
+                        await send_harness(self, message.channel, _detail, after=_link)
             elif cmd == "prompt":
                 mentions = discord.AllowedMentions.none()
                 if args is None:
@@ -6238,7 +6240,7 @@ class DameCurieBot(commands.Bot):
 
         async def say(text: str) -> None:
             # The marker keeps the answer out of her memory.
-            await send_harness(self, message.channel, text + PRIVATE_ERROR_REPORT_MARKER)
+            await send_harness(self, message.channel, text, suffix="\n" + PRIVATE_ERROR_REPORT_MARKER)
 
         if cmd == "blacklist" and args is None:
             labels = [

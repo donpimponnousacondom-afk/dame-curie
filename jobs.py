@@ -739,7 +739,7 @@ async def _post_thread(
     except Exception as exc:
         capture_incident(
             "jobs", "Background job message delivery failed", exception=exc,
-            details="Unsent job message:\n" + text + "\n" + str(getattr(exc, "text", "") or ""), context=context,
+            details="Unsent job message:\n" + "\n".join(messages) + "\n" + str(getattr(exc, "text", "") or ""), context=context,
         )
         logger.debug("background job thread post failed: %s", type(exc).__name__)
         return False
@@ -954,6 +954,8 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         pass
 
     final_text = ""
+    # Harness text for the job header. It never goes out as her result.
+    harness_note = ""
     final_metrics = None
     succeeded = False
     terminal_failure = None
@@ -977,7 +979,8 @@ async def run_background_job(bot: Any, job_id: str) -> None:
                     break
                 if time.monotonic() > deadline:
                     manager.mark(job.id, progress=f"time budget ({timeout}s) hit at step {step}")
-                    final_text = final_text or "I ran out of time budget - partial work is in the thread."
+                    if not final_text:
+                        harness_note = "I ran out of time budget - partial work is in the thread."
                     break
 
                 try:
@@ -1223,13 +1226,13 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         terminal_failure = RuntimeError(failure_text)
     if terminal_failure is not None or not succeeded:
         await _fail(
-            failure_text or final_text or "the model never returned anything.", terminal_failure,
+            failure_text or final_text or harness_note or "the model never returned anything.", terminal_failure,
             partial=final_text, reply_in_thread=True,
         )
         return
 
     model_text = str(final_text or "").strip()
-    final_text = model_text or "Done - details are in the thread."
+    final_text = model_text or harness_note or "Done - details are in the thread."
     manager.mark(job.id, status="done", result=final_text[:8000], progress="done")
 
     # Deliver: mention the requester in the ORIGIN channel with the data.
@@ -1247,7 +1250,7 @@ async def run_background_job(bot: Any, job_id: str) -> None:
         pass
     # Root, 18 December 2026: the harness header is a code block and her result is plain text.
     # The mention and the thread link stay outside the block, so they ping and link.
-    header = f"job {job.id} done ({job.requested_route})" + ("" if body else ". Details are in the thread.")
+    header = f"job {job.id} done ({job.requested_route})" + ("" if body else f". {harness_note or 'Details are in the thread.'}")
     delivery = f"<@{job.user_id}>\n{harness_block(header)}" + (f"\n{body}" if body else "")
     if thread_ref:
         delivery += f"\n{thread_ref}"
