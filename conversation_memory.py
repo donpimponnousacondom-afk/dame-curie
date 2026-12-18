@@ -98,10 +98,11 @@ def earlier_facts(
     allowed: SourceAllowed | None,
 ) -> list[PriorFact]:
     """Offer only automatic notes supported by a single human in this room."""
+    # SQLite must read the evidence link before the fact. Otherwise it can pair every room post with every global fact.
     rows = db.execute(
-        "SELECT DISTINCT f.id, f.content, f.metadata FROM summary_evidence proof "
-        "JOIN vectors f ON f.id=proof.note_id "
-        "JOIN vectors s ON s.id=proof.message_id "
+        "SELECT DISTINCT f.id, f.content, f.metadata FROM vectors s "
+        "JOIN summary_evidence proof ON proof.message_id=s.id "
+        "CROSS JOIN vectors f ON f.id=proof.note_id "
         "WHERE f.kind='ltm' AND f.scope='global' AND f.downvotes=0 "
         "AND s.guild_id=? AND s.channel_id=? AND s.kind='message' AND s.source='user'",
         (guild, channel),
