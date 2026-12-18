@@ -316,7 +316,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     _read_response_limited,
     close_shared_session,
 )
-from captcha_solver import build_solver  # noqa: E402
+from captcha_solver import CaptchaSolveError, build_solver  # noqa: E402
 from config import Config, ENV_FILE, INHERITED_ENVIRONMENT  # noqa: E402
 from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
@@ -5330,7 +5330,7 @@ class DameCurieBot(commands.Bot):
             return False
 
     async def _disconnect_all_voice(self):
-        """User accounts can only be in one voice session. Leave guild VC before a DM call."""
+        """User accounts can only be in one voice session. Leave it before a new connection."""
         left = []
         for key in list(self._vc_sinks):
             sink = self._vc_sinks.pop(key, None)
@@ -5345,8 +5345,7 @@ class DameCurieBot(commands.Bot):
             if hasattr(vc, "stop_listening"):
                 with contextlib.suppress(Exception):
                     vc.stop_listening()
-            with contextlib.suppress(Exception):
-                await vc.disconnect(force=True)
+            await vc.disconnect(force=True)
         return left
 
     async def _answer_incoming_call(self, call, channel):
@@ -6622,6 +6621,17 @@ class DameCurieBot(commands.Bot):
             raise RuntimeError(
                 f"voice receive module is unavailable: {_voice_recv_import_error}"
             )
+        if self.voice_clients:
+            # discord.py-self 2.2 refuses a second voice connection in any server.
+            left = await self._disconnect_all_voice()
+            # The library disconnect swallows a cancel while it waits for Discord.
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            logger.info(
+                "Left existing voice before joining %s: %s",
+                getattr(channel, "id", "?"),
+                left,
+            )
         attempts = (
             {"cls": voice_recv.VoiceRecvClient, "self_deaf": False, "self_mute": False},
             {"cls": voice_recv.VoiceRecvClient},
@@ -7603,8 +7613,8 @@ class DameCurieBot(commands.Bot):
             parts.append("invisible=1")
         return " | ".join(parts)
 
-    async def _handle_captcha(self, exception):
-        """Global captcha handler wired into discord.py-self's HTTP layer."""
+    async def _handle_captcha(self, exception, _client):
+        """Global captcha handler. discord.py-self calls it as handler(exception, client)."""
         logger.warning("CAPTCHA challenge: %s", self._captcha_summary(exception))
         # 1) external solver (fast, unattended)
         if self._auto_captcha_solver is not None:
@@ -7616,7 +7626,11 @@ class DameCurieBot(commands.Bot):
                     invisible=getattr(exception, "should_serve_invisible", False),
                 )
             except Exception as e:
-                logger.error("auto captcha solve failed: %s", e)
+                failure = describe_failure(e)
+                logger.error("auto captcha solve failed: %s", failure)
+                # The cause holds only the redacted text. The raw error can hold the
+                # solver key in a URL, so no traceback may show it.
+                raise exception from CaptchaSolveError(failure)
         # Surface the original challenge to the caller (tool reports it).
         raise exception
 

@@ -79,8 +79,16 @@ def test_image_uses_allowlisted_source_and_locked_dependencies():
     )
     assert not any(path.endswith((".env", ".db", ".key", ".pem")) for path in allowed)
     dependencies = (ROOT / "docker/requirements.lock").read_text().splitlines()
-    assert all("==" in line and ">" not in line for line in dependencies)
-    assert "discord.py-self==2.1.0" in dependencies
+    discord_source = (
+        "discord.py-self @ https://github.com/dolfies/discord.py-self/archive/"
+        "f3301d9a0a8561885c926a98524db37734b4cf67.tar.gz"
+    )
+    assert all(
+        ("==" in line and ">" not in line) or line == discord_source
+        for line in dependencies
+    )
+    assert discord_source in dependencies
+    assert "curl_cffi==0.17.1" in dependencies
     assert not any(line.startswith("discord.py==") for line in dependencies)
     assert {
         "numpy==2.5.4",

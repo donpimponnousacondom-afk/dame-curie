@@ -9,12 +9,12 @@ cffi==2.1.1
 charset-normalizer==3.5.2
 chess==1.11.2
 click==8.1.8
-curl_cffi==0.17.0
+curl_cffi==0.17.1
 davey==0.1.6
 ddgs==9.16.1
 discord-ext-voice-recv==0.5.2a179
 discord-protos==0.0.2
-discord.py-self==2.1.0
+discord.py-self @ https://github.com/dolfies/discord.py-self/archive/f3301d9a0a8561885c926a98524db37734b4cf67.tar.gz
 frozenlist==1.8.0
 grpcio==1.83.1
 grpcio-tools==1.81.1
