@@ -381,12 +381,16 @@ def fact_hold_reason(db: sqlite3.Connection, note: Note, self_id: str) -> str:
     if any(post.author_id == self_id for post in note.sources):
         return "self"
     # An automatic correction retires this wording only for the posts that supplied it.
-    # Count the quoted posts in the same scan that checks administrator retirements.
+    # Earlier versions recorded only the new note's link to its single predecessor.
     retirement, corrected = db.execute(
         "SELECT max(json_extract(v.metadata,'$.retirement.time')), count(DISTINCT src.value) "
         "FROM vectors v LEFT JOIN json_each(v.metadata,'$.source_message_ids') src "
-        "ON json_extract(v.metadata,'$.correction_source_ids') IS NOT NULL "
-        "AND src.value IN (SELECT value FROM json_each(?)) "
+        "ON src.value IN (SELECT value FROM json_each(?)) "
+        "AND (json_extract(v.metadata,'$.correction_source_ids') IS NOT NULL OR EXISTS ("
+        "  SELECT 1 FROM vectors newer WHERE newer.kind IN ('ltm','ltm_revision') "
+        "  AND json_valid(newer.metadata) AND json_extract(newer.metadata,'$.source')='auto_summary' "
+        "  AND json_extract(newer.metadata,'$.supersedes[0]')=v.id"
+        ")) "
         "WHERE v.kind='ltm_revision' AND v.content=?",
         (json.dumps([post.id for post in witnesses]), note.summary),
     ).fetchone()

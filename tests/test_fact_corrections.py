@@ -204,9 +204,9 @@ def test_existing_correction_does_not_replace_the_matching_manual_note(
     history._ltm_summarizer_fn.assert_awaited_once()
 
 
-@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(("existing", "legacy"), [(False, False), (True, False), (False, True)])
 def test_edit_of_original_post_cannot_reverse_a_correction(
-    history: RAGMemoryManager, tmp_path: Path, existing: bool
+    history: RAGMemoryManager, tmp_path: Path, existing: bool, legacy: bool
 ) -> None:
     """Reprocess a punctuation edit with the old quote and a later unrelated post."""
     first = asyncio.run(history.get_channel_memory("10"))[0]
@@ -218,6 +218,12 @@ def test_edit_of_original_post_cannot_reverse_a_correction(
     send(history, timestamp=stamp)
     assert asyncio.run(history.summarize_recent_to_ltm()) == (0 if existing else 1)
     (current,) = history.find_global_notes("Parsley")
+    if legacy:
+        # Earlier versions linked only the new note to its predecessor.
+        history._db.execute(
+            "UPDATE vectors SET metadata=json_remove(metadata,'$.superseded_by','$.correction_source_ids') "
+            "WHERE kind='ltm_revision'"
+        )
     send(history, message_id="101", timestamp=stamp, content="I chose Oregano for my boat!")
     send(history, message_id="301", content="Lovely weather!")
 

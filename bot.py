@@ -14703,7 +14703,14 @@ class DameCurieBot(commands.Bot):
                 f"recall_warm_seconds must be a finite number of seconds, not {raw_window!r}"
             )
         started = time.monotonic()
-        cached = memory.cached_embedding(text)
+        try:
+            cached = memory.cached_embedding(text)
+        except sqlite3.Error as exc:
+            cause = f"query embedding cache failed ({describe_failure(exc)})"
+            logger.error("%s", cause)
+            if gaps is not None:
+                gaps.append(cause)
+            return None
         if cached is not None:
             DameCurieBot._store_warm_query_vector(self, key, cached, started)
             logger.info("Memory recall: the query vector of this message is cached")

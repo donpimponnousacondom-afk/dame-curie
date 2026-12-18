@@ -784,6 +784,32 @@ def test_history_ids_do_not_use_up_the_recall_slots(
     assert [row["id"] for row in hits] == ["old"]
 
 
+@pytest.mark.parametrize("path", ["prompt", "refresh"])
+def test_query_cache_failure_is_visible_to_the_turn(
+    memory: rag.RAGMemoryManager, monkeypatch: pytest.MonkeyPatch,
+    path: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed cache counter must neither abort the prompt nor start another request."""
+    from test_prompt_tiers import _bot, _prompt
+
+    transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
+    text = "Did Hazel rename the boat?"
+    assert asyncio.run(memory._embed(text)) is not None
+    memory._db.execute(
+        "CREATE TRIGGER stop_count BEFORE UPDATE ON embed_cache "
+        "BEGIN SELECT RAISE(FAIL, 'counter unavailable'); END"
+    )
+    if path == "prompt":
+        prompt = _prompt(_bot(memory), text)
+        assert "counter unavailable" in prompt and text in prompt
+    else:
+        assert asyncio.run(memory._embed_for_query(text)) is None
+        assert "counter unavailable" in memory.query_embedding_gap()
+    assert "counter unavailable" in caplog.text
+    assert len(transport.calls) == 1
+    assert not memory._embed_endpoint_paused()
+
+
 def test_cached_embedding_reads_the_cache_without_a_request(memory, monkeypatch):
     transport = install_transport(monkeypatch, Reply({"embeddings": [vector()]}))
     assert memory.cached_embedding("cached text") is None

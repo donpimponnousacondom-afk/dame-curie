@@ -105,7 +105,7 @@ A failure stops that room and reports its cause. Automatic processing waits ten 
 
 The notes keep the existing global visibility. Metadata records the channel, server, source post IDs, speaker IDs and time of the last cited post. The extractor checks the quote in memory. An explicit edit to a note removes the old attribution.
 
-A correction records which earlier automatic fact it replaced. A later edit to an old source can repeat the superseded wording. The archive keeps that version out of recall when only the original posts support it. New evidence and explicit administrator saves can confirm the wording again.
+A correction records which earlier automatic fact it replaced. The reader also checks older corrections that stored this link only on the newer note. A later edit to an old source can repeat the superseded wording. The archive keeps that version out of recall when only the original posts support it. New evidence and explicit administrator saves can confirm the wording again.
 
 The database commits new notes and input digests together, including when there are no new facts. The digest covers the post and its original reply ID. Moving the window cannot change the digest. An edit to the source text retires the linked automatic note from recall and keeps its archived text. An operator replacement stays active. The database removes the receipt when the original leaves the transcript. The note can outlive that post. Earlier facts stay intact. The separate REM loop stays off.
 

@@ -1835,7 +1835,14 @@ class RAGMemoryManager:
             return override[1]
         # A cached vector needs no embedder, so the pause below does not
         # apply to it.
-        cached = self.cached_embedding(query)
+        try:
+            cached = self.cached_embedding(query)
+        except sqlite3.Error as exc:
+            cause = f"query embedding cache failed ({describe_failure(exc)})"
+            self._query_embed_pause_cause = cause
+            self._query_embed_disabled_until = time.monotonic() + RAG_QUERY_FAILURE_COOLDOWN_SECONDS
+            _report_search_error(cause)
+            return None
         if cached is not None:
             return cached
         now = time.monotonic()
