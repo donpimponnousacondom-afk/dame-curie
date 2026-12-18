@@ -343,7 +343,10 @@ def _is_send(node, aliases=frozenset()) -> bool:
     if isinstance(func, ast.Call) and _is_send_lookup(func):
         return True
     if isinstance(func, (ast.IfExp, ast.BoolOp)):
-        return any(_is_send_lookup(branch) for branch in _branches(func))
+        return any(
+            _is_send_lookup(branch) or getattr(branch, "id", "") in aliases
+            for branch in _branches(func)
+        )
     name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
     if isinstance(func, ast.Name) and name in aliases:
         return True
@@ -417,8 +420,9 @@ async def post(bot, channel, message):
         await send_fn("two")
         await slow(channel, "three")
         await edit(content="four")
+        await (send_fn if bot else edit)("six")
 """
-    assert _count_sends(ast.parse(source), "x.py") == Counter({("x.py", "post"): 5})
+    assert _count_sends(ast.parse(source), "x.py") == Counter({("x.py", "post"): 6})
 
 
 def test_after_that_does_not_fit_is_its_own_message():
