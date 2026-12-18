@@ -26,6 +26,7 @@ import os
 import sqlite3
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -36,7 +37,10 @@ import aiohttp
 import numpy as np
 
 from context_budget import rank_shared_facts
-from conversation_memory import Note, Post, SummaryError, batches, pending_posts, verified_notes
+from conversation_memory import (
+    MAX_SUMMARY_HOURS, Note, Post, Room, SourceAllowed, SummaryError, batches,
+    pending_posts, verified_notes, verify_sources,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +279,8 @@ def embedding_eligible(kind: str, source: str, content: str, author_id: str = ""
     embedder has no such cost). A tool record has no author id and stays
     unembedded: no search reads it, and the chat history reads it with SQL.
     """
+    if kind == "ltm_revision":
+        return False
     if kind == "bot_output":
         return bool(str(author_id or "").strip()) and (
             len(_strip_for_embedding(content)) >= _MIN_EMBED_LEN
@@ -402,22 +408,6 @@ _DISCORD_SKIP_TYPES = frozenset(
         "contextual_command",
         "forum_thread_created",
     }
-)
-
-# Phrases that signal a bot's own output got re-fed into the store. We
-# flag content containing these so add_to_channel_memory can split
-# source='bot' vs source='user'.
-_BOT_OUTPUT_MARKERS = (
-    "bold of you to assume",
-    "Called send_message with",
-    "Called send_dm with",
-    "Called edit_message with",
-    "Called run_tool with",
-    "Called autodelete with",
-    "Called webfetch with",
-    "Called search_messages with",
-    "Called react with",
-    "RAG relevance:",
 )
 
 # Monosyllable / reaction threshold. Content shorter than this (after
@@ -606,15 +596,7 @@ def shared_note_tags(value: object) -> list[str]:
 
 
 def _detect_source(message: dict) -> str:
-    """Figure out source='user' | 'bot' | 'system' for a message dict.
-
-    Priority order:
-    1. Explicit `source` field wins
-    2. `author_is_bot: True` → 'bot'
-    3. `_BOT_OUTPUT_MARKERS` substring match → 'bot'
-    4. `_is_system_event_content` → 'system'
-    5. Default 'user'
-    """
+    """Use explicit provenance and Discord authorship. Conversation text cannot identify a bot."""
     src = message.get("source")
     if src in ("user", "bot", "system"):
         return src
@@ -623,9 +605,6 @@ def _detect_source(message: dict) -> str:
     if message.get("author_is_bot"):
         return "bot"
     content = str(message.get("content") or "")
-    for marker in _BOT_OUTPUT_MARKERS:
-        if marker in content:
-            return "bot"
     if _is_system_event_content(content, message.get("message_type")):
         return "system"
     return "user"
@@ -846,6 +825,7 @@ class RAGMemoryManager:
         )
         self._backfill_lock = asyncio.Lock()
         self._summary_lock = asyncio.Lock()
+        self._summary_input_allowed: SourceAllowed | None = None
         self._ltm_summarizer_fn: Callable[..., Awaitable[str]] | None = None
         from prompt_storage import get_prompt_store
 
@@ -1044,11 +1024,6 @@ class RAGMemoryManager:
                 new_src = "system"
             elif author_is_bot:
                 new_src = "bot"
-            else:
-                for marker in _BOT_OUTPUT_MARKERS:
-                    if marker in content:
-                        new_src = "bot"
-                        break
             self._db.execute(
                 "UPDATE vectors SET source=? WHERE id=?", (new_src, r["id"])
             )
@@ -1059,8 +1034,45 @@ class RAGMemoryManager:
             "message_id TEXT PRIMARY KEY, digest TEXT NOT NULL)"
         )
         self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_links ("
+            "message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, parent_id TEXT NOT NULL, linked_at REAL NOT NULL)"
+        )
+        self._db.execute(
+            "DELETE FROM summary_links WHERE linked_at<? "
+            "AND NOT EXISTS (SELECT 1 FROM vectors WHERE id=summary_links.message_id)",
+            (time.time() - MAX_SUMMARY_HOURS * 3600,),
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_evidence ("
+            "message_id TEXT NOT NULL, note_id TEXT NOT NULL, PRIMARY KEY(message_id, note_id))"
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_window (id INTEGER PRIMARY KEY, last_full TEXT NOT NULL)"
+        )
+        self._db.execute(
+            "INSERT OR IGNORE INTO summary_window VALUES (1, ?)",
+            ((_utcnow() - timedelta(hours=24)).isoformat(),),
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS summary_failures (channel_id TEXT PRIMARY KEY, retry_at TEXT NOT NULL)"
+        )
+        self._db.execute(
             "CREATE TRIGGER IF NOT EXISTS clear_summary_input AFTER DELETE ON vectors "
             "WHEN OLD.kind IN ('message','bot_output') BEGIN "
+            "DELETE FROM summary_inputs WHERE message_id=OLD.id; "
+            "DELETE FROM summary_links WHERE message_id=OLD.id; "
+            "DELETE FROM summary_evidence WHERE message_id=OLD.id; END"
+        )
+        self._db.execute(
+            "CREATE TRIGGER IF NOT EXISTS retire_edited_notes AFTER UPDATE OF "
+            "content, author_id, guild_id, channel_id, kind ON vectors "
+            "WHEN OLD.kind IN ('message','bot_output') AND "
+            "(OLD.content, OLD.author_id, OLD.guild_id, OLD.channel_id, OLD.kind) IS NOT "
+            "(NEW.content, NEW.author_id, NEW.guild_id, NEW.channel_id, NEW.kind) BEGIN "
+            "UPDATE vectors SET kind='ltm_revision', content_hash='revision:'||id "
+            "WHERE id IN (SELECT note_id FROM summary_evidence WHERE message_id=OLD.id) "
+            "AND kind='ltm' AND json_extract(metadata,'$.source')='auto_summary'; "
+            "DELETE FROM summary_evidence WHERE message_id=OLD.id; "
             "DELETE FROM summary_inputs WHERE message_id=OLD.id; END"
         )
         self._db.execute(
@@ -2927,53 +2939,92 @@ class RAGMemoryManager:
         )
         return cursor.rowcount > 0
 
+    def record_summary_link(self, channel_id: str, message_id: str, parent_id: str) -> None:
+        """Link a confirmed chunk to its input even when Discord delivers the gateway event later."""
+        self._db.execute(
+            "INSERT INTO summary_links (message_id,channel_id,parent_id,linked_at) VALUES (?,?,?,?) "
+            "ON CONFLICT(message_id) DO NOTHING",
+            (message_id, channel_id, parent_id, time.time()),
+        )
+
     async def summarize_recent_to_ltm(
-        self, hours: int = 24, max_facts: int = 20, *, min_posts: int = 1
+        self, hours: int = 24, max_facts: int = 20, *, min_posts: int = 1,
+        on_error: Callable[[SummaryError], None] | None = None,
     ) -> int:
-        """Process each pending public conversation once, even after a restart."""
+        """Take one batch per room in turn. Background failures stop only the affected room."""
         async with self._summary_lock:
-            cutoff = (_utcnow() - timedelta(hours=hours)).isoformat()
+            start = _utcnow()
+            cutoff = (start - timedelta(hours=min(hours, MAX_SUMMARY_HOURS))).isoformat()
+            if on_error is not None:
+                last_full = self._db.execute("SELECT last_full FROM summary_window WHERE id=1").fetchone()[0]
+                cutoff = max((start - timedelta(hours=MAX_SUMMARY_HOURS)).isoformat(), min(last_full, cutoff))
             rooms = self._db.execute(
-                "SELECT DISTINCT guild_id, channel_id FROM vectors "
-                "WHERE kind='message' AND source='user' AND timestamp>? "
-                "AND guild_id!='' AND channel_id!='' AND channel_id NOT LIKE 'tg:%' "
-                "ORDER BY guild_id, channel_id",
+                "SELECT DISTINCT guild_id, v.channel_id, f.retry_at FROM vectors v "
+                "LEFT JOIN summary_failures f ON v.channel_id=f.channel_id "
+                "WHERE kind IN ('message','bot_output') AND timestamp>? "
+                "AND guild_id!='' AND v.channel_id!='' AND v.channel_id NOT LIKE 'tg:%' "
+                "ORDER BY guild_id, v.channel_id",
                 (cutoff,),
             ).fetchall()
             added = 0
-            for guild, channel in rooms:
+            failed = False
+            work = deque(Room(*row) for row in rooms)
+            while work:
+                room = work.popleft()
+                guild, channel = room.guild, room.channel
+                if on_error is not None and room.retry_at and room.retry_at > start.isoformat():
+                    failed = True
+                    continue
                 try:
-                    pending = pending_posts(self._db, guild, channel, cutoff)
-                    if len(pending) < min_posts:
+                    if room.remaining is None:
+                        pending = pending_posts(self._db, guild, channel, cutoff, self._summary_input_allowed)
+                        if not room.retry_at and len(pending) < min_posts:
+                            continue
+                        room.remaining = batches(pending)
+                    item = next(room.remaining, None)
+                    if item is None:
+                        if room.retry_at:
+                            self._db.execute("DELETE FROM summary_failures WHERE channel_id=?", (channel,))
                         continue
                     if self._ltm_summarizer_fn is None:
                         raise RuntimeError("no conversation summarizer is configured")
-                    for batch, transcript in batches(pending):
-                        response = await self._ltm_summarizer_fn(transcript, max_facts=max_facts)
-                        notes = verified_notes(response, batch, max_facts)
-                        saved = self._commit_summary(guild, channel, cutoff, batch, notes)
-                        for mid, content in saved:
-                            self._spawn(self._embed_and_store(mid, content))
-                        added += len(saved)
-                        logger.info(
-                            "Conversation summary channel=%s posts=%d new_facts=%d",
-                            channel, len(batch), len(saved),
-                        )
+                    batch, transcript = item
+                    verify_sources(self._db, guild, channel, batch, self._summary_input_allowed)
+                    response = await self._ltm_summarizer_fn(transcript, max_facts=max_facts)
+                    notes = verified_notes(response, batch, max_facts)
+                    saved = self._commit_summary(guild, channel, batch, notes)
+                    for mid, content in saved:
+                        self._spawn(self._embed_and_store(mid, content))
+                    added += len(saved)
+                    logger.info(
+                        "Conversation summary channel=%s posts=%d new_facts=%d",
+                        channel, len(batch), len(saved),
+                    )
+                    room.added += len(saved)
+                    work.append(room)
                 except (RuntimeError, ValueError, TypeError, OSError, sqlite3.Error, aiohttp.ClientError) as exc:
-                    raise SummaryError(channel, added) from exc
+                    error = SummaryError(channel, room.added)
+                    if on_error is None:
+                        raise error from exc
+                    error.__cause__ = exc
+                    on_error(error)
+                    failed = True
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO summary_failures VALUES (?,?)",
+                        (channel, (_utcnow() + timedelta(hours=1)).isoformat()),
+                    )
+            if on_error is not None and min_posts == 1 and not failed:
+                self._db.execute("UPDATE summary_window SET last_full=? WHERE id=1", (start.isoformat(),))
             return added
 
     def _commit_summary(
-        self, guild: str, channel: str, cutoff: str, batch: list[Post], notes: list[Note]
+        self, guild: str, channel: str, batch: list[Post], notes: list[Note]
     ) -> list[tuple[str, str]]:
         """Verify the source snapshot and commit its notes and receipts together."""
         saved = []
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            pending = {post.id: post.digest for post in pending_posts(self._db, guild, channel, cutoff)}
-            for post in batch:
-                if pending.get(post.id) != post.digest:
-                    raise ValueError(f"source post {post.id} changed during summarization")
+            verify_sources(self._db, guild, channel, batch, self._summary_input_allowed)
             for note in notes:
                 content_hash = hashlib.sha256(_strip_for_embedding(note.summary).encode()).hexdigest()
                 mid = uuid.uuid4().hex
@@ -2994,6 +3045,10 @@ class RAGMemoryManager:
                 )
                 if cursor.rowcount:
                     saved.append((mid, note.summary))
+                    self._db.executemany(
+                        "INSERT INTO summary_evidence (message_id, note_id) VALUES (?,?)",
+                        [(post.id, mid) for post in note.sources],
+                    )
             self._db.executemany(
                 "INSERT INTO summary_inputs (message_id, digest) VALUES (?,?) "
                 "ON CONFLICT(message_id) DO UPDATE SET digest=excluded.digest",
@@ -3340,6 +3395,7 @@ class RAGMemoryManager:
         where_parts = [
             "embedding IS NOT NULL",
             "embedding_backend=?",
+            "kind!='ltm_revision'",
             "NOT (kind='bot_output' AND COALESCE(author_id, '')='')",
         ]
         params: list = [self.embedding_backend]

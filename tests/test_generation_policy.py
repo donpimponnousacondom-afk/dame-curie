@@ -25,6 +25,8 @@ def shared_bot():
     )
     bot.bot_name = "dame_curie"
     bot._control = {}
+    bot._provider_rounds_active = 0
+    bot._blacklist = set()
     bot.ai_provider = SimpleNamespace(
         available=True,
         temperature=0.6,
@@ -335,3 +337,53 @@ def test_a_quote_with_double_quotes_cannot_end_the_quote(shared_bot):
     loki_message = _discord_message('he said "stop" twice', LOKI)
     lines = bot._watcher_addressing(_discord_message("lol", ROOT, reply_to=loki_message))
     assert "That message said: \"he said 'stop' twice\"" in lines
+
+
+def test_summary_sources_respect_blacklist_and_test_receipts(
+    shared_bot: DameCurieBot, tmp_path: Path
+) -> None:
+    """Root kept server text and voice input. Exclude a closed room and linked smoke replies."""
+    from rag_memory import RAGMemoryManager
+
+    bot = shared_bot
+    bot._blacklist = {"15", "16", "17", "85"}
+    bot.get_channel = Mock(side_effect=lambda cid: SimpleNamespace(id=cid))
+    bot._in_blacklisted_place = Mock(side_effect=lambda place: place.id == 14)
+    bot._turn_observer = SimpleNamespace(test_message_ids={"109"})
+    memory = RAGMemoryManager(str(tmp_path))
+    memory._summary_input_allowed = bot._summary_input_allowed
+    for mid, label, channel in [
+        ("101", "normal", "10"), ("102", "role-limited", "11"),
+        ("103", "private thread", "12"), ("104", "voice transcript", "13"),
+        ("105", "closed category", "14"), ("106", "closed room", "15"),
+        ("107", "closed server", "20"), ("108", "closed user", "10"),
+        ("109", "test reply", "10"), ("110", "real reply", "10"),
+    ]:
+        asyncio.run(memory.add_to_channel_memory(channel, {
+            "message_id": mid, "guild_id": "16" if mid == "107" else "9",
+            "author_id": "85" if mid == "108" else "31", "content": label,
+            "author_is_bot": mid in ("109", "110"),
+            "reply_to_message_id": "101" if mid in ("109", "110") else "",
+        }))
+    callback = AsyncMock(return_value='{"facts":[]}')
+    memory._ltm_summarizer_fn = callback
+    asyncio.run(memory.summarize_recent_to_ltm())
+    texts = " ".join(call.args[0] for call in callback.await_args_list)
+    assert all(text in texts for text in ("normal", "role-limited", "private thread", "voice transcript", "real reply"))
+    assert "closed" not in texts and "test reply" not in texts
+    memory._db.close()
+
+
+def test_stored_reference_survives_an_unresolved_edit(shared_bot: DameCurieBot) -> None:
+    """An unresolved valid reply ID can connect two stored posts without a Discord fetch."""
+    message = SimpleNamespace(
+        id=500, author=SimpleNamespace(bot=True, id=31), channel=SimpleNamespace(id=10),
+        content="a reply", reference=SimpleNamespace(message_id=499, channel_id=10, resolved=None),
+    )
+    shared_bot._message_memory_content = Mock(return_value=message.content)
+    assert shared_bot._message_memory_item(message, edited=True)["reply_to_message_id"] == "499"
+    message.reference.channel_id = 11
+    assert "reply_to_message_id" not in shared_bot._message_memory_item(message)
+    message.reference.channel_id = 10
+    message.reference.type = SimpleNamespace(name="forward")
+    assert "reply_to_message_id" not in shared_bot._message_memory_item(message)

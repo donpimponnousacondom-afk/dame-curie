@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -158,6 +158,7 @@ def test_keep_a_linked_exchange_including_bot_replies(tmp_path: Path) -> None:
         json.dumps({"facts": [NOTE, {**NOTE, "sources": [4]}]}),
         json.dumps({"facts": [{**NOTE, "sources": [True]}]}),
         json.dumps({"facts": [{**NOTE, "quote": ""}]}),
+        json.dumps({"facts": [{**NOTE, "quote": "a"}]}),
     ],
 )
 def test_bad_proof_leaves_the_batch_pending(tmp_path: Path, bad: str) -> None:
@@ -363,3 +364,207 @@ def test_large_conversation_reaches_the_last_correction(tmp_path: Path) -> None:
         manager._db.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("bot", [True, False])
+def test_moving_cutoff_keeps_one_receipt_and_resolves_retained_parents(
+    tmp_path: Path, bot: bool
+) -> None:
+    """The parent can leave the window without dropping the reply or changing its digest."""
+    manager = RAGMemoryManager(str(tmp_path))
+    now = datetime.now(timezone.utc)
+    for mid, age, parent in (("100", 36, ""), ("101", 12, "100")):
+        asyncio.run(
+            manager.add_to_channel_memory(
+                "10",
+                {
+                    "message_id": mid,
+                    "guild_id": "20",
+                    "author_id": mid,
+                    "author_is_bot": bool(parent) and bot,
+                    "reply_to_message_id": parent,
+                    "content": "The original" if not parent else "I agree",
+                    "timestamp": (now - timedelta(hours=age)).isoformat(),
+                },
+            )
+        )
+    callback = AsyncMock(return_value=EMPTY)
+    manager._ltm_summarizer_fn = callback
+    for hours in (24, 48, 24, 48):
+        asyncio.run(manager.summarize_recent_to_ltm(hours=hours))
+    texts = [call.args[0] for call in callback.await_args_list]
+    assert len(texts) == 2
+    assert "The original" in texts[0] and "I agree" in texts[0]
+    assert "I agree" not in texts[1]
+    manager._db.close()
+
+
+def test_background_window_survives_startup_and_stops_at_seven_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The five-minute wait must not lose the oldest new message. Keep the explicit manual window."""
+    birth = datetime.now(timezone.utc)
+    manager = RAGMemoryManager(str(tmp_path))
+    for age in (23 * 60 + 59, 169 * 60):
+        asyncio.run(
+            manager.add_to_channel_memory(
+                "10",
+                {
+                    "message_id": str(age),
+                    "guild_id": "20",
+                    "author_id": "5",
+                    "content": f"age {age}",
+                    "timestamp": (birth - timedelta(minutes=age)).isoformat(),
+                },
+            )
+        )
+    manager._db.close()
+    monkeypatch.setattr("rag_memory._utcnow", lambda: birth + timedelta(minutes=5))
+    manager = RAGMemoryManager(str(tmp_path))
+    callback = AsyncMock(return_value=EMPTY)
+    manager._ltm_summarizer_fn = callback
+    asyncio.run(manager.summarize_recent_to_ltm(hours=24))
+    callback.assert_not_awaited()
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=pytest.fail))
+    callback.assert_awaited_once()
+    assert "age 1439" in callback.await_args.args[0]
+    asyncio.run(manager.summarize_recent_to_ltm(hours=720, on_error=pytest.fail))
+    callback.assert_awaited_once()
+    manager._db.close()
+
+
+def test_bad_room_cannot_starve_other_rooms_or_retry_every_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persist the delay across restarts. Allow the next good room to finish."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    asyncio.run(populate(manager, "11", 201))
+    failures: list[RuntimeError] = []
+    callback = AsyncMock(side_effect=["bad JSON", RESPONSE, EMPTY])
+    manager._ltm_summarizer_fn = callback
+    assert asyncio.run(manager.summarize_recent_to_ltm(on_error=failures.append)) == 1
+    assert len(failures) == 1 and "channel 10" in str(failures[0])
+    assert isinstance(failures[0].__cause__, json.JSONDecodeError)
+    assert '"201"' in callback.await_args.args[0]
+    manager._db.close()
+    manager = RAGMemoryManager(str(tmp_path))
+    manager._ltm_summarizer_fn = callback
+    asyncio.run(manager.summarize_recent_to_ltm(on_error=failures.append))
+    assert callback.await_count == 2
+    future = datetime.now(timezone.utc) + timedelta(hours=2)
+    monkeypatch.setattr("rag_memory._utcnow", lambda: future)
+    asyncio.run(manager.summarize_recent_to_ltm(min_posts=40, on_error=failures.append))
+    assert callback.await_count == 3 and '"101"' in callback.await_args.args[0]
+    assert len(failures) == 1
+    manager._db.close()
+
+
+def test_large_room_yields_and_rechecks_only_its_batch(tmp_path: Path) -> None:
+    """Each room has one transcript scan. The second room must run before the first drains."""
+    manager = RAGMemoryManager(str(tmp_path))
+    for i in range(0, 90, 3):
+        asyncio.run(populate(manager, start=101 + i))
+    asyncio.run(populate(manager, "11", 201))
+    statements: list[str] = []
+    manager._db.set_trace_callback(statements.append)
+    callback = AsyncMock(return_value=EMPTY)
+    manager._ltm_summarizer_fn = callback
+    asyncio.run(manager.summarize_recent_to_ltm())
+    texts = [call.args[0] for call in callback.await_args_list]
+    assert sum("LEFT JOIN summary_inputs" in sql for sql in statements) == 2
+    assert len(texts) == 4 and '"201"' in texts[1]
+    manager._db.close()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_source_edit_retires_only_its_automatic_note(
+    tmp_path: Path, manual: bool
+) -> None:
+    """An old generated note stays archived. Operator replacements keep their own meaning."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    revised = {
+        "summary": "Hazel chose Thyme for her boat.",
+        "sources": [1],
+        "quote": "chose Thyme",
+    }
+    manager._ltm_summarizer_fn = AsyncMock(
+        side_effect=[RESPONSE, json.dumps({"facts": [revised]})]
+    )
+    asyncio.run(manager.summarize_recent_to_ltm())
+    mid = manager.get_long_term_memory()[0]["id"]
+    if manual:
+        assert asyncio.run(manager.edit_long_term_memory(mid, "The lake is frozen."))
+    asyncio.run(
+        manager.add_to_channel_memory(
+            "10",
+            {
+                "message_id": "101",
+                "author_id": "31",
+                "author": "Hazel",
+                "guild_id": "20",
+                "content": "I chose Thyme for my boat.",
+            },
+        )
+    )
+    assert asyncio.run(manager.summarize_recent_to_ltm()) == 1
+    current = [item["content"] for item in manager.get_long_term_memory()]
+    assert revised["summary"] in current and NOTE["summary"] not in current
+    old = manager._db.execute(
+        "SELECT kind, content FROM vectors WHERE id=?", (mid,)
+    ).fetchone()
+    if manual:
+        assert tuple(old) == ("ltm", "The lake is frozen.")
+    else:
+        assert tuple(old) == ("ltm_revision", NOTE["summary"])
+    manager._db.close()
+
+
+def test_blacklist_change_during_summary_prevents_commit(tmp_path: Path) -> None:
+    """Recheck eligibility after waiting for a provider response."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(populate(manager))
+    denied: set[str] = set()
+    manager._summary_input_allowed = lambda guild, channel, author, mid: (
+        mid not in denied
+    )
+
+    async def close_source(transcript: str, max_facts: int) -> str:
+        """A new blacklist entry takes effect during the call."""
+        denied.add("101")
+        return RESPONSE
+
+    manager._ltm_summarizer_fn = close_source
+    with pytest.raises(RuntimeError) as error:
+        asyncio.run(manager.summarize_recent_to_ltm())
+    assert "101" in str(error.value.__cause__)
+    assert not manager.get_long_term_memory()
+    manager._db.close()
+
+
+def test_human_phrase_cannot_change_authorship_on_insert_or_reopen(
+    tmp_path: Path,
+) -> None:
+    """Discord supplied an author. A joke must not turn a human into a bot."""
+    manager = RAGMemoryManager(str(tmp_path))
+    asyncio.run(
+        manager.add_to_channel_memory(
+            "10",
+            {
+                "message_id": "101",
+                "author_id": "31",
+                "author_is_bot": False,
+                "guild_id": "20",
+                "content": "bold of you to assume I like boats",
+            },
+        )
+    )
+    manager._db.close()
+    manager = RAGMemoryManager(str(tmp_path))
+    callback = AsyncMock(return_value=EMPTY)
+    manager._ltm_summarizer_fn = callback
+    asyncio.run(manager.summarize_recent_to_ltm())
+    callback.assert_awaited_once()
+    assert '"bot":false' in callback.await_args.args[0]
+    manager._db.close()

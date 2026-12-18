@@ -109,10 +109,12 @@ class _TurnObserver:
 
     def __init__(self) -> None:
         self._turns: dict[str, _Turn] = {}
+        self.test_message_ids: set[str] = set()
 
     def open(self, input_id: str, channel_id: str) -> _Turn:
         """Register an input before it is injected, so no turn can outrun it."""
         turn = _Turn(input_id=input_id, channel_id=channel_id)
+        self.test_message_ids.add(input_id)
         self._turns[input_id] = turn
         return turn
 
@@ -171,6 +173,7 @@ class _TurnObserver:
         message_key = str(message_id or "")
         if not message_key:
             return
+        self.test_message_ids.add(message_key)
         if message_key not in turn.delivered:
             turn.delivered.append(message_key)
         if notice:
@@ -402,6 +405,9 @@ class SmokeRuntime:
         """
         for path in sorted(self.settings.status_dir.glob("*.json")):
             record = SmokeRecord.from_json(read_json_object(path, "record"))
+            if record.notice_id:
+                self._observer.test_message_ids.add(record.notice_id)
+            self._observer.test_message_ids.update(record.delivered_ids)
             if record.status in TERMINAL_STATUSES:
                 continue
             record.status = "interrupted"

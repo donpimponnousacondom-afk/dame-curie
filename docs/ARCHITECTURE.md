@@ -59,15 +59,19 @@ Adding a long-term fact does not delete older facts. The archive has no row limi
 
 ### Conversation summaries
 
-The first pass starts five minutes after startup. It checks the last 24 hours. Every ten minutes, a channel with at least 40 pending posts gets another pass. The first check after 04:00 local time also takes smaller groups. Its window includes the time since the last full pass. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.
+The first pass starts five minutes after startup. Its initial window covers the 24 hours before database startup. Later passes use the last full checkpoint to cover a restart. Automatic catch-up stops at 168 hours. A channel with at least 40 pending posts qualifies every ten minutes. The first pass after 04:00 local time also takes smaller groups. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.
 
-Each public channel has separate batches. The input includes human messages and bot replies linked to those messages by Discord reply IDs. A bot reply can also have another linked reply as its parent. A tool record, DM or unconnected bot post supplies no input. This excludes automated exchanges between the test notice and the bot. A parent outside a batch can supply a short preview if it is in the input window.
+Each channel has separate batches. Root kept all existing server sources, including restricted channels, private threads and voice transcripts. DMs, blacklisted sources, recorded smoke turns and tool records do not supply input. Discord authorship identifies bot posts. A phrase in the message cannot change that identity.
 
-Each batch has up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. A note must cite numbered lines and quote text from at least one of them. The check confirms the citation. It cannot prove the interpretation. A bad answer stops the pass with the cause. The failed batch stays pending while its source messages remain available.
+A bot reply needs a chain back to a human message in this channel. The extractor resolves Discord reply IDs against retained posts, even outside the time window. Delivery also records the input ID for each confirmed answer chunk, including a progress edit. This does not create a Discord reply. A parent outside the batch supplies only a short preview.
 
-The notes keep the existing global visibility. Metadata records the channel, server, source post IDs, speaker IDs and time of the last cited post. The quoted text is checked in memory. An explicit edit to a note removes the old attribution. Earlier facts stay intact.
+The scheduler takes one batch per room in turn. Each batch contains up to 40 whole posts and normally at most 12,000 characters. An oversized post gets a separate batch. The main model uses its configured request parameters. It releases the background slot between batches. A note must cite numbered lines and quote at least six characters from one cited post. The check confirms the citation. It cannot prove the interpretation.
 
-The database commits new notes and input digests together, including when there are no new facts. The digest covers the post and its reply context. A restart can skip completed input. An edit can make a post eligible again. The database removes the receipt when the original leaves the transcript. The note can outlive that post. The separate REM loop stays off.
+A failure stops that room and reports its cause. Automatic processing waits one hour before it retries that room. Other rooms continue. An explicit command stops at the failure. Failed input stays pending while its source messages remain available in the window.
+
+The notes keep the existing global visibility. Metadata records the channel, server, source post IDs, speaker IDs and time of the last cited post. The extractor checks the quote in memory. An explicit edit to a note removes the old attribution.
+
+The database commits new notes and input digests together, including when there are no new facts. The digest covers the post and its original reply ID. Moving the window cannot change the digest. An edit to the source text retires the linked automatic note from recall and keeps its archived text. An operator replacement stays active. The database removes the receipt when the original leaves the transcript. The note can outlive that post. Earlier facts stay intact. The separate REM loop stays off.
 
 The tool directory maps eligible built-in names to groups. `more_tools` reports the available members. The admin tool `update_server_prompt` uses the current server or DM if the caller omits `server_id`. It requires `text`. An explicit empty string clears the prompt.
 

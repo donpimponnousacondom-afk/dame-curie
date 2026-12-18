@@ -601,6 +601,20 @@ def _owner_audio_input_enabled(owner) -> bool:
     return parse_bool(getattr(cfg, "ENABLE_AUDIO_INPUT", False), False)
 
 
+def _unresolved_reply_meta(message: object) -> dict[str, str]:
+    """Keep the original reply ID for a stored post even if Discord omitted the parent object."""
+    reference = getattr(message, "reference", None)
+    parent = getattr(reference, "message_id", None)
+    channel_id = getattr(getattr(message, "channel", None), "id", None)
+    if (
+        parent and getattr(reference, "resolved", None) is None
+        and getattr(reference, "channel_id", None) in (None, channel_id)
+        and not message_reference_is_forward(message)
+    ):
+        return {"reply_to_message_id": str(parent)}
+    return {}
+
+
 def _message_created_at_iso(message) -> str:
     dt = _coerce_utc_datetime(getattr(message, "created_at", None))
     return (dt or datetime.now(timezone.utc)).isoformat()
@@ -2117,6 +2131,22 @@ class DameCurieBot(commands.Bot):
             raise RuntimeError("Configured auxiliary provider is unavailable")
         return provider
 
+    def _summary_input_allowed(
+        self, guild: str, channel: str, author: str, message_id: str
+    ) -> bool:
+        """Apply the current blacklist and exclude recorded test deliveries, including explicit replies."""
+        observer = getattr(self, "_turn_observer", None)
+        if message_id in getattr(observer, "test_message_ids", ()):
+            return False
+        if not self._blacklist:
+            return True
+        if guild in self._blacklist or channel in self._blacklist:
+            return False
+        if author in self._blacklist and not self._is_admin(author):
+            return False
+        place = self.get_channel(int(channel)) if channel.isdecimal() else None
+        return place is None or not self._in_blacklisted_place(place)
+
     def _setup_memory(self):
         self.memory = RAGMemoryManager(
             data_dir=self.config.DATA_DIR, max_messages=self.config.MEMORY_MESSAGE_LIMIT
@@ -2127,12 +2157,14 @@ class DameCurieBot(commands.Bot):
             timeout = max(10, min(_safe_int(self._control.get("ai_timeout_seconds") or 3600, 3600), 7200))
             await self._acquire_ai_slot(timeout=timeout, key="summary")
             try:
-                response = await self._generate_response(summary_prompt(transcript, max_facts))
+                async with provider_round(self):
+                    response = await self._generate_response(summary_prompt(transcript, max_facts))
                 return str(response)
             finally:
                 await self._release_ai_slot()
 
         self.memory._ltm_summarizer_fn = _ltm_summarizer_fn
+        self.memory._summary_input_allowed = self._summary_input_allowed
         self.rem_log = RemEventLog(
             data_dir=self.config.DATA_DIR, max_events=self.config.REM_EVENT_BUFFER_MAX
         )
@@ -4048,8 +4080,7 @@ class DameCurieBot(commands.Bot):
             ]
         reply_builder = getattr(self, "_reply_meta_from_message", None)
         reply_meta = reply_builder(message) if callable(reply_builder) else {}
-        if reply_meta:
-            item.update(reply_meta)
+        item.update(reply_meta or _unresolved_reply_meta(message))
         if edited:
             item["edited_at"] = datetime.now(timezone.utc).isoformat()
         return item
@@ -5074,8 +5105,7 @@ class DameCurieBot(commands.Bot):
                 if mention_rows:
                     memory_item["mentions"] = mention_rows
                 reply_meta = self._reply_meta_from_message(message)
-                if reply_meta:
-                    memory_item.update(reply_meta)
+                memory_item.update(reply_meta or _unresolved_reply_meta(message))
                 try:
                     await self.add_message_to_memory(channel_id, memory_item, message)
                     if self.rem_log:
@@ -5816,8 +5846,7 @@ class DameCurieBot(commands.Bot):
                         hours = max(1, min(168, int(args.strip())))
                 await send_harness(self, message.channel, f"Checking new conversations from the last {hours}h.")
                 try:
-                    async with provider_round(self):
-                        added = await self.memory.summarize_recent_to_ltm(hours=hours)
+                    added = await self.memory.summarize_recent_to_ltm(hours=hours)
                 except (SummaryError, sqlite3.Error) as exc:
                     cause = describe_failure(exc)
                     logger.error("Manual conversation summary failed: %s", cause)
@@ -9096,29 +9125,24 @@ class DameCurieBot(commands.Bot):
 
     async def _conversation_summary_loop(self) -> None:
         """Flush small conversations at startup and after 04:00. Compact busy rooms every ten minutes."""
+        def report(exc: SummaryError) -> None:
+            """Send each failure to its own channel and leave the other rooms available."""
+            cause = describe_failure(exc)
+            logger.error("Conversation summary failed: %s", cause)
+            self._failure_notices.record(exc.channel_id, cause)
+
         await asyncio.sleep(300)
         last_flush = None
         while True:
-            now = datetime.now().astimezone()
-            flush = last_flush is None or (
-                now - timedelta(hours=4)
-            ).date() != (last_flush - timedelta(hours=4)).date()
-            # Include the time spent on the last pass and the wait for this tick.
-            hours = max(24, math.ceil((now - last_flush).total_seconds() / 3600)) if last_flush else 24
+            today = (datetime.now().astimezone() - timedelta(hours=4)).date()
             try:
-                async with provider_round(self):
-                    await self.memory.summarize_recent_to_ltm(
-                        hours=hours, min_posts=1 if flush else BATCH_POSTS
-                    )
-            except SummaryError as exc:
-                cause = describe_failure(exc)
-                logger.error("Conversation summary failed: %s", cause)
-                self._failure_notices.record(exc.channel_id, cause)
+                await self.memory.summarize_recent_to_ltm(
+                    min_posts=1 if last_flush != today else BATCH_POSTS, on_error=report
+                )
             except sqlite3.Error as exc:
                 logger.error("Reading conversations for summary failed: %s", describe_failure(exc))
             else:
-                if flush:
-                    last_flush = now
+                last_flush = today
             await asyncio.sleep(600)
 
     async def _memory_cleanup_loop(self):
@@ -12734,7 +12758,7 @@ class DameCurieBot(commands.Bot):
                     delivered_chunks.append(
                         (clean_chunks[0], str(sent_id) if sent_id is not None else None)
                     )
-                    record_delivery(self, message.channel, sent, response_metrics)
+                    record_delivery(self, message.channel, sent, response_metrics, reply_source=message)
 
                 transitioned = False
                 if chunks and chunks[0]:
@@ -12787,7 +12811,7 @@ class DameCurieBot(commands.Bot):
                                 (clean_chunks[i], str(sent_id) if sent_id is not None else None)
                             )
                             record_delivery(
-                                self, message.channel, sent, response_metrics
+                                self, message.channel, sent, response_metrics, reply_source=message
                             )
                 finally:
                     reply_delivered = bool(delivered_chunks)
