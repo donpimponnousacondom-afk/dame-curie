@@ -123,6 +123,8 @@ def test_actual_bot_constructor_keeps_state_outside_read_only_source(
         "DAME_CURIE_SITE_DIR": str(state / "sites"),
         "DAME_CURIE_PROMPTS_DIR": str(state / "prompts") if external_prompts else "",
         "DISCORD_TOKEN": "synthetic-constructor-token-never-used",
+        "DISCORD_CLIENT_PLATFORM": "Linux",
+        "DISCORD_CLIENT_CHROME_VERSION": "152",
         "COMMAND_PREFIX": command_prefix,
         "DAME_CURIE_PARALLEL_API_KEY": "synthetic-parallel-key" if external_prompts else "",
         "DAME_CURIE_ADMIN_PASSWORD": "synthetic-constructor-password-never-used",

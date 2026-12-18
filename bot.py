@@ -317,7 +317,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     close_shared_session,
 )
 from captcha_solver import CaptchaSolveError, build_solver  # noqa: E402
-from config import Config, ENV_FILE, INHERITED_ENVIRONMENT  # noqa: E402
+from config import CHROME_PLATFORMS, ENV_FILE, INHERITED_ENVIRONMENT, Config, chrome_tls_target  # noqa: E402
 from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
@@ -1470,6 +1470,15 @@ def _short_turn_settings_error(control: dict) -> str | None:
             f"it is {repr(max_chars)[:40]}"
         )
     return None
+
+
+class ChromeHeaders(discord.HeadersContext):
+    """Chrome identity whose TLS fingerprint has the same Chrome version as its user agent."""
+
+    @property
+    def impersonate(self) -> str:
+        """Return the curl_cffi fingerprint of the configured Chrome version."""
+        return chrome_tls_target(self.platform, self.browser_major_version)
 
 
 class DameCurieBot(commands.Bot):
@@ -7612,6 +7621,42 @@ class DameCurieBot(commands.Bot):
         if getattr(exception, "should_serve_invisible", False):
             parts.append("invisible=1")
         return " | ".join(parts)
+
+    async def headers_context(self) -> discord.HeadersContext:
+        """Build the Chrome identity that bot.env selects.
+
+        discord.py-self calls it once, before the first request to Discord.
+        """
+        platform = self.config.DISCORD_CLIENT_PLATFORM
+        version = int(self.config.DISCORD_CLIENT_CHROME_VERSION)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            data = await discord.HeadersContext.fetch_api_properties(
+                session,
+                "web",
+                browser="chrome",
+                platform=CHROME_PLATFORMS[platform],
+                proxy=self.http.proxy,
+                proxy_auth=self.http.proxy_auth,
+            )
+        api = data["properties"]
+        if (api["os"], api["browser"]) != (platform, "Chrome"):
+            raise RuntimeError(
+                f"Info API returned {api['os']} {api['browser']} properties for {platform} Chrome."
+            )
+        # The info API gives the current build number and Chrome version.
+        # She keeps the build number and shows the configured version.
+        properties = {
+            **api,
+            "browser_user_agent": discord.HeadersContext.format_chromium_user_agent(version, platform),
+            "browser_version": f"{version}.0.0.0",
+        }
+        return ChromeHeaders(
+            platform=platform,
+            browser_type="chrome",
+            browser_major_version=version,
+            super_properties=properties,
+            extra_gateway_properties=data["extra_gateway_properties"],
+        )
 
     async def _handle_captcha(self, exception, _client):
         """Global captcha handler. discord.py-self calls it as handler(exception, client)."""

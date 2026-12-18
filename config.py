@@ -28,6 +28,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import ClassVar
 
+from curl_cffi.requests.impersonate import BrowserType
 from dotenv.main import load_dotenv
 
 from provider_settings import parse_provider_settings
@@ -132,6 +133,15 @@ def _first_env(*names: str, default: str = "") -> str:
         if value is not None and value.strip():
             return value.strip()
     return default
+
+
+# Info API platform names of the Chrome identity that Discord sees.
+CHROME_PLATFORMS = {"Windows": "windows", "macOS": "mac", "Linux": "linux"}
+
+
+def chrome_tls_target(platform: str, version: int) -> str:
+    """Return the curl_cffi fingerprint name of Chrome `version` on `platform`."""
+    return f"chrome{version}_macos" if platform == "macOS" else f"chrome{version}"
 
 
 IMAGE_FEATURE_NAMES = frozenset({"gif", "svg", "markup"})
@@ -245,6 +255,9 @@ def _feature_env(
 
 class Config:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+    # The Chrome identity that she shows to Discord. No default: root selects it.
+    DISCORD_CLIENT_PLATFORM = os.getenv("DISCORD_CLIENT_PLATFORM", "").strip()
+    DISCORD_CLIENT_CHROME_VERSION = os.getenv("DISCORD_CLIENT_CHROME_VERSION", "").strip()
 
     locals().update(parse_provider_settings(os.environ, require_primary=False))
 
@@ -502,6 +515,23 @@ class Config:
             raise ValueError(
                 "DISCORD_TOKEN is required. Run ./setup.sh, or set it in .env, "
                 "then start the bot again."
+            )
+        if cls.DISCORD_CLIENT_PLATFORM not in CHROME_PLATFORMS:
+            raise ValueError(
+                "DISCORD_CLIENT_PLATFORM must be Windows, macOS or Linux, "
+                f"not {cls.DISCORD_CLIENT_PLATFORM!r}."
+            )
+        if not cls.DISCORD_CLIENT_CHROME_VERSION.isdecimal():
+            raise ValueError(
+                "DISCORD_CLIENT_CHROME_VERSION must be a Chrome major version, "
+                f"not {cls.DISCORD_CLIENT_CHROME_VERSION!r}."
+            )
+        target = chrome_tls_target(cls.DISCORD_CLIENT_PLATFORM, int(cls.DISCORD_CLIENT_CHROME_VERSION))
+        if target not in {browser.value for browser in BrowserType}:
+            raise ValueError(
+                f"curl_cffi has no TLS fingerprint {target} for "
+                f"DISCORD_CLIENT_PLATFORM={cls.DISCORD_CLIENT_PLATFORM} and "
+                f"DISCORD_CLIENT_CHROME_VERSION={cls.DISCORD_CLIENT_CHROME_VERSION}."
             )
         if not cls.OPENAI_BASE_URL:
             raise ValueError(
