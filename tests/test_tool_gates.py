@@ -97,8 +97,12 @@ def test_dispatch_respects_shell_actor_after_fetch(
     assert shell_commands == (["printf synthetic", "printf direct"] if allowed else [])
 
 
-def test_ordinary_chat_still_travels_light():
-    assert not DameCurieBot._ACTION_TOOL_HINT_RE.search("lol yeah exactly")
+def test_history_tools_do_not_depend_on_action_words() -> None:
+    """Use the same catalog for banter and an explicit request for help."""
+    bot = SimpleNamespace(_control={}, tools={"search_transcript": object(), "search_messages": object()})
+    bot._compatible_tool_names = DameCurieBot._compatible_tool_names.__get__(bot)
+    for words in ("lol yeah exactly", "search for the quote", "write code for my website"):
+        assert DameCurieBot._turn_tool_names(bot, "discord", content=words) == set(bot.tools)
 
 
 def test_only_root_and_the_listed_users_are_admins() -> None:

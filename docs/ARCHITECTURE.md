@@ -55,7 +55,7 @@ Discord `list_channels` finds readable text channels and active threads by name 
 
 A phrase alone checks up to 100 posts here and 50 in each other readable server text channel. Each search reads at most three rooms at once. The newest matches show the source channel, author, message ID and matching passage. Footers can match. The counts exclude the current request. The bot checks its own history permissions and the blacklist. A failed scan returns the cause. A miss does not establish that someone never spoke.
 
-For earlier exchanges, try `search_transcript` with the speaker's name or ID in `author`. Use a phrase or local date to narrow the results. Live and stored search label the bot's own replies with `you/`. A quotation needs the original speaker's words. Global notes provide summaries.
+For earlier exchanges, including earlier today, try `search_transcript` with the speaker's name or ID in `author`. A filtered live miss suggests this tool only when it is available. The catalog omits it when the history limit is zero. Live search refuses unknown filters before it reads any channel. Use a phrase or local date to narrow the results. Live and stored search label the bot's own replies with `you/`. A quotation needs the original speaker's words. Global notes provide summaries.
 
 A retained search can use a phrase without an author. A server search includes the current chat, readable text rooms and active threads. A DM search stays in that DM. A channel ID selects one room. It can resolve an archived thread. The search checks room access and source eligibility. It asks Discord to confirm access to selected private threads and uncached targets. It excludes tool rows, the current request and identified smoke messages.
 

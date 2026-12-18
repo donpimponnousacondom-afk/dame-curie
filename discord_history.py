@@ -11,6 +11,7 @@ import discord
 from error_reporting import capture_incident, describe_failure
 from response_observability import FOOTER_MARKER, discord_message_excerpt
 from tools import Tool
+from utils import _safe_int
 
 PAGE_SIZE = 100
 OTHER_PAGE_SIZE = 50
@@ -136,17 +137,32 @@ class ListChannelsTool(Tool):
         return "\n".join(lines)
 
 
+def transcript_disabled_reason(control: dict) -> str:
+    """Keep the live tool suggestions, catalog and retained search in agreement."""
+    if "search_transcript" in (control.get("disabled_tools") or ()):
+        return "search_transcript is disabled"
+    if _safe_int(control.get("memory_history_messages"), 40) <= 0:
+        return "The history limit is zero. Transcript lookup is off."
+    return ""
+
+
 class SearchMessagesTool(Tool):
     """Read live Discord history with the scope visible in every response."""
 
     def get_description(self) -> str:
         """Explain how to read a room even without knowing words from its messages."""
         return (
-            "Read live Discord posts. For the latest in a mentioned room, use channel_id alone. "
-            "Without filters, read here. Add author_id or before_id to filter or page in one room. "
-            "A query alone searches literal text and footers in recent readable text channels on this server. "
-            "A name matches text, not the speaker. A miss cannot establish absence."
+            "Read the latest live Discord posts. Use channel_id alone for another room, or omit for here. "
+            f"Filters check one page of up to {PAGE_SIZE} posts. A query alone checks this page and up to "
+            f"{OTHER_PAGE_SIZE} posts in each other readable text channel. It matches text and footers. "
+            "A miss cannot establish absence."
         )
+
+    def _history_hint(self) -> str:
+        """A filtered miss can have a cheaper alternative to paging live Discord."""
+        if "search_transcript" not in getattr(self.bot, "tools", {}) or transcript_disabled_reason(self.bot._control):
+            return ""
+        return " For earlier posts try search_transcript by author or phrase in one scan."
 
     async def _server(self, message: discord.Message, phrase: str, limit: int) -> str:
         """Bound concurrent reads, without letting local matches exclude later rooms."""
@@ -176,10 +192,7 @@ class SearchMessagesTool(Tool):
             f"(up to {OTHER_PAGE_SIZE} each). "
         )
         if not results:
-            return (
-                coverage
-                + "No matches on these pages. For a specific room use channel_id."
-            )
+            return coverage + "No matches on these pages." + self._history_hint()
         return (
             coverage
             + f"{matched} matches on these pages, newest {len(results)} shown.\n"
@@ -197,6 +210,8 @@ class SearchMessagesTool(Tool):
         **kwargs: object,
     ) -> str:
         """A specified room always stays local to the current server. Never substitute a different room."""
+        if kwargs:
+            return f"Error: unknown live history filters {', '.join(sorted(kwargs))}. Use author_id for a speaker ID."
         try:
             target = _discord_id("channel_id", channel_id)
             author = _discord_id("author_id", author_id)
@@ -220,7 +235,10 @@ class SearchMessagesTool(Tool):
             size = PAGE_SIZE if phrase or author else cap + 1
             page = Page(channel, size)
             await page.read(str(message.id), phrase, author, before)
-            return _room_result(page, cap, phrase, target is None, self.bot.user.id)
+            result = _room_result(page, cap, phrase, target is None, self.bot.user.id)
+            if not page.matches and (phrase or author or before):
+                result += self._history_hint()
+            return result
         except (
             ValueError,
             TypeError,

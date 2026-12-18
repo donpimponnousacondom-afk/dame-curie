@@ -748,6 +748,8 @@ def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot)
     tools = work_bot._build_openai_tools(message=request)
     system = work_bot._tool_system_prompt(message=request)
     assert "start with search_transcript" in system
+    assert "earlier today" in system and "post ID" in system
+    assert "channel_id" in system and "only the requested words" in system
     assert "Set author to the speaker's ID when known" in system
     assert "Check the ID before quoting an ambiguous name." in system
     assert "Quote only the speaker's own words" in system
@@ -770,6 +772,14 @@ def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot)
     }
     assert spec["parameters"]["additionalProperties"] is False
     assert "[returns output]" in spec["description"]
+    assert "one scan" in spec["description"]
+    live = next(t["function"] for t in tools if t["function"]["name"] == "search_messages")
+    assert "100" in live["description"] and "50" in live["description"]
+    assert live["parameters"]["additionalProperties"] is False
+    work_bot._control["memory_history_messages"] = 0
+    assert "search_transcript" not in work_bot._tool_system_prompt(message=request)
+    assert "search_transcript" not in [t["function"]["name"] for t in work_bot._build_openai_tools(message=request)]
+    work_bot._control["memory_history_messages"] = 40
     work_bot._control["disabled_tools"] = ["search_transcript"]
     assert "search_transcript" not in work_bot._tool_system_prompt(message=request)
     assert "search_transcript" not in [t["function"]["name"] for t in work_bot._build_openai_tools(message=request)]

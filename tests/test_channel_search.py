@@ -51,6 +51,49 @@ def setup(*others: SimpleNamespace) -> tuple[SearchMessagesTool, SimpleNamespace
     return SearchMessagesTool(bot), current
 
 
+@pytest.mark.parametrize("filters", [
+    {"query": "missing"},
+    {"channel_id": "48", "query": "missing"},
+    {"channel_id": "48", "author_id": "332"},
+    {"channel_id": "48", "before_id": "100"},
+])
+def test_filtered_miss_points_to_retained_posts_only_when_available(filters: dict[str, str]) -> None:
+    """An empty live page should not encourage repeated paging past an older exchange."""
+    other = room(48, *(message("rain", message_id=i, author_id=9) for i in range(260, 100, -1)))
+    tool, request = setup(other)
+    tool.bot.tools = {"search_messages": tool, "search_transcript": Mock()}
+    for controls in ({}, {"disabled_tools": ["search_transcript"]}, {"memory_history_messages": 0}):
+        tool.bot._control.update(memory_history_messages=40, disabled_tools=[])
+        tool.bot._control.update(controls)
+        result = asyncio.run(tool.execute(request, **filters))
+        assert "No matches" in result
+        assert ("search_transcript" in result) is (not controls)
+        if "channel_id" in filters and "before_id" not in filters:
+            assert "before_id=161" in result
+    del tool.bot.tools["search_transcript"]
+    tool.bot._control["memory_history_messages"] = 40
+    assert "search_transcript" not in asyncio.run(tool.execute(request, **filters))
+
+
+def test_latest_posts_do_not_prompt_an_archive_search() -> None:
+    """An empty room and a successful lookup both finish without suggesting more work."""
+    tool, request = setup(room(48), room(49, message("rain", message_id=100)))
+    tool.bot.tools = {"search_messages": tool, "search_transcript": Mock()}
+    for filters in ({"channel_id": "48"}, {"channel_id": "49"}, {"query": "rain"}):
+        result = asyncio.run(tool.execute(request, **filters))
+        assert "search_transcript" not in result and not result.startswith("Error")
+
+
+def test_unknown_live_filter_cannot_silently_change_the_search() -> None:
+    """The wrong author parameter must not turn a single-speaker check into a room scan."""
+    other = room(48, message("rain", message_id=100))
+    tool, request = setup(other)
+    result = asyncio.run(tool.execute(request, query="rain", author="Ash"))
+    assert result.startswith("Error") and "author" in result and "author_id" in result
+    request.channel.history.assert_not_called()
+    other.history.assert_not_called()
+
+
 def test_open_a_room_without_guessing_a_word() -> None:
     """An explicit channel reads just that room, even without a query."""
     posts = [message(f"from the dock {n}", message_id=n) for n in range(722, 711, -1)]

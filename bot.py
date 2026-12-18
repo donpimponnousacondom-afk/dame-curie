@@ -409,7 +409,7 @@ from rag_memory import (  # noqa: E402
 from job_routing import JobProvider, create_job_provider, parse_background_request, resolve_job_endpoint  # noqa: E402
 from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E402
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
-from discord_history import ListChannelsTool, _history_error  # noqa: E402 - load after the voice patch
+from discord_history import ListChannelsTool, _history_error, transcript_disabled_reason  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
 from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool, watcher_status  # noqa: E402 - load after the voice patch
 from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
@@ -2236,8 +2236,8 @@ class DameCurieBot(commands.Bot):
         self.tools["leave_server"] = LeaveServerTool(self)
         self.tools["context_status"] = ContextStatusTool(self)
         self.tools["search_notes"] = SearchNotesTool(self)
-        self.tools["search_transcript"] = SearchTranscriptTool(self)
         self.tools["manage_note"] = ManageNoteTool(self)
+        self.tools["search_transcript"] = SearchTranscriptTool(self)
         self.tools["search_messages"] = SearchMessagesTool(self)
         self.tools["list_channels"] = ListChannelsTool(self)
         self.tools["set_nickname"] = SetNicknameTool(self)
@@ -14301,31 +14301,6 @@ class DameCurieBot(commands.Bot):
             names.discard("post_update")
         return names
 
-    # Words that mean the turn wants something DONE, not discussed. Any hit and
-    # the full catalog ships. Deliberately over-inclusive: a false positive
-    # costs tokens, a false negative costs the model a tool it needed.
-    _ACTION_TOOL_HINT_RE = re.compile(
-        r"(?i)\b("
-        r"make|build|create|generate|draw|render|design|code|write|program|"
-        r"deploy|publish|host|ship|"
-        r"site|website|webpage|web\s*page|page|html|css|landing|portfolio|"
-        r"dashboard|app|backend|api|server|"
-        r"edit|update|change|fix|patch|rewrite|redo|tweak|delete|remove|"
-        r"rename|move|clear|purge|wipe|reset|"
-        r"send|post|upload|attach|share|forward|dm|inbox|"
-        r"ban|kick|mute|unmute|timeout|unban|warn|jail|"
-        r"role|roles|perm|perms|permission|channel|category|thread|invite|"
-        r"server|guild|nick|nickname|avatar|status|presence|activity|playing|"
-        r"emoji|sticker|poll|pin|pinned|"
-        r"run|exec|execute|shell|bash|script|command|install|"
-        r"file|files|attachment|download|"
-        r"vc|voice|call|join|leave|mic|speak|say\s+it|tts|"
-        r"sleep|nap|wake|"
-        r"remember|forget|memory|personality|prompt|"
-        r"tool|tools"
-        r")\b"
-    )
-
     def _lean_chat_turn(self, message, content: str | None = None) -> bool:
         """Gated catalogs are gone: every turn sees every registered tool.
 
@@ -14370,6 +14345,8 @@ class DameCurieBot(commands.Bot):
             names.discard("spawn_background")
         if "send_message" in disabled:
             names.discard("post_update")
+        if transcript_disabled_reason(self._control):
+            names.discard("search_transcript")
         names = {name for name in names if name not in disabled}
         return {name for name in names if tool_authorized(self, message, name)}
 
@@ -15908,7 +15885,7 @@ class DameCurieBot(commands.Bot):
             else f"#{channel_name}"
         )
         dynamic_parts.append(
-            f"Memory scope: the transcript and recap here cover {scope_channel_label} ({channel_id}). "
+            f"Memory scope: the recent chat and recap here cover {scope_channel_label} ({channel_id}). "
             "Selected notes and older posts may come from other rooms. A gap in these excerpts does not prove absence."
         )
         watch_prompt = getattr(self, "_conversation_watch_prompt", None)
