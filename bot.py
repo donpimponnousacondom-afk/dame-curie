@@ -7626,7 +7626,7 @@ class DameCurieBot(commands.Bot):
                     invisible=getattr(exception, "should_serve_invisible", False),
                 )
             except Exception as e:
-                logger.error("auto captcha solve failed: %s", e)
+                logger.error("auto captcha solve failed: %s", describe_failure(e))
                 # The tool reports the challenge and names this cause.
                 raise exception from e
         # Surface the original challenge to the caller (tool reports it).

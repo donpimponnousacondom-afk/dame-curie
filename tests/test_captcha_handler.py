@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -128,3 +129,19 @@ def test_join_server_redacts_the_solver_key_in_the_failure():
 
     assert "Auto-solver failed: CaptchaSolveError: 2captcha: request failed" in result
     assert "synthetic-solver-key-0123456789" not in result
+
+
+def test_a_failed_solver_is_logged_without_its_key(caplog):
+    register_secrets(["synthetic-solver-key-9876543210"])
+    failure = CaptchaSolveError(
+        "2captcha: request failed: 302, message='Too many redirects', "
+        "url='https://2captcha.com/in.php?key=synthetic-solver-key-9876543210'"
+    )
+    client = _client_with_handler(SimpleNamespace(solve=AsyncMock(side_effect=failure)))
+
+    with caplog.at_level(logging.ERROR), pytest.raises(Challenge):
+        asyncio.run(discord.Client.handle_captcha(client, Challenge()))
+
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "auto captcha solve failed: CaptchaSolveError: 2captcha" in logged
+    assert "synthetic-solver-key-9876543210" not in logged
