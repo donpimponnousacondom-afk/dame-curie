@@ -49,7 +49,7 @@ Semantic recall can also find an older post by the named speaker about the curre
 
 The five older message previews share 1,500 characters of text. Up to five linked messages can share the space of two previews. If both the speaker and Dame Curie took part, they can use four. Unused topic slots can also hold linked messages. All labels and text must fit the tier budget. Under pressure, keep the newest contiguous part of the exchange.
 
-Chat checks the visibility and expiry of shared notes before it ranks them. Discord references, topic tags and distinctive words in the question determine the order. Other personal and room notes follow in importance order. The item limit applies after ranking. Each note shows its scope and when the system saved it. Other callers keep their importance order.
+Chat checks the visibility and expiry of shared notes before it ranks them. Discord references, topic tags and distinctive words in the question determine the order. Other personal and room notes follow in importance order. The item limit applies after ranking. Each note shows its scope and origin. It uses the post time when available, otherwise the save time. Other callers keep their importance order.
 
 Discord `list_channels` finds readable text channels and active threads by name in this server. Use `search_messages(channel_id=...)` for the latest posts in a channel or thread, including an archived thread with a known ID. An author, phrase or earlier page can use that same target. Without a target, an `author_id` or `before_id` keeps the search here. A direct message has no server directory.
 
@@ -72,6 +72,14 @@ The chat prompt reads channel headers in one SQLite snapshot. It loads bodies fo
 Every semantic search selects eligible rows from SQLite again. It scores those rows against the turn's query vector. The process can reuse unchanged rows and vector lengths within 8,192 entries and a 48 MiB content budget. A scan that exceeds the estimated capacity reads directly without displacing smaller cached searches. Temporary triggers evict local writes. A database version change clears the cache after a write from another connection. An open transaction reads directly without publishing its changes to the cache.
 
 Shared recall reuses parsed metadata and terms by value. Text and tags over 1,024 characters bypass the terms cache. Larger metadata also bypasses its cache. It checks visibility, expiry and query relevance on each call. The graph uses a case-insensitive name index for whole tokens.
+
+### Fact watcher
+
+The watcher selects individual messages for a background check. It uses the auxiliary profile, with the configured main profile as the default. The separate conversation summarizer uses the main profile. A receipt for one process does not confirm a write by the other.
+
+Each room keeps its admitted posts in order. A waiting foreground reply takes priority. An edit replaces the queued text and invalidates a request for the previous version. A deletion withdraws the pending check. The queue includes active work and holds up to 256 posts across 20 workers. Each unused worker reserves one slot for a new room. Waiting rooms get a turn before a worker resumes a backlog. An overflow reports the affected post in the log and the next prompt. Pending checks are in memory and stop on restart. The prompt and `context_status` show the room's pending count.
+
+A profile copy uses the embedding from the copy and the current shared note for its text, visibility and expiry. Deleting the shared note also removes that copy from recall. Profile facts already in the prompt do not consume shared note slots again. Graph hints identify chat extraction or site indexing. They are separate from notes.
 
 ### Global note changes
 

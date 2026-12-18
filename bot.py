@@ -235,6 +235,7 @@ from concurrency_safety import (  # noqa: E402
 from message_pipeline import (  # noqa: E402
     InboundDedup,
     ReplyQueue,
+    WatcherPost,
     Watermarks,
 )
 from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before these imports
@@ -410,7 +411,7 @@ from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E4
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool, _history_error  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
-from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool  # noqa: E402 - load after the voice patch
+from memory_tools import ContextStatusTool, ManageNoteTool, SearchNotesTool, watcher_status  # noqa: E402 - load after the voice patch
 from note_recall import NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
@@ -519,6 +520,10 @@ logger = logging.getLogger(__name__)
 # Ceiling on remembered per-room watch state. Eviction costs a room one
 # default-length watch window and nothing else.
 _MAX_WATCH_STATES = 300
+
+# Retain a bounded backlog without increasing the number of concurrent watchers.
+_MAX_CONTEXT_WORKERS = 20
+_MAX_PENDING_EXTRACTIONS = 256
 
 # Every one of these is keyed by channel or user and written on the hot path.
 # None of them had an eviction rule, so each was a slow leak proportional to
@@ -1234,6 +1239,23 @@ def _recall_age_label(when: str, what: str, gaps: list[str]) -> str:
     return f" [~{age_days}d ago]" if age_days >= 1 else " [today]"
 
 
+def _context_note_line(fact: dict, gaps: list[str]) -> str:
+    """Keep automatic summaries distinct from direct quotes and administrator notes."""
+    if fact.get("source_kind") == "admin":
+        origin = "admin note"
+    elif fact.get("source_message_id") or fact.get("source_kind") in ("guild", "dm", "group", "unknown"):
+        origin = "automatic summary"
+    else:
+        origin = "saved note"
+    source = fact.get("source_timestamp")
+    post_time = _format_context_timestamp(source, relative=False) if source else ""
+    if post_time:
+        stamp = f" [post {post_time}]"
+    else:
+        stamp = _recall_age_label(source or fact.get("timestamp"), "a saved note", gaps)
+    return f"[{origin}]{stamp} {str(fact['content']).strip()}"
+
+
 # Root, 1 November 2026: the bot reads no intent from the words of a reply.
 # The structure of a response decides: send_message is the answer that ends
 # the turn, and text written beside working tool calls is a progress update
@@ -1641,6 +1663,7 @@ class DameCurieBot(commands.Bot):
             max_directed=8,
             max_age=300.0,
             on_drop=self._on_reply_queue_drop,
+            on_idle=self._flush_deferred_context_extraction,
         )
         # Detached background sub-agent jobs for long tasks (sites, builds,
         # research). A job frees the channel turn immediately and delivers
@@ -1809,19 +1832,13 @@ class DameCurieBot(commands.Bot):
         self._recorded_rem_msg_ids: set[int] = (
             set()
         )  # "message_id" dedup for REM events
-        self._context_tasks: set[asyncio.Task] = set()
+        self._context_tasks: dict[asyncio.Task[None], str] = {}
         # Fire-and-forget presence/housekeeping tasks. The loop keeps only a
         # weak reference to a running task, so anything not held here can be
         # garbage-collected mid-await and silently never finish.
         self._detached_tasks: set[asyncio.Task] = set()
-        # channel_id -> latest message deferred for context extraction. When the
-        # bot is mid-turn (replying / running a tool) in a room we DON'T fire the
-        # context watcher immediately - it would contend for AI slots and flood
-        # the channel with "watcher" calls. Instead we stash the newest message
-        # here and flush it once the turn finishes (see
-        # _flush_deferred_context_extraction). Only the LATEST message per channel
-        # is kept, so a burst collapses to one follow-up extract.
-        self._deferred_context: dict[str, Any] = {}
+        # Each room retains its admitted messages in order, including the active one.
+        self._deferred_context: dict[str, dict[str, WatcherPost]] = {}
         self._vc_sinks: dict[int, Any] = {}
         self._incoming_call_seen: set[int] = set()
         self._vc_text_channels: dict[int, discord.abc.Messageable] = {}
@@ -4178,6 +4195,12 @@ class DameCurieBot(commands.Bot):
         channel_id = str(
             getattr(payload, "channel_id", None) or data.get("channel_id") or ""
         )
+        # A queued original can supply fields omitted from a partial gateway edit.
+        # Treat it like a cache hit so it cannot commit while Discord fetches the edit.
+        if cached is None and data:
+            entry = getattr(self, "_deferred_context", {}).get(channel_id, {}).get(message_id)
+            if entry is not None:
+                cached = entry.message
         channel = getattr(cached, "channel", None)
         getter = getattr(self, "get_channel", None)
         if channel_id and callable(getter):
@@ -4638,6 +4661,11 @@ class DameCurieBot(commands.Bot):
             snapshots = self._message_snapshots
 
         channel_id = str(getattr(getattr(message, "channel", None), "id", "") or "")
+        pending = getattr(self, "_deferred_context", {}).get(channel_id, {})
+        if mid in pending:
+            # The worker compares identity before it commits an answer.
+            previous_post = pending[mid]
+            pending[mid] = WatcherPost(message, previous_post.score, previous_post.ready)
         author = getattr(message, "author", None)
         if DameCurieBot._author_is_self(self, message):
             record_delivered_footer(self, message.channel, message, replace=True)
@@ -4818,6 +4846,7 @@ class DameCurieBot(commands.Bot):
     async def on_message_edit(self, before, after):
         """Keep transcript/visual context current without answering the edit."""
         if ignore_operator_message(self, before) or ignore_operator_message(self, after):
+            DameCurieBot._discard_context_posts(self, after.channel.id, (after.id,))
             return
         self._dispatch_plugin_event("on_message_edit", before, after)
         try:
@@ -4841,7 +4870,10 @@ class DameCurieBot(commands.Bot):
                 with contextlib.suppress(Exception):
                     loader()
             message = await self._message_from_raw_update(payload)
-            if message is not None and not ignore_operator_message(self, message):
+            if message is not None:
+                if ignore_operator_message(self, message):
+                    DameCurieBot._discard_context_posts(self, message.channel.id, (message.id,))
+                    return
                 await self._refresh_edited_message(message)
         except asyncio.CancelledError:
             raise
@@ -4891,7 +4923,20 @@ class DameCurieBot(commands.Bot):
                     getattr(getattr(message, "channel", None), "id", "?"),
                 )
 
-    async def _on_message_impl(self, message):
+    async def _on_message_impl(self, message: Any) -> None:
+        """Release an admitted check only after reception has queued any foreground reply."""
+        try:
+            await DameCurieBot._receive_message(self, message)
+        finally:
+            channel_id = str(message.channel.id)
+            pending = getattr(self, "_deferred_context", {}).get(channel_id, {})
+            entry = pending.get(str(message.id))
+            if entry is not None and not entry.ready:
+                entry.ready = True
+                self._flush_deferred_context_extraction(channel_id)
+
+    async def _receive_message(self, message: Any) -> None:
+        """Apply the inbound checks, store the post and route the foreground reply."""
         apply_provider_reload(self)
         if is_private_error_report(message, getattr(getattr(self, "user", None), "id", None)):
             return
@@ -4998,6 +5043,9 @@ class DameCurieBot(commands.Bot):
         if not message_has_visible_payload(message):
             return
 
+        # Reserve its place before any await. An edit or deletion may arrive during a fetch.
+        self._maybe_schedule_context_extraction(message, receiving=True)
+
         # Resolve the referenced message before acquiring the channel lock so
         # the same-user interrupt below can tell whether this is a reply to
         # Dame Curie, and so the lock isn't held during the fetch.
@@ -5072,7 +5120,11 @@ class DameCurieBot(commands.Bot):
                 channel_id,
             )
         try:
-            if self._control.get("store_memory", True):
+            # MESSAGE_UPDATE may already have written the newer version during the parent fetch.
+            newer = getattr(self, "_message_snapshots", {}).get(str(message.id))
+            if newer is not None:
+                message = DameCurieBot._preserve_input_actor(message, newer)
+            elif self._control.get("store_memory", True):
                 memory_content = message.content or ""
                 if message.attachments:
                     attachment_names = []
@@ -5155,7 +5207,6 @@ class DameCurieBot(commands.Bot):
                     )
                     logger.warning(failure)
                     self._failure_notices.record(channel_id, failure)
-            self._maybe_schedule_context_extraction(message)
         finally:
             # The critical section ends here. Everything below - media
             # downloads, gating, and the reply itself - runs unlocked, so a
@@ -7930,7 +7981,16 @@ class DameCurieBot(commands.Bot):
     async def on_message_delete(self, message):
         if message.id in getattr(self, "_forward_delete_ids", ()):
             return
+        DameCurieBot._discard_context_posts(self, message.channel.id, (message.id,))
         self._dispatch_plugin_event("on_message_delete", message)
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        """Discard a pending post even if the Discord message cache has expired."""
+        self._discard_context_posts(payload.channel_id, (payload.message_id,))
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        """Discard pending posts that Discord removed together."""
+        self._discard_context_posts(payload.channel_id, payload.message_ids)
 
     async def on_guild_channel_create(self, channel):
         """A channel was created in a server Dame Curie is in.
@@ -8654,43 +8714,131 @@ class DameCurieBot(commands.Bot):
             return True
         return channel_id in (getattr(self, "_replying_channels", None) or set())
 
-    def _flush_deferred_context_extraction(self, channel_id: str) -> None:
-        """Run the latest deferred extract once a turn completes."""
-        message = (getattr(self, "_deferred_context", None) or {}).pop(
-            str(channel_id), None
+    def _context_turn_pending(self, channel_id: str) -> bool:
+        """Include new replies that have not yet entered the foreground handler."""
+        return (
+            self._channel_turn_active(channel_id)
+            or self._reply_queue.active(channel_id)
+            or bool(self._reply_queue.depth(channel_id))
         )
-        if message is None:
-            return
-        self._maybe_schedule_context_extraction(message)
 
-    def _maybe_schedule_context_extraction(self, message):
+    def _discard_context_posts(self, channel_id: int, ids: Collection[int]) -> None:
+        """Release completed or withdrawn posts without leaving empty room queues."""
+        room = str(channel_id)
+        pending = getattr(self, "_deferred_context", {}).get(room)
+        if pending:
+            for mid in ids:
+                pending.pop(str(mid), None)
+            if not pending:
+                del self._deferred_context[room]
+
+    def _context_extraction_allowed(self, message: Any, score: float) -> bool:
+        """Recheck current controls without scoring a queued post against later traffic."""
+        return (
+            self._control.get("bot_enabled", True)
+            and self._control.get("cross_context_enabled", True)
+            and self._control.get("cross_context_extract_enabled", True)
+            and score >= self._extract_threshold()
+            and self._message_update_allowed(message)
+            and not self._in_blacklisted_place(message)
+            and not ignore_operator_message(self, message)
+            and message_has_visible_payload(message)
+        )
+
+    def _maybe_schedule_context_extraction(
+        self, message: discord.Message, *, receiving: bool = False
+    ) -> None:
+        """Admit each eligible Discord message once without waiting for a model slot."""
+        channel_id = str(message.channel.id)
+        mid = str(message.id)
+        if mid in self._deferred_context.get(channel_id, {}):
+            return
         score = self._extraction_score(message)
         if score is None or score.value < self._extract_threshold():
             return
-        channel_id = str(getattr(getattr(message, "channel", None), "id", "") or "")
-        # While a reply/tool turn is running in this room, don't fire the watcher
-        # now - stash the newest message and run it after the turn finishes. This
-        # stops the watcher from polling every message a tool posts and flooding
-        # the channel with "watcher" calls that contend for AI slots.
-        if channel_id and self._channel_turn_active(channel_id):
-            self._deferred_context[channel_id] = message
+        # Reserve one first post for each room worker that has no room yet.
+        rooms = len(self._deferred_context) + (channel_id not in self._deferred_context)
+        reserved = max(0, _MAX_CONTEXT_WORKERS - rooms)
+        if sum(map(len, self._deferred_context.values())) >= _MAX_PENDING_EXTRACTIONS - reserved:
+            cause = (
+                f"Context extraction failed for message {mid}. "
+                f"The watcher queue is full ({_MAX_PENDING_EXTRACTIONS} slots, {reserved} reserved for other rooms)."
+            )
+            self._failure_notices.record(channel_id, cause)
+            logger.error("%s", cause)
             return
-        if len(self._context_tasks) >= 20:
-            logger.warning("Skipping context extraction; backlog is full")
-            return
-        # Record it at schedule time, not on success: the point of the recency
-        # term is to space out calls, and a call that returns should_store
-        # false cost the same request as one that stored something.
-        self._note_extraction_ran(message)
-        task = asyncio.create_task(
-            self._extract_shared_context_fact(message, score=score.value)
+        self._deferred_context.setdefault(channel_id, {})[mid] = WatcherPost(
+            message, score.value, not receiving
         )
-        self._context_tasks.add(task)
-        task.add_done_callback(self._context_tasks.discard)
-        if len(self._context_tasks) > 20:
-            for stale in list(self._context_tasks)[:5]:
-                if stale.done():
-                    self._context_tasks.discard(stale)
+        if not receiving:
+            self._flush_deferred_context_extraction(channel_id)
+
+    def _flush_deferred_context_extraction(self, channel_id: str) -> None:
+        """Start one worker per idle room. Other rooms can use their own slots."""
+        pending = getattr(self, "_deferred_context", {}).get(channel_id)
+        if (
+            not pending
+            or not next(iter(pending.values())).ready
+            or channel_id in self._context_tasks.values()
+            or len(self._context_tasks) >= _MAX_CONTEXT_WORKERS
+            or self._context_turn_pending(channel_id)
+        ):
+            return
+        task = asyncio.create_task(self._drain_context_extraction(channel_id))
+        self._context_tasks[task] = channel_id
+        task.add_done_callback(self._context_worker_finished)
+
+    def _context_worker_finished(self, task: asyncio.Task[None]) -> None:
+        """Release capacity even when cancellation precedes the worker's first step."""
+        channel_id = self._context_tasks.pop(task)
+        if task.cancelled():
+            return
+        if (error := task.exception()) is not None:
+            cause = f"Context extraction worker failed on {task.get_name()}: {describe_failure(error)}"
+            self._failure_notices.record(channel_id, cause)
+            logger.error("%s", cause)
+        if channel_id in self._deferred_context:
+            # Put this room behind rooms that have not yet had a worker.
+            self._deferred_context[channel_id] = self._deferred_context.pop(channel_id)
+        for room in self._deferred_context:
+            if len(self._context_tasks) >= _MAX_CONTEXT_WORKERS:
+                break
+            self._flush_deferred_context_extraction(room)
+
+    async def _close_context_extractions(self) -> None:
+        """Prevent worker completion callbacks from starting more work during shutdown."""
+        for pending in self._deferred_context.values():
+            pending.clear()
+        self._deferred_context.clear()
+        tasks = tuple(self._context_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _drain_context_extraction(self, channel_id: str) -> None:
+        """Process each post in order until a new reply takes this room."""
+        while pending := self._deferred_context.get(channel_id):
+            if self._context_turn_pending(channel_id):
+                return
+            mid = next(iter(pending))
+            asyncio.current_task().set_name(f"message {mid}")
+            entry = pending[mid]
+            if not entry.ready:
+                return
+            message, score = entry.message, entry.score
+            complete = True
+            try:
+                if self._context_extraction_allowed(message, score):
+                    with incident_context(
+                        source="discord", channel=channel_id, message=mid,
+                        guild=str(getattr(message.guild, "id", "DM")), user=str(message.author.id),
+                    ):
+                        complete = await self._extract_shared_context_fact(message, score=score)
+            finally:
+                if complete and pending.get(mid) is entry:
+                    self._discard_context_posts(message.channel.id, (message.id,))
+            if not complete or len(self._deferred_context) > _MAX_CONTEXT_WORKERS:
+                return
 
     @staticmethod
     def _sensitive_context_text(text: str) -> bool:
@@ -8874,10 +9022,15 @@ class DameCurieBot(commands.Bot):
         lines.append(f"Addressed to {self.bot_name}: {verdict}")
         return "\n".join(lines)
 
-    async def _extract_shared_context_fact(self, message, score: float | None = None) -> None:
-        """Expose a rejected response or partial write in the source channel's next prompt."""
+    async def _extract_shared_context_fact(
+        self, message: Any, score: float | None = None
+    ) -> bool:
+        """Return False only when a new foreground turn must finish before the request."""
         score_text = f"{score:.2f}" if score is not None else "n/a"
         channel_id = str(message.channel.id)
+        pending = getattr(self, "_deferred_context", {}).get(channel_id, {})
+        mid = str(getattr(message, "id", ""))
+        queued = pending.get(mid)
         context_id = ""
         try:
             text = (message_combined_content(message) or "").strip()
@@ -8974,6 +9127,14 @@ class DameCurieBot(commands.Bot):
                     key=f"extract:{getattr(getattr(message, 'channel', None), 'id', '') or ''}",
                 )
             except TimeoutError as e:
+                if queued is not None and self._context_turn_pending(channel_id):
+                    cause = (
+                        f"Context extraction for message {mid} waited {extract_timeout} s for a model slot. "
+                        "A foreground reply is pending. The watcher will try again when the room is idle."
+                    )
+                    self._failure_notices.record(channel_id, cause)
+                    logger.error("%s", cause)
+                    return False
                 raise TimeoutError(
                     f"no background model slot became free in {extract_timeout} s"
                 ) from e
@@ -8982,6 +9143,13 @@ class DameCurieBot(commands.Bot):
                     step = "provider setup"
                     async with asyncio.timeout_at(deadline + 2) as guard:
                         context_provider = await self._get_aux_provider()
+                        if queued is not None:
+                            if pending.get(mid) is not queued or not self._context_extraction_allowed(
+                                message, queued.score
+                            ):
+                                return True
+                            if self._context_turn_pending(channel_id):
+                                return False
                         step = "provider call"
                         remaining = deadline - loop.time()
                         if remaining < 1:
@@ -8989,6 +9157,7 @@ class DameCurieBot(commands.Bot):
                                 f"the slot wait and the provider setup left less "
                                 f"than 1 s of the {extract_timeout} s watcher limit"
                             )
+                        self._note_extraction_ran(message)
                         raw = await context_provider.generate_response(
                             [
                                 {"role": "system", "content": prompt},
@@ -9007,13 +9176,19 @@ class DameCurieBot(commands.Bot):
                 await self._release_ai_slot()
             data = json.loads(raw)
             entry = self._normalize_context_entry(message, data)
+            if queued is not None and (
+                pending.get(mid) is not queued
+                or not self._context_extraction_allowed(message, queued.score)
+            ):
+                return True
             if not entry:
                 reason = "entry_rejected" if data["should_store"] else "should_store_false"
                 logger.info(
                     "Context watcher result score=%s stored=False reason=%s",
                     score_text, reason,
                 )
-                return
+                return True
+            # These writes finish before the next event loop turn. Only the embedding tasks run later.
             context_id = await self.memory.add_shared_context(entry)
             if not context_id:
                 raise RuntimeError("the shared memory store returned no fact ID")
@@ -9022,6 +9197,8 @@ class DameCurieBot(commands.Bot):
             logger.info("Context watcher result score=%s stored=True", score_text)
         except (RuntimeError, ValueError, TypeError, OSError, sqlite3.Error, aiohttp.ClientError) as exc:
             cause = f"Context extraction error: {describe_failure(exc)}"
+            if mid:
+                cause += f" Affected message {mid}."
             if context_id:
                 cause += " The shared fact was saved before this failure."
             self._failure_notices.record(channel_id, cause)
@@ -9029,6 +9206,7 @@ class DameCurieBot(commands.Bot):
             logger.info(
                 "Context watcher result score=%s stored=%s reason=error", score_text, bool(context_id)
             )
+        return True
 
     async def _mirror_fact_to_entity(self, message, entry: dict) -> None:
         """Copy a person-scoped extracted fact into global entity memory.
@@ -9072,7 +9250,7 @@ class DameCurieBot(commands.Bot):
             str(entry["content"]),
             importance=entry["importance"],
             source_guild_id=entry["source_guild_id"],
-            source="extract",
+            source="watcher",
             author=str(getattr(message.author, "display_name", "") or ""),
         )
         if created:
@@ -14649,7 +14827,7 @@ class DameCurieBot(commands.Bot):
         return profile, list(profile.get("facts") or [])
 
     def _render_entity_block(
-        self, message, entity: dict | None, facts: list[dict]
+        self, message, entity: dict | None, facts: list[dict], gaps: list[str]
     ) -> str:
         """Render the entity tier, or "" when there is nothing worth saying.
 
@@ -14679,12 +14857,12 @@ class DameCurieBot(commands.Bot):
         for fact in facts:
             content = str(fact.get("content") or "").strip()
             if content:
-                lines.append(f"- {content}")
+                lines.append(f"- {_context_note_line(fact, gaps)}")
         if not lines:
             return ""
         return (
-            "About this person (global - carries across servers and DMs; "
-            "background, don't recite):\n" + "\n".join(lines)
+            "About this person (global, carries across servers and DMs). "
+            "Notes can be wrong. Prefer later corrections. Don't recite.\n" + "\n".join(lines)
         )
 
     async def _post_progress_update(self, message, text: str) -> bool:
@@ -15307,7 +15485,7 @@ class DameCurieBot(commands.Bot):
                 logger.warning("Entity profile failed: %s", cause)
                 memory_gaps.append(f"the facts about this person could not be loaded ({cause})")
             block = DameCurieBot._render_entity_block(
-                self, message, entity_row, entity_facts
+                self, message, entity_row, entity_facts, memory_gaps
             )
             if block:
                 dynamic_parts.append(Lookup.render("profile facts", len(entity_facts), block))
@@ -15640,6 +15818,7 @@ class DameCurieBot(commands.Bot):
                     channel_id=channel_id,
                     query=query,
                     references=references,
+                    shown_facts=shown_facts,
                     is_dm=isinstance(message.channel, discord.DMChannel),
                     is_admin=self._is_admin(message.author.id),
                     max_items=max(
@@ -15661,11 +15840,8 @@ class DameCurieBot(commands.Bot):
                     }
                     lines = []
                     for fact in facts:
-                        if str(fact.get("content", "")).strip() in shown_facts:
-                            continue
-                        stamp = _recall_age_label(fact.get("timestamp", ""), "a shared note", memory_gaps)
                         label = scope_labels[fact["scope"].partition(":")[0]]
-                        lines.append(f"- [{label}]{stamp} {fact.get('content')}")
+                        lines.append(f"- [{label}] {_context_note_line(fact, memory_gaps)}")
                     lines, facts_dropped = fit_lines(
                         lines, ctx_plan.budget_for("facts") + ctx_spare
                     )
@@ -15673,7 +15849,7 @@ class DameCurieBot(commands.Bot):
                         body = "\n".join(lines)
                         dynamic_parts.append(Lookup.render(
                             "shared notes", len(lines),
-                            "Earlier notes (selected background, dates show when saved, don't reveal source):\n" + body,
+                            "Earlier notes. Prefer later corrections. Don't reveal sources.\n" + body,
                         ))
                         ctx_plan.note_usage(
                             "facts", len(body), items=len(lines), dropped=facts_dropped
@@ -15782,7 +15958,8 @@ class DameCurieBot(commands.Bot):
         # turn. It also lands closer to the live message, which is the
         # stronger position for the time/user line and the jailbreak block.
         snapshot = ContextSnapshot(
-            available_chat, available_tools, tuple(shortened), eligible_points, compaction, echoes
+            available_chat, available_tools, tuple(shortened), eligible_points,
+            f"{compaction} {watcher_status(self, channel_id)}", echoes
         )
         details = TurnDetails.render(dynamic_parts, (0, 0, 0, 0))
         messages.append({"role": "system", "content": snapshot.report(history if history and history.rows else None, details)})
@@ -16022,11 +16199,7 @@ async def main():
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        for task in list(getattr(bot, "_context_tasks", []) or []):
-            task.cancel()
-        if getattr(bot, "_context_tasks", None):
-            await asyncio.gather(*list(bot._context_tasks), return_exceptions=True)
-            bot._context_tasks.clear()
+        await bot._close_context_extractions()
 
         # Additional tracked tasks from reviews (VC utterances, active requests)
         # to prevent leaks on shutdown / PM2 restart.

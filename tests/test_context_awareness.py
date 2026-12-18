@@ -98,6 +98,7 @@ def test_context_report_tracks_the_http_request_after_expansion() -> None:
     report = next(
         m["content"] for m in messages if m["content"].startswith("Local context.")
     )
+    assert "Fact watcher is off" in report
     assert "Posts 40/45 (1 shortened), tool notes 1/1" in report
     assert "Recap 1/1" in report and f"{len(history)} transcript chars" in report
     assert "1 long-term note" in report and "Last batch processed 7" in report
@@ -775,3 +776,27 @@ def test_recap_trade_rechecks_the_posts_it_just_removed() -> None:
     assert fitted.included == ("decision", "boat")
     assert fitted.count("The sail is orange.") == 1
     assert len(fitted) <= len(history)
+
+
+@pytest.mark.parametrize("dm", [True, False])
+def test_watcher_activity_is_separate_from_compaction(dm: bool) -> None:
+    """The report describes only this queue, even with no room recaps."""
+    from memory_tools import ContextStatusTool
+
+    memory = _Memory()
+    bot = _bot(memory, {"cross_context_enabled": True, "long_term_memory_enabled": False})
+    bot._deferred_context = {"123": {"8": object(), "9": object()}, "98": {"4": object()}}
+    message = _message()
+    if not dm:
+        message.guild = SimpleNamespace(id=22)
+    tool = ContextStatusTool(bot)
+    prompt = asyncio.run(DameCurieBot._build_messages(bot, message, "How are notes saved?"))
+    report = next(m["content"] for m in prompt if m["content"].startswith("Local context."))
+    status = asyncio.run(tool.execute(message, channel_id="98"))
+    for text in (report, status):
+        assert "Fact watcher" in text and "2 pending here" in text
+        assert "1 pending" not in text and "3 pending" not in text
+    assert "auxiliary profile" in status and "may skip" in status
+    assert ("Direct messages" if dm else "disabled") in status
+    bot._control["cross_context_extract_enabled"] = False
+    assert "Fact watcher is off" in asyncio.run(tool.execute(message))

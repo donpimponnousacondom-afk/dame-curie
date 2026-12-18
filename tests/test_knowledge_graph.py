@@ -86,6 +86,8 @@ def test_site_index_is_queryable_without_embeddings(tmp_path):
     assert "Z3ki" in block
     assert "OWNS" in block
     assert "EXPOSES" in block or "CALLS" in block
+    assert "[site index]" in block and "[site or chat]" in block
+    assert "verified links" not in block
     mgr.graph.drop_site("demo")
     assert mgr.graph.summarize_site("demo") == ""
 
@@ -106,6 +108,8 @@ def test_chat_triples_link_a_person_to_a_project(tmp_path):
     assert "OWNS" in block
     assert "USES" in block
     assert "EATS" not in block
+    assert "[chat extraction]" in block and "verified links" not in block
+    assert "Prefer later corrections" in block
 
 
 def test_prompt_block_respects_budget(tmp_path):

@@ -93,6 +93,7 @@ def _bot(memory, control=None):
         _guild_emojis={},
         _recent_users={},
         _conversation_watch={},
+        _deferred_context={},
         _tool_system_prompt=lambda *args, **kwargs: "",
         bot_name="Curie",
         memory=memory,

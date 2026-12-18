@@ -615,10 +615,16 @@ class KnowledgeGraph:
         if not edges:
             return ""
         lines = [
-            "Known structure (graph - verified links, not vibe recall; don't recite unless useful):"
+            "Graph hints can repeat saved notes. Check the original evidence. Prefer later corrections."
         ]
-        for _src, src_name, rel, _dst, dst_name in edges:
-            lines.append(f"- {src_name} --{rel}--> {dst_name}")
+        for _src, src_name, rel, dst, dst_name in edges:
+            if rel not in CHAT_RELS:
+                origin = "site index"
+            elif rel == "OWNS" and dst.startswith("site:"):
+                origin = "site or chat"
+            else:
+                origin = "chat extraction"
+            lines.append(f"- [{origin}] {src_name} --{rel}--> {dst_name}")
         text = "\n".join(lines)
         if len(text) <= budget:
             return text

@@ -2777,7 +2777,7 @@ class RAGMemoryManager:
                     kinds=["entity"],
                     author_id=uid,
                     apply_recency=False,
-                    top_k=top_k * 2,
+                    top_k=MAX_ENTITY_FACTS_PER_USER,
                     exclude_negatives=False,
                 ):
                     picked[str(row["id"])] = {
@@ -2794,16 +2794,14 @@ class RAGMemoryManager:
                 if errors is not None:
                     errors.append(f"the relevance search for this person's facts failed ({cause})")
 
-        # Always take the importance-ranked head too. Semantic recall answers
-        # "what is relevant to this message"; a profile also needs the things
-        # that are true regardless of what was just said (their name, their
-        # timezone), which no query reliably retrieves.
+        # The store caps the entity rows per person. Check all copies before the prompt limit.
+        mirrors = {}
         for row in self._db.execute(
-            "SELECT id, content, importance, timestamp FROM vectors "
+            "SELECT id, content, importance, timestamp, author, metadata FROM vectors "
             "WHERE kind='entity' AND author_id=? "
-            "ORDER BY importance DESC, created_at DESC LIMIT ?",
-            (uid, top_k * 2),
-        ).fetchall():
+            "ORDER BY importance DESC, created_at DESC",
+            (uid,),
+        ):
             picked.setdefault(
                 str(row["id"]),
                 {
@@ -2816,31 +2814,42 @@ class RAGMemoryManager:
                 },
             )
 
-        if include_shared_context:
+            # Older watcher copies recorded the Discord name and the generic extraction source.
+            source = json.loads(row["metadata"] or "{}").get("source")
+            if source == "watcher" or (source == "extract" and row["author"]):
+                mirrors[row["content"]] = picked.pop(str(row["id"]))
+
+        if include_shared_context or mirrors:
             now = datetime.now(timezone.utc)
-            remaining_shared = 2 * top_k
+            remaining_shared = 2 * top_k if include_shared_context else 0
             for row in self._db.execute(
                 "SELECT id, content, importance, timestamp, metadata FROM vectors "
                 "WHERE kind='shared_context' AND scope IN (?, ?) "
                 "ORDER BY importance DESC, created_at DESC",
                 (f"user:{uid}", f"dm:{uid}"),
             ):
+                if not remaining_shared and row["content"] not in mirrors:
+                    continue
                 meta = json.loads(row["metadata"] or "{}")
                 if not self._shared_visible(row["id"], meta, uid, is_admin, now):
                     continue
-                picked.setdefault(
-                    str(row["id"]),
-                    {
-                        "id": row["id"],
-                        "content": row["content"],
-                        "importance": row["importance"],
-                        "timestamp": row["timestamp"],
-                        "similarity": 0.0,
-                        "origin": "shared_context",
-                    },
-                )
-                remaining_shared -= 1
-                if not remaining_shared:
+                # The embedding supplies relevance. Only a current, visible original supplies the fact.
+                copy = mirrors.pop(row["content"], None)
+                fact_id = copy["id"] if copy else row["id"]
+                picked[fact_id] = {
+                    "id": fact_id,
+                    "content": row["content"],
+                    "importance": row["importance"],
+                    "timestamp": row["timestamp"],
+                    "source_timestamp": meta.get("source_timestamp"),
+                    "source_message_id": meta.get("source_message_id"),
+                    "source_kind": meta.get("source_kind"),
+                    "similarity": copy["similarity"] if copy else 0.0,
+                    "origin": "entity" if copy else "shared_context",
+                }
+                if not copy:
+                    remaining_shared -= 1
+                if not remaining_shared and not mirrors:
                     break
 
         results = sorted(
@@ -3148,6 +3157,7 @@ class RAGMemoryManager:
         budget: int | None = None,
         query: str | None = None,
         references: set[str] | None = None,
+        shown_facts: set[str] | None = None,
         **kwargs,
     ) -> list[dict]:
         """Return shared context entries relevant to the current context.
@@ -3201,6 +3211,8 @@ class RAGMemoryManager:
         filtered = [entry for entry in result if self._shared_visible(entry["id"], entry, user_id, is_admin, now)]
         if query is not None:
             filtered = rank_shared_facts(filtered, query, references or set())
+            if shown_facts:
+                filtered = [entry for entry in filtered if entry["content"].strip() not in shown_facts]
         result = filtered[:max_items]
         if budget is not None:
             try:

@@ -24,34 +24,52 @@ from utils import _safe_int
 NOTE_PREVIEW_CHARS = 480
 
 
+def watcher_status(bot: Any, channel: str, *, details: bool = False) -> str:
+    """Distinguish queued single-post checks from the server compaction ledger."""
+    control = bot._control
+    if not control.get("cross_context_enabled", True) or not control.get("cross_context_extract_enabled", True):
+        return "Fact watcher is off."
+    pending = len(bot._deferred_context.get(channel, ()))
+    status = f"Fact watcher checks selected messages separately. {pending} pending here."
+    if details:
+        status += (
+            " Includes any active check. The auxiliary profile uses main settings when unset."
+            " It may skip a message or save a scoped note. This queue resets on restart."
+            " A compaction receipt does not confirm a watcher save."
+        )
+    return status
+
+
 class ContextStatusTool(Tool):
     """Read compaction evidence for the room that supplies this conversation."""
 
     def get_description(self) -> str:
         """Tell the model which evidence the status can confirm."""
         return (
-            "Check request size and compaction in this room. Returns the last recorded batch, receipts, eligible backlog, active work, pending failure, "
+            "Check request size, the fact watcher and compaction here. Returns the last batch, receipts, backlog, active work, pending failure, "
             "retry time and local recap source message IDs. Does not change memory."
         )
 
     async def execute(self, message: Message, **kwargs: Any) -> str:
         """Use the same settings, channel and eligible points as the chat prompt."""
+        watcher = watcher_status(self.bot, str(message.channel.id), details=True)
         if not message.guild:
-            return "Direct messages are outside server compaction."
+            return f"Direct messages are outside server compaction. {watcher}"
         control = self.bot._control
         if not control.get("long_term_memory_enabled", True):
-            return "Long-term recall is disabled here."
+            return f"Long-term recall is disabled here. {watcher}"
         if _safe_int(control.get("memory_history_messages"), 40) <= 0:
-            return "The history limit is zero. Room recaps are off."
+            return f"The history limit is zero. Room recaps are off. {watcher}"
         if (
             _safe_int(control.get("long_term_memory_max_items"), DEFAULT_PASSIVE_FACTS)
             <= 0
         ):
-            return "The long-term note limit is zero. Room recaps are off."
+            return f"The long-term note limit is zero. Room recaps are off. {watcher}"
         guild, channel = str(message.guild.id), str(message.channel.id)
         status = self.bot.memory.compaction_status(guild, channel, details=True)
         points = self.bot.memory.get_channel_recap(guild, channel)
         lines = [
+            watcher,
             status,
             f"Full checks start {SUMMARY_IDLE_SECONDS} seconds after startup and repeat daily after 04:00 local time. "
             f"Between passes, changed rooms are checked about every {SUMMARY_POLL_SECONDS} seconds. "
