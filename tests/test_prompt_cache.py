@@ -16,7 +16,7 @@ from test_prompt_tiers import PromptRows
 
 from bot import DameCurieBot, ToolCircuitBreaker, _format_context_timestamp
 from bot_tools import MoreToolsTool
-from providers import OpenAICompatibleProvider
+from providers import AudioInputStatus, OpenAICompatibleProvider
 from test_providers import FakeResponse, FakeSequenceSession
 from context_tokens import prompt_tokens, schema_tokens, token_count, trim_middle
 from tool_schemas import CORE_TOOL_NAMES, TOOL_TAIL_MAX_TOKENS, message_tokens, trim_tool_tail
@@ -711,11 +711,15 @@ def test_audio_notice_follows_the_model_without_claiming_sound_from_images() -> 
     second = asyncio.run(DameCurieBot._build_messages(bot, _message(), "take a look", has_media=True))
     index = next(i for i, row in enumerate(first) if row["content"].startswith("Your model for this reply:"))
     assert first[:index] == second[:index]
-    blocked = first[index]["content"]
+    blocked = first[index + 1]["content"]
+    assert isinstance(blocked, AudioInputStatus)
     assert "Direct audio input is off for this model" in blocked
     assert "transcript" in blocked
     assert "video frames" in blocked.lower()
-    assert "Direct audio input is off" not in second[index]["content"]
+    assert "Direct audio input is on for this model" in second[index + 1]["content"]
+    assert "Audio included in this request: no" in blocked
+    assert token_count(blocked) == token_count(second[index + 1]["content"])
+    assert token_count(blocked) == token_count(AudioInputStatus.render(True, True))
     for messages in (first, second):
         assert all("images/audio/video are in the payload" not in row["content"] for row in messages)
 

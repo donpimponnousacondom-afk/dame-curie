@@ -196,3 +196,80 @@ def test_a_recap_change_keeps_the_http_transcript_prefix() -> None:
         assert expected in text
     prefix, end, _ = json.dumps(before).encode().partition(b"</previous_conversation>")
     assert end and json.dumps(after).encode().startswith(prefix + end)
+
+
+def test_waiting_for_a_slot_can_disable_the_prepared_recording(cache_bot: SimpleNamespace) -> None:
+    """Send an accurate notice on the first attempt and the tool round after a control reload."""
+    bot = cache_bot
+    bot._control.update(process_audio=True)
+    DameCurieBot._sync_audio_input_flags(bot)
+    url = "https://cdn.example/voice-message.ogg"
+    voice = {"filename": "voice-message.ogg", "mime_type": "audio/ogg", "b64": "QUJD", "url": url}
+    bot._extract_media = AsyncMock(return_value=([], [voice]))
+    bot._current_binary_media = DameCurieBot._current_binary_media.__get__(bot)
+    bot._format_media_summary = DameCurieBot._format_media_summary
+
+    async def disable_before_send(**kwargs: object) -> None:
+        """Simulate a control reload once the recording and regular prompt are ready."""
+        bot._control["audio_input_disabled_models"] = ["model"]
+        DameCurieBot._sync_audio_input_flags(bot)
+
+    bot._acquire_ai_slot = AsyncMock(side_effect=disable_before_send)
+    call = tool_call("search_notes", query="boat", explanation="Check the notes.")
+    assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+    response = FakeResponse()
+    response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
+    session = FakeSequenceSession([response, FakeResponse()])
+    bot.ai_provider._session = session
+    message = Message()
+    message.mentions = []
+    message.content = "Transcript: The ferry leaves at four."
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+
+    assert len(session.payloads) == 2
+    for request in session.payloads:
+        assert set(request) == {"model", "tools", "messages", "provider"}
+        assert request["provider"] == ROUTE
+        prompt = json.dumps(request["messages"])
+        assert "input_audio" not in prompt and "QUJD" not in prompt
+        assert url in prompt and message.content in prompt
+        assert "Audio attached for this turn" not in prompt
+        assert "Direct audio input is off for this model" in prompt
+        assert "Audio included in this request: no" in prompt
+
+
+def test_reenable_after_a_voice_upload_was_skipped(cache_bot: SimpleNamespace) -> None:
+    """Restoring audio cannot recover an upload that was never downloaded."""
+    bot = cache_bot
+    bot._control.update(process_audio=True, process_images=False, audio_input_disabled_models=["model"])
+    DameCurieBot._sync_audio_input_flags(bot)
+    message = Message()
+    message.mentions = []
+    url = "https://cdn.example/skipped.ogg"
+    message.attachments = [SimpleNamespace(filename="skipped.ogg", size=37, content_type="audio/ogg", url=url)]
+    bot._payload_attr_list = DameCurieBot._payload_attr_list
+    bot._media_item = DameCurieBot._media_item
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    bot._read_attachment_bytes = AsyncMock()
+    _, media = asyncio.run(DameCurieBot._extract_media(bot, message))
+    bot._read_attachment_bytes.assert_not_awaited()
+    messages = asyncio.run(bot._build_messages(message, "Please listen.", media_summary=bot._format_media_summary(media, [])))
+
+    bot._control["audio_input_disabled_models"] = []
+    DameCurieBot._sync_audio_input_flags(bot)
+    session = FakeSequenceSession([FakeResponse(), FakeResponse()])
+    bot.ai_provider._session = session
+    asyncio.run(bot.ai_provider.generate_response(messages))
+    asyncio.run(bot.ai_provider.generate_response(messages, media=[
+        {"source": "tool", "mime_type": "audio/wav", "b64": "QUJD"},
+    ]))
+    first, followup = session.payloads
+    for request in session.payloads:
+        prompt = json.dumps(request["messages"])
+        assert "Direct audio input is on for this model" in prompt
+        assert "Direct audio input is off" not in prompt
+        assert "audio input was off" in prompt and url in prompt
+    assert "Audio included in this request: no" in json.dumps(first)
+    assert "input_audio" not in json.dumps(first)
+    assert "Audio included in this request: yes" in json.dumps(followup)
+    assert followup["messages"][-1]["content"][-1]["input_audio"] == {"data": "QUJD", "format": "wav"}

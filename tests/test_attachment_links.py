@@ -294,7 +294,7 @@ def test_model_without_audio_gets_the_link_and_reason_only(
     assert media[0]["url"] == recording.url
     summary = DameCurieBot._format_media_summary(media, [])
     assert recording.url in summary
-    assert "Direct audio input is off" in summary
+    assert "Direct audio input was off" in summary
     assert "Download a file" not in summary
 
 
@@ -303,7 +303,7 @@ def test_global_audio_switch_keeps_the_voice_note_notice_without_images() -> Non
     bot = _bot(process_images=False, process_audio=False)
     images, media = _extract(bot, _File("note.ogg", "audio/ogg", 200))
     assert not images
-    assert "Direct audio input is off" in DameCurieBot._format_media_summary(media, [])
+    assert "Direct audio input was off" in DameCurieBot._format_media_summary(media, [])
 
 
 def test_mixed_attachments_keep_the_image_when_audio_is_off() -> None:
@@ -320,7 +320,7 @@ def test_mixed_attachments_keep_the_image_when_audio_is_off() -> None:
     assert bot._read_attachment_bytes.await_args.args == (screenshot,)
     summary = DameCurieBot._format_media_summary(media, [item for item in media if item["b64"]])
     assert "Images available" in summary and screenshot.url in summary
-    assert "Direct audio input is off" in summary and voice.url in summary
+    assert "Direct audio input was off" in summary and voice.url in summary
     assert "Audio attached" not in summary
 
 
@@ -330,8 +330,9 @@ def test_enabled_audio_is_labeled_only_when_admitted() -> None:
     bot._read_attachment_bytes = AsyncMock(return_value=b"sound")
     images, media = _extract(bot, _File("memo.ogg", "audio/ogg", 5))
     assert not images and media[0]["b64"]
-    assert "Audio attached for this turn" in DameCurieBot._format_media_summary(media, media)
-    assert "Audio attached" not in DameCurieBot._format_media_summary(media, [])
+    assert "Recording sources for this turn" in DameCurieBot._format_media_summary(media, media)
+    assert "link only" not in DameCurieBot._format_media_summary(media, media)
+    assert "link only" in DameCurieBot._format_media_summary(media, [])
 
 
 def test_disabled_video_explains_why_neither_frames_nor_sound_arrived() -> None:
@@ -374,7 +375,7 @@ def test_recording_type_survives_to_the_request(
     assert not images and media[0]["source"] == "forward"
     active = DameCurieBot._current_binary_media(bot, media)
     summary = DameCurieBot._format_media_summary(media, active)
-    assert "Audio attached for this turn" in summary and recording.url in summary
+    assert "Recording sources for this turn" in summary and recording.url in summary
     provider = OpenAICompatibleProvider("https://provider.invalid/v1", "audio-model", enable_audio_input=True)
     provider.available = True
     provider._session = FakeSession()
@@ -414,4 +415,18 @@ def test_audio_only_video_keeps_its_link_on_a_frames_only_model() -> None:
     images, media = _extract(bot, clip)
     assert not images and not DameCurieBot._current_binary_media(bot, media)
     summary = DameCurieBot._format_media_summary(media, [])
-    assert clip.url in summary and "No video frames" in summary and "Direct audio input is off" in summary
+    assert clip.url in summary and "No video frames" in summary and "Direct audio input was off" in summary
+
+
+def test_audio_disabled_after_download_still_has_a_link() -> None:
+    """The control can change while chat waits for another attachment."""
+    bot = _bot(process_audio=True)
+    bot._read_attachment_bytes = AsyncMock(return_value=b"sound")
+    recording = _File("memo.ogg", "audio/ogg", 5)
+    _, media = _extract(bot, recording)
+    bot._control["process_audio"] = False
+    active = DameCurieBot._current_binary_media(bot, media)
+    assert not active
+    summary = DameCurieBot._format_media_summary(media, active)
+    assert recording.url in summary and "link only" in summary
+    assert "Audio attached" not in summary

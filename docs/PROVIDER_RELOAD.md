@@ -32,7 +32,9 @@ Remove an ID to let that model use the setting again. The default list is empty.
 An invalid list stops startup. A command that changes controls reports the cause and leaves the file unchanged.
 During automatic reload, the bot keeps the last valid controls. The log and the chat prompt show the cause.
 
-The bot tells the model when it cannot hear recordings. A voice upload keeps its filename and link.
+The bot tells the model whether direct audio is on and whether this request includes sound.
+It checks both before each HTTP attempt, including retries. An edit cannot withdraw a request already sent.
+A voice upload keeps its filename and link. Enabling audio does not fetch a recording skipped earlier.
 A video can still supply frames when image and video input are enabled.
 A supplied transcript remains available as text. This setting does not change voice chat transcription or speech output.
 

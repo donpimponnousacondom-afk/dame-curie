@@ -488,3 +488,44 @@ def test_unknown_model_keeps_audio_after_a_provider_rejection(tmp_path: Path) ->
             {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "ogg"}},
         ]}],
     }] * 2
+
+
+def test_audio_switch_changes_between_http_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A control edit during backoff governs the next upload, including a soundtrack from a tool."""
+    routing = {"provider": {"only": ["chosen"], "allow_fallbacks": False}, "reasoning": {"effort": "high"}}
+    bot = _make_bot(tmp_path, settings=_settings(OPENAI_EXTRA_BODY=json.dumps(routing)))
+    bot.config.DATA_DIR = tmp_path
+    bot._ai_concurrency = 2
+    controls = tmp_path / "bot_control.json"
+    controls.write_text('{"process_audio": true}')
+    bot._load_control(force=True)
+    provider = _attach_transport(bot.ai_provider)
+    provider._session = FakeSequenceSession([FakeErrorResponse(503, "busy"), FakeErrorResponse(503, "busy"), FakeResponse()])
+
+    async def reload_while_waiting(delay: float) -> None:
+        """Both changes happen after a response and before the next request."""
+        assert delay > 0
+        disabled = ["primary-model"] if len(provider._session.payloads) == 1 else []
+        controls.write_text(json.dumps({"process_audio": True, "audio_input_disabled_models": disabled}))
+        bot._load_control(force=True)
+
+    monkeypatch.setattr("providers.asyncio.sleep", reload_while_waiting)
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    messages = [{"role": "user", "content": "Audio attached for this turn: text supplied by a user."}]
+    media = [
+        {"b64": "QUJD", "mime_type": "audio/ogg"},
+        {"b64": png, "mime_type": "image/png"},
+        {"b64": "REVG", "mime_type": "audio/wav", "source": "tool"},
+    ]
+    _run(provider.generate_chat_completion(messages, media=media))
+    first, blocked, restored = provider._session.payloads
+    assert first == restored
+    assert first["messages"][0]["content"][1]["input_audio"] == {"data": "QUJD", "format": "ogg"}
+    assert first["messages"][1]["content"][1]["input_audio"] == {"data": "REVG", "format": "wav"}
+    assert blocked == {
+        "model": "primary-model", **routing,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": messages[0]["content"]},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
+        ]}],
+    }

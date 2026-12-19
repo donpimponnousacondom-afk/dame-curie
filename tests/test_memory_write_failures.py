@@ -421,5 +421,5 @@ def test_disabled_audio_never_displaces_a_real_background_failure(
     assert mention_bot._failure_notices.pending(channel) == before
     media = mention_bot._cache_media_context.call_args.args[1]
     summary = DameCurieBot._format_media_summary(media, [])
-    assert summary.count("Direct audio input is off") == len(app_message.attachments)
+    assert summary.count("Direct audio input was off") == len(app_message.attachments)
     assert all(attachment.url in summary for attachment in app_message.attachments)

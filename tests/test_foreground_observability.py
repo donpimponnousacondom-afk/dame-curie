@@ -1299,7 +1299,7 @@ def test_uncaptioned_voice_note_reaches_chat_without_an_image_retry(
     asyncio.run(DameCurieBot._handle_message(bot, message))
     bot._read_attachment_bytes.assert_not_awaited()
     summary = bot._build_messages.call_args.kwargs["media_summary"]
-    assert "see_image" not in summary and url in summary and "Direct audio input is off" in summary
+    assert "see_image" not in summary and url in summary and "Direct audio input was off" in summary
     assert bot._build_messages.call_args.kwargs["has_media"] is False
     assert bot._generate_response.await_count == 1
     assert bot._generate_response.call_args.kwargs["media"] == []

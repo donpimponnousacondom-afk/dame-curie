@@ -397,6 +397,7 @@ from inbox import (  # noqa: E402
     InboxPreview,
 )
 from providers import (  # noqa: E402
+    AudioInputStatus,
     LiveInput,
     MIME_MAP,
     OpenAICompatibleProvider,
@@ -9871,7 +9872,7 @@ class DameCurieBot(commands.Bot):
                 continue
             if kind == "audio" and not proc_aud:
                 unavailable(
-                    attachment, "Direct audio input is off for this model. You cannot hear this recording.", disabled=True
+                    attachment, "Direct audio input was off at download. You cannot hear this recording.", disabled=True
                 )
                 continue
             if kind == "video" and not parse_bool(getattr(self.config, "ENABLE_VIDEO_INPUT", True), True):
@@ -9965,7 +9966,7 @@ class DameCurieBot(commands.Bot):
                     )
                     if not derived and not audio_input_enabled(self):
                         unavailable(
-                            attachment, "No video frames were extracted. Direct audio input is off for this model."
+                            attachment, "No video frames were extracted. Direct audio input was off at extraction."
                         )
                     for derived_item in derived:
                         if not admit_media_item(derived_item):
@@ -10797,7 +10798,7 @@ class DameCurieBot(commands.Bot):
             item = self._media_item(
                 b64="", mime_type=mime, filename=filename, is_image=False, message_id=message_id, url=url
             )
-            item["skipped"] = f"URL returned {mime}. Direct audio input is off for this model."
+            item["skipped"] = f"URL returned {mime}. Direct audio input was off at download."
             return item
         if not mime.startswith(("image/", "video/", "audio/")):
             logger.warning(
@@ -10937,6 +10938,10 @@ class DameCurieBot(commands.Bot):
                     url, filename, download_limit, message_id
                 )
                 if not item:
+                    continue
+                if item.get("skipped"):
+                    # Explain the missing audio without spending a visual slot.
+                    media.append(item)
                     continue
                 raw = str(item.get("b64") or "")
                 if turn is not None and raw:
@@ -11297,8 +11302,9 @@ class DameCurieBot(commands.Bot):
             if str(item.get("mime_type", "")).startswith("image/")
             and item.get("source") != "emoji_grid"
         ]
-        active_audio = [
-            item for item in active_media if str(item.get("mime_type", "")).startswith("audio/")
+        recordings = [
+            item for item in current_other
+            if item.get("b64") and str(item.get("mime_type", "")).startswith("audio/")
         ]
         parts = []
 
@@ -11337,12 +11343,12 @@ class DameCurieBot(commands.Bot):
                 ":name: emoji and [sticker_name] actually depicts, and pick ones "
                 "whose picture fits what you mean instead of guessing from the name."
             )
-        if active_audio:
+        if recordings:
             lines = [
-                _media_line(i, item, "audio", "audio", "new")
-                for i, item in enumerate(active_audio, 1)
+                _media_line(i, item, "audio", "audio", "new" if item in active_media else "link only")
+                for i, item in enumerate(recordings, 1)
             ]
-            parts.append("Audio attached for this turn:\n" + "\n".join(lines))
+            parts.append("Recording sources for this turn:\n" + "\n".join(lines))
         files = [item for item in current_other if item.get("is_file")]
         if files:
             lines = [
@@ -14867,9 +14873,9 @@ class DameCurieBot(commands.Bot):
         reduced = False
         for index in range(len(out) - 1, -1, -1):
             item = out[index]
-            text = str(item.get("content") or "")
+            text = item.get("content") or ""
             if item.get("role") == "system" and (
-                text.startswith(
+                isinstance(text, AudioInputStatus) or str(text).startswith(
                     (
                         "## Tool contract",
                         "## Tools",
@@ -15161,12 +15167,6 @@ class DameCurieBot(commands.Bot):
         # A provider reload replaces ai_provider, so read it each turn.
         # It is first, because a prompt budget trim keeps the head of this block.
         dynamic_parts: list[str] = [f"Your model for this reply: {self.ai_provider.model}"]
-        if not audio_input_enabled(self):
-            dynamic_parts.append(
-                "Direct audio input is off for this model. You cannot hear voice messages or video soundtracks. "
-                "Video frames are visual only. Use captions or transcripts as text. "
-                "Ask for a transcript only if you need the missing words."
-            )
         active = None if JOB_TURN.get() else current_foreground_turn()
         if active and active.status:
             dynamic_parts.append(
@@ -15898,6 +15898,7 @@ class DameCurieBot(commands.Bot):
         details = TurnDetails.render(dynamic_parts, (0, 0, 0, 0))
         messages.append({"role": "system", "content": snapshot.report(history, details)})
         messages.append({"role": "system", "content": details})
+        messages.append({"role": "system", "content": AudioInputStatus.render(audio_input_enabled(self))})
         if memory_gaps:
             messages.append({
                 "role": "system",

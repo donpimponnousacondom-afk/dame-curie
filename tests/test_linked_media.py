@@ -165,4 +165,27 @@ def test_visual_tool_names_an_audio_response_when_audio_is_off(
     bot._media_item = DameCurieBot._media_item
     bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
     result = asyncio.run(tool(bot).execute(_FakeMessage(link), url=link))
-    assert result == "Error: URL returned audio/mpeg. Direct audio input is off for this model."
+    assert result == "Error: URL returned audio/mpeg. Direct audio input was off at download."
+
+
+def test_skipped_audio_thumbnail_leaves_room_for_five_images() -> None:
+    """An audio response to an image URL must not displace a usable picture."""
+    bot, _ = _harness({"process_images": True, "process_audio": False})
+    for name in ("_payload_attr_list", "_embed_text", "_embed_media_urls", "_media_item", "_is_gif_page_url"):
+        setattr(bot, name, getattr(DameCurieBot, name))
+    bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
+    urls = [f"https://cdn.example/{n}.png" for n in range(6)]
+    message = _FakeMessage("")
+    message.embeds = [
+        SimpleNamespace(image=SimpleNamespace(url=urls[n]), thumbnail=SimpleNamespace(url=urls[n + 1]))
+        for n in range(0, 6, 2)
+    ]
+    bot._fetch_public_payload = AsyncMock(side_effect=[
+        (url, "audio/mpeg", b"sound") if i == 1 else (url, "image/png", b"\x89PNG\r\n\x1a\n" + bytes([i]))
+        for i, url in enumerate(urls)
+    ])
+    media = asyncio.run(DameCurieBot._extract_embeds(bot, message))
+    images = [item["url"] for item in media if item["is_image"]]
+    assert images == [urls[0], *urls[2:]]
+    (skipped,) = [item for item in media if item.get("skipped")]
+    assert skipped["url"] == urls[1] and "audio/mpeg" in skipped["skipped"] and not skipped["b64"]
