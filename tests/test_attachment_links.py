@@ -351,8 +351,12 @@ def test_disabled_video_explains_why_neither_frames_nor_sound_arrived() -> None:
     ("name", "mime", "blob", "expected_format"),
     [
         ("voice", None, b"OggS\x00example", "ogg"),
+        ("voice.png", None, b"OggS\x00example", "ogg"),
         ("clip.opus", "application/octet-stream", b"OggS\x00example", "ogg"),
         ("memo.MP3", "application/octet-stream", b"ID3example", "mp3"),
+        ("cover.png", "audio/mpeg", b"ID3example", "mp3"),
+        ("cover.gif", "audio/mpeg", b"ID3example", "mp3"),
+        ("cover.svg", "audio/mpeg", b"ID3example", "mp3"),
         ("clip.webm", "audio/webm", b"\x1aE\xdf\xa3example", "webm"),
         ("clip.opus", "audio/opus", b"opus", "opus"),
         ("clip.aac", "application/octet-stream", b"\xff\xf1sample", "aac"),
@@ -365,13 +369,15 @@ def test_recording_type_survives_to_the_request(
     """A forwarded recording needs a real audio part before chat can claim it was attached."""
     bot = _bot(process_audio=True)
     recording = _File(name, mime, len(blob))
-    if name == "voice":
+    bot._normalize_gif = AsyncMock(return_value=None)
+    if name in {"voice", "voice.png"}:
         recording.duration = 37
         recording.waveform = b"example"
     bot._read_attachment_bytes = AsyncMock(return_value=blob)
     message = _message()
     message.message_snapshots = [_message(recording)]
     images, media = asyncio.run(DameCurieBot._extract_media(bot, message))
+    bot._normalize_gif.assert_not_awaited()
     assert not images and media[0]["source"] == "forward"
     active = DameCurieBot._current_binary_media(bot, media)
     summary = DameCurieBot._format_media_summary(media, active)
@@ -405,13 +411,14 @@ def test_unidentified_recording_keeps_its_url_and_cause() -> None:
     assert "Audio attached" not in summary
 
 
-def test_audio_only_video_keeps_its_link_on_a_frames_only_model() -> None:
+@pytest.mark.parametrize("mime", ["video/webm", "application/octet-stream"])
+def test_audio_only_video_keeps_its_link_on_a_frames_only_model(mime: str) -> None:
     """An uploaded WebM recording may have no video frames to show."""
     bot = _bot(process_audio=False)
     bot._read_attachment_bytes = AsyncMock(return_value=b"recording")
     bot._normalize_video = AsyncMock(return_value=None)
     bot._extract_video_derivatives = AsyncMock(return_value=[])
-    clip = _File("recording.webm", "video/webm", 9)
+    clip = _File("recording.webm", mime, 9)
     images, media = _extract(bot, clip)
     assert not images and not DameCurieBot._current_binary_media(bot, media)
     summary = DameCurieBot._format_media_summary(media, [])

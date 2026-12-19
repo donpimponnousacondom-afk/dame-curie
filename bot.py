@@ -9808,21 +9808,6 @@ class DameCurieBot(commands.Bot):
             local_media_keys.add(key)
             local_media_bytes += decoded_bytes
             return True
-        image_exts = {
-            ".png",
-            ".jpg",
-            ".jpeg",
-            ".gif",
-            ".webp",
-            ".bmp",
-            ".tif",
-            ".tiff",
-            ".heic",
-            ".heif",
-            ".avif",
-            ".apng",
-        }
-        image_exts.add(".svg")
         wrapper_att_ids = {
             id(item) for item in list(getattr(message, "attachments", None) or [])
         }
@@ -9845,13 +9830,8 @@ class DameCurieBot(commands.Bot):
 
         for attachment in self._payload_attr_list(message, "attachments", 10):
             content_type = getattr(attachment, "content_type", None) or ""
-            ext = (
-                "." + attachment.filename.rsplit(".", 1)[-1].lower()
-                if "." in attachment.filename
-                else ""
-            )
             att_size = int(getattr(attachment, "size", 0) or 0)
-            kind = DameCurieBot._attachment_media_kind(attachment)
+            kind, mime = DameCurieBot._attachment_media_type(attachment)
             if not kind:
                 # Root, 1 December 2026: a file that is not media reaches her
                 # as a link, also a long paste that Discord made a file. Her
@@ -9925,26 +9905,18 @@ class DameCurieBot(commands.Bot):
                 blob = await self._read_attachment_bytes(
                     attachment, max_bytes=min(max_size, remaining_media)
                 )
-                mime = (
-                    content_type.split(";")[0]
-                    if content_type
-                    else MIME_MAP.get(ext, "application/octet-stream")
-                )
-                if ext == ".svg":
-                    mime = "image/svg+xml"
-                mime = image_mime(blob, mime)
-                if kind == "audio" and not mime.startswith("image/"):
+                if kind == "audio":
                     # Discord forwards can lose the MIME type and the extension.
                     if blob.startswith(b"OggS"):
                         mime = "audio/ogg"
-                    elif not mime.startswith("audio/") and ext in AUDIO_EXTENSIONS:
-                        mime = MIME_MAP[ext]
-                    if not mime.startswith("audio/"):
+                    if not mime:
                         raise ValueError("unknown recording format. No audio was supplied")
+                else:
+                    mime = image_mime(blob, mime)
                 filename = attachment.filename
                 if mime.startswith("image/") and not proc_img:
                     continue
-                if mime != "image/svg+xml" and (mime == "image/gif" or ext == ".gif"):
+                if mime == "image/gif":
                     normalized = await self._normalize_gif(
                         blob, attachment.filename, max_size
                     )
@@ -9977,7 +9949,7 @@ class DameCurieBot(commands.Bot):
                     # Providers reject raw video_url parts; derivatives are
                     # the complete provider-safe representation.
                     continue
-                is_image = ext in image_exts or mime.startswith("image/")
+                is_image = mime.startswith("image/")
                 b64 = base64.b64encode(blob).decode("utf-8")
                 item = self._media_item(
                     b64=b64,
@@ -10036,20 +10008,22 @@ class DameCurieBot(commands.Bot):
         ]
 
     @staticmethod
-    def _attachment_media_kind(attachment: object) -> str:
-        """Classify uploads before a download and before suggesting an image retry."""
+    def _attachment_media_type(attachment: object) -> tuple[str, str]:
+        """Keep the download, cache and retry decisions consistent when the filename and media type disagree."""
         filename = str(getattr(attachment, "filename", "") or "")
         ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         if ext in _ARCHIVE_MEDIA_EXTS:
-            return ""
-        if attachment_is_voice(attachment):
-            return "audio"
+            return "", ""
         mime = (getattr(attachment, "content_type", None) or "").split(";", 1)[0].strip().lower()
-        if mime.startswith(("image/", "video/", "audio/")):
-            return mime.partition("/")[0]
-        if ext == ".svg":
-            return "image"
-        return MIME_MAP.get(ext, "").partition("/")[0]
+        if mime.startswith("audio/"):
+            return "audio", mime
+        if attachment_is_voice(attachment):
+            return "audio", MIME_MAP[ext] if ext in AUDIO_EXTENSIONS else ""
+        if ext == ".svg" and not mime.startswith("video/"):
+            return "image", "image/svg+xml"
+        if not mime.startswith(("image/", "video/")):
+            mime = MIME_MAP.get(ext, "")
+        return mime.partition("/")[0], mime
 
     @staticmethod
     def _media_item(
@@ -10788,7 +10762,7 @@ class DameCurieBot(commands.Bot):
             return None
         if not mime:
             mime = MIME_MAP.get(ext, "application/octet-stream")
-        if ext == ".svg":
+        if ext == ".svg" and not mime.startswith(("audio/", "video/")):
             mime = "image/svg+xml"
         mime = image_mime(blob, mime)
         if ext in _ARCHIVE_MEDIA_EXTS and mime.startswith("image/"):
@@ -10806,7 +10780,7 @@ class DameCurieBot(commands.Bot):
             )
             return None
         anim_name = filename if Path(filename).suffix else f"{filename}{ext or '.gif'}"
-        if mime != "image/svg+xml" and (mime == "image/gif" or ext == ".gif"):
+        if mime == "image/gif":
             normalized = await self._normalize_gif(blob, anim_name, max_size)
             if normalized:
                 blob, mime, filename = normalized
@@ -12062,7 +12036,7 @@ class DameCurieBot(commands.Bot):
             raw_urls = [
                 str(getattr(a, "url", "") or "").strip()
                 for a in self._payload_attr_list(message, "attachments", 5)
-                if DameCurieBot._attachment_media_kind(a) == "image"
+                if DameCurieBot._attachment_media_type(a)[0] == "image"
             ]
             raw_urls = [u for u in raw_urls if u.startswith("http")]
             if raw_urls:

@@ -36,6 +36,8 @@ The bot tells the model whether direct audio is on and whether this request incl
 It checks both before each HTTP attempt, including retries. An edit cannot withdraw a request already sent.
 A voice upload keeps its filename and link. Enabling audio does not fetch a recording skipped earlier.
 A video can still supply frames when image and video input are enabled.
+If an image URL returns a video, the image tool uses the video extractor and the same audio setting.
+If it returns a recording, the image tool reports the type without attaching it as an image.
 A supplied transcript remains available as text. This setting does not change voice chat transcription or speech output.
 
 ### Optional check when changing providers

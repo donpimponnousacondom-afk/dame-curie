@@ -153,13 +153,14 @@ def test_mislabelled_image_link_cannot_advertise_audio() -> None:
 
 
 @pytest.mark.parametrize("tool", [SeeImageTool, SeeVideoTool])
+@pytest.mark.parametrize("suffix", ["png", "svg"])
 def test_visual_tool_names_an_audio_response_when_audio_is_off(
-    tool: type[SeeImageTool] | type[SeeVideoTool],
+    tool: type[SeeImageTool] | type[SeeVideoTool], suffix: str,
 ) -> None:
     """The final response type can disagree with the link extension."""
     bot, _ = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
     bot.ai_provider = SimpleNamespace(model="vision")
-    link = "https://cdn.example/preview.png"
+    link = f"https://cdn.example/preview.{suffix}"
     bot._fetch_public_payload = AsyncMock(return_value=(link, "audio/mpeg", b"recording"))
     bot._is_gif_page_url = DameCurieBot._is_gif_page_url
     bot._media_item = DameCurieBot._media_item

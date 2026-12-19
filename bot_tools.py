@@ -6057,9 +6057,20 @@ class SeeImageTool(Tool):
         if not item or not item.get("b64"):
             return f"Error: could not load an image from {url}"
         blob = base64.b64decode(item["b64"])
-        was_svg = image_mime(blob, item.get("mime_type", "")) == "image/svg+xml"
+        # The image marker drops the original type. Resolve it before caching or attaching bytes.
+        mime = image_mime(blob, item.get("mime_type") or "application/octet-stream")
+        if mime.startswith("video/"):
+            current = getattr(self.bot, "_control", None) or {}
+            if "see_video" in (current.get("disabled_tools") or ()):
+                return f"Error: URL returned {mime}. The see_video tool is disabled."
+            return await SeeVideoTool(self.bot).result_from_blob(
+                blob, mime, url, message, filename=item.get("filename") or "see-video"
+            )
+        if not mime.startswith("image/"):
+            return f"Error: URL returned {mime}. The image tool needs an image."
+        was_svg = mime == "image/svg+xml"
         try:
-            blob, mime = await normalize_image(blob, item.get("mime_type", ""))
+            blob, mime = await normalize_image(blob, mime)
         except ImageMediaError as exc:
             return f"Error: {exc}"
         item = {**item, "b64": base64.b64encode(blob).decode("ascii"), "mime_type": mime}
