@@ -16,7 +16,7 @@ from test_prompt_tiers import PromptRows
 
 from bot import DameCurieBot, ToolCircuitBreaker, _format_context_timestamp
 from bot_tools import MoreToolsTool
-from providers import OpenAICompatibleProvider
+from providers import AudioInputStatus, OpenAICompatibleProvider
 from test_providers import FakeResponse, FakeSequenceSession
 from context_tokens import prompt_tokens, schema_tokens, token_count, trim_middle
 from tool_schemas import CORE_TOOL_NAMES, TOOL_TAIL_MAX_TOKENS, message_tokens, trim_tool_tail
@@ -700,3 +700,33 @@ def test_a_model_change_only_changes_the_volatile_block():
     trimmed = trim_middle(second[v]["content"] + "123" * 5000, 512)
     assert token_count(trimmed) <= 512
     assert trimmed.startswith("Your model for this reply: deepseek/next-model\n")
+
+
+def test_audio_notice_follows_the_model_without_claiming_sound_from_images() -> None:
+    """A model change can affect current capabilities without rewriting earlier chat."""
+    bot = _bot(FakeMemory([]))
+    bot._control.update(process_audio=True, audio_input_disabled_models=["synthetic-model"])
+    first = asyncio.run(DameCurieBot._build_messages(bot, _message(), "take a look", has_media=True))
+    bot.ai_provider = SimpleNamespace(model="synthetic-model-audio")
+    second = asyncio.run(DameCurieBot._build_messages(bot, _message(), "take a look", has_media=True))
+    index = next(i for i, row in enumerate(first) if row["content"].startswith("Your model for this reply:"))
+    assert first[:index] == second[:index]
+    blocked = first[index + 1]["content"]
+    assert isinstance(blocked, AudioInputStatus)
+    assert "Direct audio input is off for this model" in blocked
+    assert "transcript" in blocked
+    assert "video frames" in blocked.lower()
+    assert "Direct audio input is on for this model" in second[index + 1]["content"]
+    assert "Audio included in this request: no" in blocked
+    assert token_count(blocked) == token_count(second[index + 1]["content"])
+    assert token_count(blocked) == token_count(AudioInputStatus.render(True, True))
+    for messages in (first, second):
+        assert all("images/audio/video are in the payload" not in row["content"] for row in messages)
+
+
+def test_audio_reload_problem_is_visible_to_the_model() -> None:
+    """The previous capabilities remain active if a control edit is invalid."""
+    bot = _bot(FakeMemory([]))
+    bot._audio_control_error = "audio_input_disabled_models must be a list of exact model IDs"
+    messages = asyncio.run(DameCurieBot._build_messages(bot, _message(), "what happened?"))
+    assert any(bot._audio_control_error in row["content"] for row in messages)

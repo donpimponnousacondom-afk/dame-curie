@@ -8,7 +8,7 @@ This is the only review protocol. The `council` and `babysit-pr` skills in `.age
 2. One active branch at a time. After a PR merges or closes, remove its worktree and local branch. GitHub deletes merged heads.
 3. Never push to `main`. Never force-push.
 4. Run `scripts/lint.sh` before you push. CI runs the same script.
-5. Merge only when all four council members say READY on the current head, all current-head checks are green, and the branch is not BEHIND or DIRTY:
+5. Merge only when all three council members say READY on the current head, all current-head checks are green, and the branch is not BEHIND or DIRTY:
 
 ```sh
 gh pr merge <number> --squash --match-head-commit <full 40-character sha>
@@ -18,9 +18,9 @@ gh pr merge <number> --squash --match-head-commit <full 40-character sha>
 
 ## Council
 
-- Four models from four providers review every PR head through T3 Code: Claude Opus 5.5, GPT Astra 6.3, Muse Wonder Full 1.0 and Gemini 4 Neon, at high effort. The exact targets are in the `council` skill. The exact Muse model is `muse-wonder-full-1.0`, not `muse-wonder-1.0`.
+- Claude Opus 5.5, GPT Astra 6.3 and Gemini 4 Neon review every PR head at high effort through T3 Code. The `council` skill lists the three providers and exact targets.
 - Do not substitute a member. If one is unavailable, report it to root, and do not merge without root's go.
-- Give all four the same brief, with one exception, the strict text for a member that drifts, below: intent, acceptance criteria, non-goals, changed paths, base and head SHA, measured test evidence and its limits. Do not prime them with a verdict.
+- Give all three the same brief, with one exception, the strict text for a member that drifts, below: intent, acceptance criteria, non-goals, changed paths, base and head SHA, measured test evidence and its limits. Do not prime them with a verdict.
 - Tell reviewers up front that new tests are allowed and wanted.
 - Keep their reviews independent. Do not share one member's report with another inside a round.
 - Members are read-only. They do not edit the checkout, run the application, read private state or post to GitHub.

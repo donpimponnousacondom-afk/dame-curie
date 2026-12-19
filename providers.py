@@ -1369,6 +1369,10 @@ AUDIO_FORMATS = {
     "audio/mp4": "m4a",
     "audio/x-m4a": "m4a",
     "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/webm": "webm",
+    "audio/aac": "aac",
+    "audio/x-ms-wma": "wma",
     "audio/flac": "flac",
 }
 
@@ -1520,6 +1524,19 @@ class ProviderEmptyResponseError(RuntimeError):
     """Every provider attempt completed without a usable assistant response."""
 
     user_message = "The model returned an empty response after retries. Please try again in a moment."
+
+
+class AudioInputStatus(str):
+    """Mark the protected status line so a reload can update it without parsing chat text."""
+
+    @classmethod
+    def render(cls, enabled: bool, attached: bool = False) -> "AudioInputStatus":
+        """Keep both flags at one token each when the transport selects the actual media."""
+        return cls(
+            f"Direct audio input is {'on' if enabled else 'off'} for this model. "
+            f"Audio included in this request: {'yes' if attached else 'no'}. "
+            "Video frames and links carry no sound. Use captions or a transcript for missing words."
+        )
 
 
 class LiveInput(str):
@@ -2007,6 +2024,47 @@ class OpenAICompatibleProvider:
             metrics=getattr(message, "metrics", None),
         )
 
+    def _attach_request_media(self, messages: list[dict], user_parts: list[dict], tool_parts: list[dict]) -> None:
+        """Select audio and describe it on the attempt copy, after all waits and before each HTTP call."""
+        enabled = self.enable_audio_input
+        if not enabled:
+            user_parts = [part for part in user_parts if part["type"] != "input_audio"]
+            tool_parts = [part for part in tool_parts if part["type"] != "input_audio"]
+
+        if user_parts:
+            # Text tool results use the user role too. Prefer the marked live input.
+            target = None
+            for message in reversed(messages):
+                if message["role"] != "user":
+                    continue
+                if isinstance(message.get("content"), LiveInput):
+                    target = message
+                    break
+                if target is None:
+                    target = message
+            if target is not None:
+                content = target.get("content", "")
+                parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+                target["content"] = [*parts, *user_parts]
+                logger.info("Attached %d multimodal item(s) to message", len(user_parts))
+            else:
+                logger.warning("No user message found to attach %d multimodal item(s)", len(user_parts))
+        if tool_parts:
+            messages.append({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Media returned by your tool calls in this turn, oldest first. "
+                            "It stays attached until the turn ends."
+                        ),
+                    },
+                    *tool_parts,
+                ],
+            })
+            logger.info("Attached %d tool media item(s) after the tool results", len(tool_parts))
+
     @track_provider_activity
     async def generate_chat_completion(
         self,
@@ -2041,81 +2099,25 @@ class OpenAICompatibleProvider:
                 {"b64": img_b64, "mime_type": "image/png"} for img_b64 in images
             )
 
-        payload_media: list[dict] = [
-            m
-            for m in all_media
-            if m.get("b64")
-            and (
-                str(m.get("mime_type", "")).startswith(("image/", "video/"))
-                or (
-                    str(m.get("mime_type", "")).startswith("audio/")
-                    and getattr(self, "enable_audio_input", False)
-                )
-            )
-        ]
-
-        tool_media = [m for m in payload_media if m.get("source") == "tool"]
-        payload_media = [m for m in payload_media if m.get("source") != "tool"]
-
-        def _media_part(m: dict) -> dict | None:
-            mime = m["mime_type"]
-            b64 = m["b64"]
-            uri = f"data:{mime};base64,{b64}"
-            if mime.startswith("image/"):
-                return {"type": "image_url", "image_url": {"url": uri}}
-            if mime.startswith("audio/") and getattr(self, "enable_audio_input", False):
+        # Normalize images once. An audio control edit can arrive during this
+        # work, while the connection opens or during the retry delay.
+        user_parts = []
+        tool_parts = []
+        for item in all_media:
+            mime = str(item.get("mime_type", ""))
+            b64 = item.get("b64")
+            if not b64:
+                continue
+            if mime.startswith("audio/"):
                 audio_format = AUDIO_FORMATS.get(mime.split(";", 1)[0].lower(), "wav")
-                return {"type": "input_audio", "input_audio": {"data": b64, "format": audio_format}}
-            if mime.startswith("video/"):
-                return {"type": "video_url", "video_url": {"url": uri}}
-            return None
-
-        if payload_media:
-            target = None
-            # Plain provider callers attach media to the last user message.
-            # Discord identifies the live input before it adds tool results.
-            for msg in reversed(chat_messages):
-                if msg["role"] != "user":
-                    continue
-                if isinstance(msg.get("content"), LiveInput):
-                    target = msg
-                    break
-                if target is None:
-                    target = msg
-            if target is not None:
-                content = target.get("content", "")
-                parts = list(content) if isinstance(content, list) else [{"type": "text", "text": content}]
-                attached = 0
-                for m in payload_media:
-                    part = _media_part(m)
-                    if part is None:
-                        continue
-                    parts.append(part)
-                    attached += 1
-                target["content"] = parts
-                logger.info(f"Attached {attached} multimodal item(s) to message")
+                part = {"type": "input_audio", "input_audio": {"data": b64, "format": audio_format}}
+            elif mime.startswith("image/"):
+                part = await normalize_image_part({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+            elif mime.startswith("video/"):
+                part = {"type": "video_url", "video_url": {"url": f"data:{mime};base64,{b64}"}}
             else:
-                logger.warning(
-                    f"No user message found to attach {len(payload_media)} multimodal item(s)"
-                )
-        tool_parts = [part for m in tool_media if (part := _media_part(m)) is not None]
-        if tool_parts:
-            chat_messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "Media returned by your tool calls in this turn, oldest first. "
-                                "It stays attached until the turn ends."
-                            ),
-                        },
-                        *tool_parts,
-                    ],
-                }
-            )
-            logger.info("Attached %d tool media item(s) after the tool results", len(tool_parts))
+                continue
+            (tool_parts if item.get("source") == "tool" else user_parts).append(part)
 
         for message in chat_messages:
             content = message.get("content")
@@ -2136,6 +2138,8 @@ class OpenAICompatibleProvider:
         while attempt < max_attempts:
             attempt += 1
             data = copy.deepcopy(payload)
+            request_messages = data["messages"]
+            self._attach_request_media(request_messages, user_parts, tool_parts)
             turn = current_foreground_turn()
             if turn is not None:
                 try:
@@ -2145,21 +2149,28 @@ class OpenAICompatibleProvider:
                     raise
             observation = OutputObservation()
             request_start = time.perf_counter()
-            media_parts = sum(
-                1
-                for msg in chat_messages
-                for part in (
-                    msg.get("content") if isinstance(msg.get("content"), list) else []
-                )
-                if isinstance(part, dict) and part.get("type") != "text"
-            )
+            media_parts = 0
+            audio_attached = False
+            status = None
+            for msg in request_messages:
+                content = msg.get("content")
+                if isinstance(content, AudioInputStatus):
+                    status = msg
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") != "text":
+                            media_parts += 1
+                            if part.get("type") == "input_audio":
+                                audio_attached = True
+            if status is not None:
+                status["content"] = AudioInputStatus.render(self.enable_audio_input, audio_attached)
             logger.info(
                 "Provider timing start endpoint=%s model=%s attempt=%s/%s messages=%s media_parts=%s timeout=%s max_tokens=%s tools=%s",
                 endpoint.name,
                 data.get("model"),
                 attempt,
                 max_attempts,
-                len(chat_messages),
+                len(request_messages),
                 media_parts,
                 timeout,
                 data.get("max_tokens"),

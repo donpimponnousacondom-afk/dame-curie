@@ -8,6 +8,7 @@ per-guild map instead of the global allowed_channels list.
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -204,3 +205,26 @@ def test_autonomy_obeys_the_lock_even_without_the_blacklist(bot):
     engine = _engine(control)
     assert engine._channel_allowed("101") is False
     assert engine._channel_allowed("100") is True
+
+
+@pytest.mark.parametrize("command", ["!solo", "!autonomy off", "!footer off"])
+def test_invalid_audio_list_cannot_confirm_or_persist_a_control_change(
+    bot: SimpleNamespace, tmp_path: Path, command: str,
+) -> None:
+    """A rejected control command must not take effect later when the list is fixed."""
+    bot._handle_autonomy_command = DameCurieBot._handle_autonomy_command.__get__(bot)
+    bot._handle_footer_command = DameCurieBot._handle_footer_command.__get__(bot)
+    bot._control["autonomy_enabled"] = True
+    path = tmp_path / "bot_control.json"
+    initial = json.dumps({**bot._control, "audio_input_disabled_models": "vision"})
+    path.write_text(initial)
+    message = _msg(content=command)
+    message.channel.send = AsyncMock()
+    run(DameCurieBot._handle_command(bot, message))
+    message.channel.send.assert_awaited_once()
+    assert _last(message) == harness_block(
+        "Control change failed. audio_input_disabled_models must be a list of exact model IDs."
+    )
+    assert path.read_text() == initial
+    assert bot._control["guild_solo_channel"] == {}
+    assert bot._control["autonomy_enabled"] is True

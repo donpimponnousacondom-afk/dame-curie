@@ -114,3 +114,23 @@ def test_get_aux_provider_falls_back_to_main_when_unavailable(monkeypatch, profi
     provider.initialize.assert_awaited_once()
     assert getattr(bot, f"{profile}_provider") is provider
     assert provider is not bot.ai_provider
+
+
+def test_audio_uses_each_resolved_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Role-specific providers can differ from the main model at creation and at reload."""
+    bot = _make_bot(
+        monkeypatch, control={"process_audio": True, "audio_input_disabled_models": ["main-model"]},
+        aux_env={"model": "main-model-audio"}, auto_env={"base_url": "https://main.example/v1"},
+    )
+    aux = asyncio.run(bot._get_aux_provider())
+    auto = asyncio.run(bot._get_autonomy_provider())
+    assert aux.kwargs["enable_audio_input"] is True
+    assert auto.kwargs["enable_audio_input"] is False
+    bot.ai_provider.model = "main-model"
+    auto.model = auto.kwargs["model"]
+    aux.model = aux.kwargs["model"]
+    bot._control["audio_input_disabled_models"] = ["main-model-audio"]
+    bot._sync_audio_input_flags()
+    assert bot.ai_provider.enable_audio_input is True
+    assert auto.enable_audio_input is True
+    assert aux.enable_audio_input is False

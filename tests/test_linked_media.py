@@ -6,9 +6,13 @@ never see or hear what was behind it.
 """
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 
 from bot import DameCurieBot
+from bot_tools import SeeImageTool, SeeVideoTool
 
 
 refs = DameCurieBot._media_link_refs
@@ -123,3 +127,66 @@ def test_video_link_is_skipped_when_video_input_is_disabled():
 
     assert calls == []
     assert media == []
+
+
+def test_model_exception_skips_audio_links_and_keeps_images() -> None:
+    """Pasted recordings follow the same capability as uploads."""
+    bot, calls = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
+    bot.ai_provider = SimpleNamespace(model="vision")
+    message = _FakeMessage("https://e.com/memo.ogg https://e.com/photo.png")
+    media = asyncio.run(DameCurieBot._extract_linked_media(bot, message))
+    assert [url for url, _ in calls] == ["https://e.com/photo.png"]
+    assert [item["mime_type"] for item in media] == ["image/png"]
+
+
+def test_mislabelled_image_link_cannot_advertise_audio() -> None:
+    """An image link can redirect to a recording with an unrelated filename."""
+    bot, _ = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
+    bot.ai_provider = SimpleNamespace(model="vision")
+    link = "https://cdn.example/photo.png"
+    bot._fetch_public_payload = AsyncMock(return_value=(link, "audio/mpeg", b"sample"))
+    bot._is_gif_page_url = DameCurieBot._is_gif_page_url
+    bot._media_item = DameCurieBot._media_item
+    bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
+    media = asyncio.run(DameCurieBot._extract_linked_media(bot, _FakeMessage(link)))
+    assert not media
+
+
+@pytest.mark.parametrize("tool", [SeeImageTool, SeeVideoTool])
+@pytest.mark.parametrize("suffix", ["png", "svg"])
+def test_visual_tool_names_an_audio_response_when_audio_is_off(
+    tool: type[SeeImageTool] | type[SeeVideoTool], suffix: str,
+) -> None:
+    """The final response type can disagree with the link extension."""
+    bot, _ = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
+    bot.ai_provider = SimpleNamespace(model="vision")
+    link = f"https://cdn.example/preview.{suffix}"
+    bot._fetch_public_payload = AsyncMock(return_value=(link, "audio/mpeg", b"recording"))
+    bot._is_gif_page_url = DameCurieBot._is_gif_page_url
+    bot._media_item = DameCurieBot._media_item
+    bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
+    result = asyncio.run(tool(bot).execute(_FakeMessage(link), url=link))
+    assert result == "Error: URL returned audio/mpeg. Direct audio input was off at download."
+
+
+def test_skipped_audio_thumbnail_leaves_room_for_five_images() -> None:
+    """An audio response to an image URL must not displace a usable picture."""
+    bot, _ = _harness({"process_images": True, "process_audio": False})
+    for name in ("_payload_attr_list", "_embed_text", "_embed_media_urls", "_media_item", "_is_gif_page_url"):
+        setattr(bot, name, getattr(DameCurieBot, name))
+    bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
+    urls = [f"https://cdn.example/{n}.png" for n in range(6)]
+    message = _FakeMessage("")
+    message.embeds = [
+        SimpleNamespace(image=SimpleNamespace(url=urls[n]), thumbnail=SimpleNamespace(url=urls[n + 1]))
+        for n in range(0, 6, 2)
+    ]
+    bot._fetch_public_payload = AsyncMock(side_effect=[
+        (url, "audio/mpeg", b"sound") if i == 1 else (url, "image/png", b"\x89PNG\r\n\x1a\n" + bytes([i]))
+        for i, url in enumerate(urls)
+    ])
+    media = asyncio.run(DameCurieBot._extract_embeds(bot, message))
+    images = [item["url"] for item in media if item["is_image"]]
+    assert images == [urls[0], *urls[2:]]
+    (skipped,) = [item for item in media if item.get("skipped")]
+    assert skipped["url"] == urls[1] and "audio/mpeg" in skipped["skipped"] and not skipped["b64"]

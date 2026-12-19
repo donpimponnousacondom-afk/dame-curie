@@ -19,6 +19,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+from control_defaults import validate_audio_models
 from error_reporting import describe_failure
 from note_recall import topic_excerpt
 from provider_telemetry import CallMetrics
@@ -69,6 +70,7 @@ def update_control_file(path: Path, change: Callable[[dict], None]) -> None:
         if not isinstance(control, dict):
             raise TypeError("Control file must contain a JSON object")
         change(control)
+        validate_audio_models(control)
         _atomic_json_write_sync(path, control)
 
 
