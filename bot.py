@@ -9826,9 +9826,8 @@ class DameCurieBot(commands.Bot):
             id(item) for item in list(getattr(message, "attachments", None) or [])
         }
 
-        def not_downloaded(attachment: discord.Attachment, cause: str, *, disabled: bool = False) -> None:
-            # Root, 1 December 2026: she sees which media was not downloaded
-            # and why, with its link.
+        def unavailable(attachment: discord.Attachment, cause: str, *, disabled: bool = False) -> None:
+            """Keep the original link and explain why the model received no media bytes."""
             content_type = getattr(attachment, "content_type", None) or ""
             item = self._media_item(
                 b64="",
@@ -9871,15 +9870,15 @@ class DameCurieBot(commands.Bot):
                 media.append(item)
                 continue
             if kind == "audio" and not proc_aud:
-                not_downloaded(
+                unavailable(
                     attachment, "Direct audio input is off for this model. You cannot hear this recording.", disabled=True
                 )
                 continue
             if kind == "video" and not parse_bool(getattr(self.config, "ENABLE_VIDEO_INPUT", True), True):
-                not_downloaded(attachment, "Video input is off. No frames or audio were supplied.", disabled=True)
+                unavailable(attachment, "Video input is off. No frames or audio were supplied.", disabled=True)
                 continue
             if not proc_img and not proc_aud:
-                not_downloaded(attachment, "Image and audio input are off.", disabled=True)
+                unavailable(attachment, "Image and audio input are off.", disabled=True)
                 continue
             # Enforce absolute size limit for all media attachments
             absolute_max = 50 * 1024 * 1024  # 50MB hard cap
@@ -9887,7 +9886,7 @@ class DameCurieBot(commands.Bot):
                 logger.warning(
                     f"Skipping attachment {attachment.filename}: exceeds absolute limit ({att_size} bytes)"
                 )
-                not_downloaded(
+                unavailable(
                     attachment, f"{att_size} bytes, over the {absolute_max}-byte limit"
                 )
                 continue
@@ -9895,7 +9894,7 @@ class DameCurieBot(commands.Bot):
                 logger.warning(
                     f"Skipping attachment {attachment.filename}: too large ({att_size} bytes)"
                 )
-                not_downloaded(
+                unavailable(
                     attachment, f"{att_size} bytes, over the {max_size}-byte media limit"
                 )
                 continue
@@ -9906,12 +9905,12 @@ class DameCurieBot(commands.Bot):
             if media_count >= 12:
                 cause = f"this turn already holds {media_count} media items, the limit is 12"
                 logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
-                not_downloaded(attachment, cause)
+                unavailable(attachment, cause)
                 continue
             if remaining_media <= 0:
                 cause = "this turn already used its 20 MiB media budget"
                 logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
-                not_downloaded(attachment, cause)
+                unavailable(attachment, cause)
                 continue
             if att_size and att_size > remaining_media:
                 cause = (
@@ -9919,7 +9918,7 @@ class DameCurieBot(commands.Bot):
                     "in the media budget of this turn"
                 )
                 logger.warning(f"Skipping attachment {attachment.filename}: {cause}")
-                not_downloaded(attachment, cause)
+                unavailable(attachment, cause)
                 continue
             try:
                 blob = await self._read_attachment_bytes(
@@ -9933,6 +9932,14 @@ class DameCurieBot(commands.Bot):
                 if ext == ".svg":
                     mime = "image/svg+xml"
                 mime = image_mime(blob, mime)
+                if kind == "audio" and not mime.startswith("image/"):
+                    # Discord forwards can lose the MIME type and the extension.
+                    if blob.startswith(b"OggS"):
+                        mime = "audio/ogg"
+                    elif not mime.startswith("audio/") and ext in AUDIO_EXTENSIONS:
+                        mime = MIME_MAP[ext]
+                    if not mime.startswith("audio/"):
+                        raise ValueError("unknown recording format. No audio was supplied")
                 filename = attachment.filename
                 if mime.startswith("image/") and not proc_img:
                     continue
@@ -9956,6 +9963,10 @@ class DameCurieBot(commands.Bot):
                         source_url=getattr(attachment, "url", "") or "",
                         include_frames=proc_img,
                     )
+                    if not derived and not audio_input_enabled(self):
+                        unavailable(
+                            attachment, "No video frames were extracted. Direct audio input is off for this model."
+                        )
                     for derived_item in derived:
                         if not admit_media_item(derived_item):
                             continue
@@ -9991,9 +10002,9 @@ class DameCurieBot(commands.Bot):
             except Exception as e:
                 cause = f"{type(e).__name__}: {e}"
                 logger.error(
-                    f"Failed to download attachment {attachment.filename}: {cause}"
+                    f"Failed to process attachment {attachment.filename}: {cause}"
                 )
-                not_downloaded(attachment, cause)
+                unavailable(attachment, cause)
         if proc_img:
             for source in iter_message_payloads(message):
                 for item in await self._extract_sticker_emoji_media(source, max_size):
@@ -10782,7 +10793,12 @@ class DameCurieBot(commands.Bot):
         if ext in _ARCHIVE_MEDIA_EXTS and mime.startswith("image/"):
             return None
         if mime.startswith("audio/") and not audio_input_enabled(self):
-            return None
+            # A visual tool needs the actual response type to explain the mismatch.
+            item = self._media_item(
+                b64="", mime_type=mime, filename=filename, is_image=False, message_id=message_id, url=url
+            )
+            item["skipped"] = f"URL returned {mime}. Direct audio input is off for this model."
+            return item
         if not mime.startswith(("image/", "video/", "audio/")):
             logger.warning(
                 f"Skipping embed media {url[:120]}: unsupported mime {mime or 'unknown'}"
@@ -11107,10 +11123,10 @@ class DameCurieBot(commands.Bot):
             item = await self._download_embed_media(
                 url, f"linked-media-{idx}{ext}", download_limit, message_id
             )
-            if item:
+            if item and item.get("b64"):
                 item["url"] = url
-                raw = str(item.get("b64") or "")
-                if turn is not None and raw:
+                raw = str(item["b64"])
+                if turn is not None:
                     key = hashlib.sha256(raw.encode("ascii")).hexdigest()
                     decoded_bytes = max(0, (len(raw) * 3) // 4 - raw.count("="))
                     if not turn.admit_media(key, decoded_bytes) and key not in turn.media_keys:
@@ -11250,12 +11266,12 @@ class DameCurieBot(commands.Bot):
 
     def _current_binary_media(self, media: list[dict]) -> list[dict]:
         """A control reload can disable audio while a download or a Discord edit is pending."""
-        enabled = audio_input_enabled(self)
+        if not audio_input_enabled(self):
+            return []
         return [
-            item
-            for item in media
-            if item.get("b64") and not item.get("is_text") and not item.get("is_image")
-            and (enabled or not str(item.get("mime_type", "")).startswith("audio/"))
+            item for item in media
+            if item.get("b64") and str(item.get("mime_type", "")).startswith("audio/")
+            and not item.get("is_text") and not item.get("is_image")
         ]
 
     @staticmethod
@@ -11347,7 +11363,7 @@ class DameCurieBot(commands.Bot):
                 for i, item in enumerate(missing, 1)
             ]
             parts.append(
-                "Media attachments that the harness did not download:\n"
+                "Media attachments unavailable for this turn:\n"
                 + "\n".join(lines)
             )
         text_items = [

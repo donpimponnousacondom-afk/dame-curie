@@ -1369,6 +1369,10 @@ AUDIO_FORMATS = {
     "audio/mp4": "m4a",
     "audio/x-m4a": "m4a",
     "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/webm": "webm",
+    "audio/aac": "aac",
+    "audio/x-ms-wma": "wma",
     "audio/flac": "flac",
 }
 

@@ -36,6 +36,25 @@ The bot tells the model when it cannot hear recordings. A voice upload keeps its
 A video can still supply frames when image and video input are enabled.
 A supplied transcript remains available as text. This setting does not change voice chat transcription or speech output.
 
+### Optional check when changing providers
+
+The bot does not query an external catalog or send test recordings.
+For an unfamiliar model, check the provider's input types or consult [models.dev](https://models.dev/).
+Set `catalog_provider` and `catalog_model` to the exact catalog IDs. The following command looks them up locally.
+
+```bash
+set -o pipefail
+curl --fail --silent --show-error https://models.dev/api.json |
+  jq -e --arg p "$catalog_provider" --arg m "$catalog_model" \
+    '.[$p].models[$m].modalities.input // "unknown"'
+```
+
+A gateway can add a prefix to a provider's model ID. Check the mapping before using the catalog entry.
+Use the full configured model ID in `audio_input_disabled_models`.
+If the mapping or input types are unknown, leave the model unlisted.
+Unlisted models get audio when the global switch is on. A provider rejection stays visible and does not change future requests.
+Image input permits video frames. It does not imply support for raw video or soundtracks.
+
 ## When it takes effect
 
 The bot checks at message entry and on its five-second control tick. A valid edit stays pending until foreground replies, queued work, jobs (including cancellation cleanup and final delivery), REM, autonomy, context and voice work, maintenance summaries and outstanding provider operations are idle. Gaps between tools are not idle boundaries, so continuous work delays an edit.

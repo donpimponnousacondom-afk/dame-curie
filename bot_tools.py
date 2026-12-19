@@ -6052,6 +6052,8 @@ class SeeImageTool(Tool):
             item = await self.bot._download_embed_media(
                 url, "see-image", max_size, getattr(message, "id", None)
             )
+        if item and item.get("skipped"):
+            return f"Error: {item['skipped']}"
         if not item or not item.get("b64"):
             return f"Error: could not load an image from {url}"
         blob = base64.b64decode(item["b64"])
@@ -6211,6 +6213,8 @@ class SeeVideoTool(Tool):
             max_size,
             getattr(message, "id", None),
         )
+        if item and item.get("skipped"):
+            return f"Error: {item['skipped']}"
         if not item or not item.get("b64"):
             return f"Error: could not load a video from {url}"
         mime = str(item.get("mime_type") or "")

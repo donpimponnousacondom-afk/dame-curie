@@ -25,8 +25,8 @@ from provider_reload import (
     providers_idle,
 )
 from provider_settings import parse_provider_settings
-from providers import OpenAICompatibleProvider
-from test_providers import FakeResponse, FakeSession
+from providers import OpenAICompatibleProvider, ProviderRequestError
+from test_providers import FakeErrorResponse, FakeResponse, FakeSequenceSession, FakeSession
 
 _BASE_ENV = {
     "OPENAI_BASE_URL": "https://primary.example.test/v1",
@@ -459,3 +459,32 @@ def test_invalid_audio_list_stops_startup_before_channel_restrictions_can_be_los
     }))
     with pytest.raises(ValueError, match="audio_input_disabled_models must be a list of exact model IDs"):
         bot._load_control(force=True)
+
+
+def test_unknown_model_keeps_audio_after_a_provider_rejection(tmp_path: Path) -> None:
+    """Only operator settings can remove audio from the next request."""
+    bot = _make_bot(tmp_path)
+    bot.config.DATA_DIR = tmp_path
+    bot._ai_concurrency = 2
+    (tmp_path / "bot_control.json").write_text('{"audio_input_disabled_models":["other/model"]}')
+    bot._load_control(force=True)
+    (tmp_path / "bot.env").write_text(_baseline_text(OPENAI_MODEL="unknown/model"))
+    assert apply_provider_reload(bot)
+    provider = _attach_transport(bot.ai_provider)
+    session = FakeSequenceSession([
+        FakeErrorResponse(400, '{"error":{"message":"unsupported input_audio"}}'), FakeResponse(),
+    ])
+    provider._session = session
+    messages = [{"role": "user", "content": "Listen."}]
+    recording = [{"b64": "QUJD", "mime_type": "audio/ogg"}]
+    with pytest.raises(ProviderRequestError, match="unsupported input_audio"):
+        _run(provider.generate_chat_completion(messages, media=recording))
+    assert len(session.payloads) == 1
+    _run(provider.generate_chat_completion(messages, media=recording))
+    assert session.payloads == [{
+        "model": "unknown/model",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Listen."},
+            {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "ogg"}},
+        ]}],
+    }] * 2

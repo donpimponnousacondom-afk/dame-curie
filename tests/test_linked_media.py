@@ -9,7 +9,10 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from bot import DameCurieBot
+from bot_tools import SeeImageTool, SeeVideoTool
 
 
 refs = DameCurieBot._media_link_refs
@@ -147,3 +150,19 @@ def test_mislabelled_image_link_cannot_advertise_audio() -> None:
     bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
     media = asyncio.run(DameCurieBot._extract_linked_media(bot, _FakeMessage(link)))
     assert not media
+
+
+@pytest.mark.parametrize("tool", [SeeImageTool, SeeVideoTool])
+def test_visual_tool_names_an_audio_response_when_audio_is_off(
+    tool: type[SeeImageTool] | type[SeeVideoTool],
+) -> None:
+    """The final response type can disagree with the link extension."""
+    bot, _ = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
+    bot.ai_provider = SimpleNamespace(model="vision")
+    link = "https://cdn.example/preview.png"
+    bot._fetch_public_payload = AsyncMock(return_value=(link, "audio/mpeg", b"recording"))
+    bot._is_gif_page_url = DameCurieBot._is_gif_page_url
+    bot._media_item = DameCurieBot._media_item
+    bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
+    result = asyncio.run(tool(bot).execute(_FakeMessage(link), url=link))
+    assert result == "Error: URL returned audio/mpeg. Direct audio input is off for this model."
