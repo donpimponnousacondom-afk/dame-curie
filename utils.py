@@ -52,6 +52,7 @@ GIF_PAGE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+AUDIO_EXTENSIONS = (".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".flac", ".aac", ".wma")
 _DIRECT_IMAGE_EXTS = frozenset(
     {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif", ".avif", ".apng", ".gifv"}
 )
@@ -249,7 +250,8 @@ def _component_annotations(message: Any) -> list[str]:
     return ["[components: " + "; ".join(bits) + "]"]
 
 
-def _attachment_is_voice(att: Any) -> bool:
+def attachment_is_voice(att: Any) -> bool:
+    """Use Discord voice metadata even when a forward lacks the original file type."""
     checker = getattr(att, "is_voice_message", None)
     if callable(checker):
         with contextlib.suppress(Exception):
@@ -319,7 +321,7 @@ def _attachment_label(att: Any) -> str:
         if parts:
             extras.append("with " + ", ".join(parts))
     extra = (" " + " ".join(f"({x})" for x in extras)) if extras else ""
-    if _attachment_is_voice(att):
+    if attachment_is_voice(att):
         dur = getattr(att, "duration", None)
         dur_bit = f" {float(dur):.0f}s" if dur else ""
         return f"[voice message:{dur_bit} {name}]{extra}"
@@ -340,9 +342,7 @@ def _attachment_label(att: Any) -> str:
         )
     ):
         return f"[image: {name}]{extra}"
-    if ctype.startswith("audio/") or lower.endswith(
-        (".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".flac", ".aac", ".wma")
-    ):
+    if ctype.startswith("audio/") or lower.endswith(AUDIO_EXTENSIONS):
         dur = getattr(att, "duration", None)
         dur_bit = f" {float(dur):.0f}s" if dur else ""
         return f"[audio:{dur_bit} {name}]{extra}"

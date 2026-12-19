@@ -22,6 +22,16 @@ def parse_bool(value, default: bool = False) -> bool:
     return default
 
 
+def audio_input_enabled(owner: object, model: str | None = None) -> bool:
+    """Use the candidate model during a reload and the active model during a turn."""
+    control = getattr(owner, "_control", None) or {}
+    config = getattr(owner, "config", None)
+    if model is None:
+        model = getattr(getattr(owner, "ai_provider", None), "model", None)
+    requested = control.get("process_audio", getattr(config, "ENABLE_AUDIO_INPUT", False))
+    return parse_bool(requested) and model not in control.get("audio_input_disabled_models", ())
+
+
 # Canonical DEFAULT_CONTROL - bot and prompt storage import this.
 # If you change a value here, it changes everywhere. That's the point.
 DEFAULT_CONTROL = {
@@ -134,10 +144,9 @@ DEFAULT_CONTROL = {
     "reaction_replies": False,
     "per_user_cooldown_seconds": 1.5,
     "process_images": True,
-    # Audio input to the model. Off for years because the "omni" audio
-    # models were not reachable; the Gemini models behind the current proxy
-    # transcribe audio fine (verified on 3.7-flash and 3-pro), so this is on.
+    # Match exact provider model IDs. An exception can only turn audio off.
     "process_audio": True,
+    "audio_input_disabled_models": [],
     "max_image_size_mb": 10,
     # When True, the `sleep` tool and `!sleep` command can put the bot
     # into a 1-60 minute sleep window where the triggering channel gets

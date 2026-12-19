@@ -15,6 +15,26 @@ Edit `bot.env` with an atomic save. The reload allowlist covers:
 
 The exact 31 resolved fields are in `provider_settings.PROVIDER_FIELDS`. Role and reasoning overrides in `bot_control.json` still take precedence. Removing a key resolves it from the original inherited environment and defaults, not from the previously loaded file. An explicitly blank credential keeps its startup semantics.
 
+## Direct audio in chat
+
+Use `bot_control.json` for a temporary change. Set `process_audio` to `false` to disable direct audio input for every model.
+To disable it for selected models, add their exact model IDs to `audio_input_disabled_models`. For example, merge these fields into the existing object.
+
+```json
+{
+  "audio_input_disabled_models": ["example/vision-model"]
+}
+```
+
+IDs are case-sensitive. Each provider uses its resolved model ID at creation and at control reload.
+A model switch at idle uses the new ID. Unlisted models keep the existing audio setting.
+Remove an ID to let that model use the setting again. The default list is empty.
+An invalid list rejects the control reload. The log and the chat prompt show the cause.
+
+The bot tells the model when it cannot hear recordings. A voice upload keeps its filename and link.
+A video can still supply frames when image and video input are enabled.
+A supplied transcript remains available as text. This setting does not change voice chat transcription or speech output.
+
 ## When it takes effect
 
 The bot checks at message entry and on its five-second control tick. A valid edit stays pending until foreground replies, queued work, jobs (including cancellation cleanup and final delivery), REM, autonomy, context and voice work, maintenance summaries and outstanding provider operations are idle. Gaps between tools are not idle boundaries, so continuous work delays an edit.

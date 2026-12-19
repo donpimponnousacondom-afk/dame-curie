@@ -41,9 +41,10 @@ from image_media import ImageMediaError, image_mime, normalize_image
 from discord_history import SearchMessagesTool as SearchMessagesTool
 from response_observability import clean_message_content, harness_block, prepare_delivery, record_delivery, strip_footer
 from context_tokens import token_count, token_prefix
-from control_defaults import parse_bool
+from control_defaults import audio_input_enabled, parse_bool
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
+    AUDIO_EXTENSIONS,
     _safe_int,
     is_direct_image_url,
     is_gif_page_url,
@@ -5867,11 +5868,10 @@ class FetchUrlTool(Tool):
                     raw, mime or "video/mp4", url, message
                 )
             return "Error: URL contains video media, not readable text; use see_video"
-        if mime.startswith("audio/") or url_ext in SeeVideoTool.AUDIO_EXTS:
-            return (
-                "Error: URL contains audio media, not readable text. "
-                "Attach or post the audio URL so Dame Curie can hear it."
-            )
+        if mime.startswith("audio/") or url_ext in AUDIO_EXTENSIONS:
+            if not audio_input_enabled(self.bot):
+                return "Error: URL contains audio media. Direct audio input is off for this model. Use a transcript."
+            return "Error: URL contains audio media. Use a direct audio attachment for audio input."
 
         try:
             if "json" in content_type or url.endswith(".json"):
@@ -6079,7 +6079,6 @@ class SeeVideoTool(Tool):
     """Download a video URL and attach ffmpeg-derived frames for vision."""
 
     VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".mkv", ".avi"})
-    AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"})
 
     def get_description(self):
         return (
@@ -6108,15 +6107,6 @@ class SeeVideoTool(Tool):
         except Exception:
             return False
 
-    def _audio_enabled(self) -> bool:
-        control = getattr(self.bot, "_control", None) or {}
-        if isinstance(control, dict) and "process_audio" in control:
-            return parse_bool(control.get("process_audio"), False)
-        return parse_bool(
-            getattr(getattr(self.bot, "config", None), "ENABLE_AUDIO_INPUT", False),
-            False,
-        )
-
     def _max_size(self) -> int:
         max_size = 10 * 1024 * 1024
         if self.bot is not None and hasattr(self.bot, "_max_media_bytes"):
@@ -6143,7 +6133,7 @@ class SeeVideoTool(Tool):
         ):
             return "Error: video input is disabled"
         process_images = parse_bool(control.get("process_images"), True)
-        if not process_images and not self._audio_enabled():
+        if not process_images and not audio_input_enabled(self.bot):
             return "Error: image and audio processing are disabled"
         max_size = self._max_size()
         if len(blob) > max_size:
@@ -6172,16 +6162,19 @@ class SeeVideoTool(Tool):
             f"Extracted {sum(1 for item in derived if item.get('is_image'))} "
             f"video frame(s) from {url}."
         ]
-        if any(
-            str(item.get("mime_type") or "").startswith("audio/") for item in derived
+        include_audio = audio_input_enabled(self.bot)
+        if not include_audio:
+            lines.append("Direct audio input is off for this model. You can inspect the frames only.")
+        elif any(
+            item.get("b64") and str(item.get("mime_type") or "").startswith("audio/") for item in derived
         ):
             lines.append("An audio track was extracted for audio-capable input.")
+        else:
+            lines.append("No audio was extracted. The frames alone cannot establish what was said.")
         for item in derived:
             if item.get("is_image") and item.get("b64"):
                 lines.append(f"__IMAGE_B64__{item['b64']}__END_IMAGE_B64__")
-            elif str(item.get("mime_type") or "").startswith("audio/") and item.get(
-                "b64"
-            ):
+            elif include_audio and str(item.get("mime_type") or "").startswith("audio/") and item.get("b64"):
                 # Tool follow-up parsing turns this into an input_audio media
                 # part; keep the marker out of the user-facing transcript.
                 lines.append(f"__AUDIO_B64__{item['b64']}__END_AUDIO_B64__")
@@ -6206,7 +6199,7 @@ class SeeVideoTool(Tool):
         control = getattr(self.bot, "_control", None) or {}
         if (
             not parse_bool(control.get("process_images"), True)
-            and not self._audio_enabled()
+            and not audio_input_enabled(self.bot)
         ):
             return "Error: image and audio processing are disabled"
         if self.bot is None or not hasattr(self.bot, "_download_embed_media"):

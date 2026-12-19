@@ -7,6 +7,8 @@ either an explicit mapping or a file under ``tmp_path``.
 """
 
 import asyncio
+import json
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -354,3 +356,87 @@ def test_job_manager_close_cancels_and_gathers_workers(tmp_path):
     assert finished == ["cancelled"]
     assert done is True
     assert remaining == []
+
+
+def test_audio_follows_the_exact_model_on_reload_and_on_the_wire(tmp_path: Path) -> None:
+    """Changing providers must not retain the last model's media capabilities."""
+    routing = {"provider": {"only": ["chosen"], "allow_fallbacks": False}, "reasoning": {"effort": "high"}}
+    options = {"OPENAI_EXTRA_BODY": json.dumps(routing), "OPENAI_MAX_TOKENS": "128"}
+    bot = _make_bot(tmp_path, text=_baseline_text(**options), settings=_settings(**options))
+    bot.config.DATA_DIR = tmp_path
+    bot._ai_concurrency = 2
+    controls = tmp_path / "bot_control.json"
+    controls.write_text(json.dumps({"process_audio": True, "audio_input_disabled_models": ["primary-model"]}))
+    bot._load_control(force=True)
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    for model, enabled in (("primary-model", False), ("primary-model-audio", True), ("primary-model", False)):
+        if model != bot.ai_provider.model:
+            (tmp_path / "bot.env").write_text(_baseline_text(OPENAI_MODEL=model, **options))
+            assert apply_provider_reload(bot)
+        provider = _attach_transport(bot.ai_provider)
+        assert provider.enable_audio_input is enabled
+        _run(provider.generate_chat_completion(
+            [{"role": "user", "content": "What arrived?"}],
+            media=[
+                {"b64": png, "mime_type": "image/png"},
+                {"b64": "QUJD", "mime_type": "audio/mpeg"},
+                {"b64": "REVG", "mime_type": "audio/wav", "source": "tool"},
+            ],
+        ))
+        parts = [
+            {"type": "text", "text": "What arrived?"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
+        ]
+        if enabled:
+            parts.append({"type": "input_audio", "input_audio": {"data": "QUJD", "format": "mp3"}})
+        messages = [{"role": "user", "content": parts}]
+        if enabled:
+            messages.append({"role": "user", "content": [
+                {"type": "text", "text": (
+                    "Media returned by your tool calls in this turn, oldest first. "
+                    "It stays attached until the turn ends."
+                )},
+                {"type": "input_audio", "input_audio": {"data": "REVG", "format": "wav"}},
+            ]})
+        assert provider._session.payloads == [{
+            "model": model, "messages": messages, "max_tokens": 128, **routing,
+        }]
+
+
+def test_controls_can_restore_audio_or_disable_a_pending_recording(tmp_path: Path) -> None:
+    """A download can finish after a control reload without a provider swap."""
+    bot = _make_bot(tmp_path)
+    bot.config.DATA_DIR = tmp_path
+    bot._ai_concurrency = 2
+    controls = tmp_path / "bot_control.json"
+    controls.write_text('{"process_audio": true, "audio_input_disabled_models": ["primary-model"]}')
+    bot._load_control(force=True)
+    assert bot.ai_provider.enable_audio_input is False
+    controls.write_text('{"process_audio": true, "audio_input_disabled_models": []}')
+    bot._load_control(force=True)
+    assert bot.ai_provider.enable_audio_input is True
+    pending = [{"mime_type": "audio/ogg", "b64": "QUJD"}]
+    assert bot._current_binary_media(pending) == pending
+    controls.write_text('{"process_audio": false}')
+    bot._load_control(force=True)
+    assert bot.ai_provider.enable_audio_input is False
+    assert bot._current_binary_media(pending) == []
+
+
+@pytest.mark.parametrize("invalid", ["primary-model", [""], [" bad "], [1], None])
+def test_bad_audio_exceptions_reject_the_control_reload(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, invalid: object,
+) -> None:
+    """Invalid controls cannot change other settings or enable a previously disabled input."""
+    bot = _make_bot(tmp_path)
+    bot.config.DATA_DIR = tmp_path
+    bot._ai_concurrency = 2
+    bot._control = {"process_audio": False}
+    bot._sync_audio_input_flags()
+    (tmp_path / "bot_control.json").write_text(json.dumps({
+        "process_audio": True, "audio_input_disabled_models": invalid,
+    }))
+    bot._load_control(force=True)
+    assert "audio_input_disabled_models" in caplog.text
+    assert bot._control == {"process_audio": False}
+    assert bot.ai_provider.enable_audio_input is False

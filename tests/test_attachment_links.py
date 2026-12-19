@@ -6,6 +6,7 @@ dragged file take the same path. Her prompt never holds a file's contents.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -259,3 +260,84 @@ def test_file_links_do_not_read_the_media_size_setting_without_media_input():
     assert [(item["filename"], item["is_file"]) for item in media] == [
         ("message.txt", True)
     ]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type"),
+    [
+        ("voice-message.ogg", "audio/ogg; codecs=opus"),
+        ("song.OGG", None),
+        ("clip.opus", "application/octet-stream"),
+        ("recording", "audio/webm"),
+        ("voice", None),
+    ],
+)
+def test_model_without_audio_gets_the_link_and_reason_only(
+    filename: str, content_type: str | None,
+) -> None:
+    """A voice attachment must not consume a download or a payload slot."""
+    bot = _bot(process_audio=True)
+    bot.ai_provider = SimpleNamespace(model="vision")
+    bot._control["audio_input_disabled_models"] = ["vision"]
+    bot._read_attachment_bytes = DameCurieBot._read_attachment_bytes.__get__(bot)
+    recording = _File(filename, content_type, 720)
+    if filename == "voice":
+        recording.duration = 37
+        recording.waveform = b"sample"
+    images, media = _extract(bot, recording)
+    assert images == []
+    assert len(media) == 1
+    assert not media[0]["b64"]
+    assert media[0]["url"] == recording.url
+    summary = DameCurieBot._format_media_summary(media, [])
+    assert recording.url in summary
+    assert "Direct audio input is off" in summary
+    assert "Download a file" not in summary
+
+
+def test_global_audio_switch_keeps_the_voice_note_notice_without_images() -> None:
+    """An attachment-only turn needs a useful description even with both switches off."""
+    bot = _bot(process_images=False, process_audio=False)
+    images, media = _extract(bot, _File("note.ogg", "audio/ogg", 200))
+    assert not images
+    assert "Direct audio input is off" in DameCurieBot._format_media_summary(media, [])
+
+
+def test_mixed_attachments_keep_the_image_when_audio_is_off() -> None:
+    """Only the screenshot should take space in the request."""
+    bot = _bot(process_audio=True)
+    bot.ai_provider = SimpleNamespace(model="vision")
+    bot._control["audio_input_disabled_models"] = ["vision"]
+    screenshot = _File("receipt.png", "image/png", 12)
+    voice = _File("voice.ogg", "audio/ogg", 1024)
+    bot._read_attachment_bytes = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n")
+    images, media = _extract(bot, voice, screenshot)
+    assert len(images) == 1
+    assert bot._read_attachment_bytes.await_count == 1
+    assert bot._read_attachment_bytes.await_args.args == (screenshot,)
+    summary = DameCurieBot._format_media_summary(media, [item for item in media if item["b64"]])
+    assert "Images available" in summary and screenshot.url in summary
+    assert "Direct audio input is off" in summary and voice.url in summary
+    assert "Audio attached" not in summary
+
+
+def test_enabled_audio_is_labeled_only_when_admitted() -> None:
+    """A downloaded recording can still miss the turn's media allowance."""
+    bot = _bot(process_audio=True)
+    bot._read_attachment_bytes = AsyncMock(return_value=b"sound")
+    images, media = _extract(bot, _File("memo.ogg", "audio/ogg", 5))
+    assert not images and media[0]["b64"]
+    assert "Audio attached for this turn" in DameCurieBot._format_media_summary(media, media)
+    assert "Audio attached" not in DameCurieBot._format_media_summary(media, [])
+
+
+def test_disabled_video_explains_why_neither_frames_nor_sound_arrived() -> None:
+    """The video switch must apply before the download."""
+    bot = _bot(process_audio=True)
+    bot.config.ENABLE_VIDEO_INPUT = False
+    bot._read_attachment_bytes = DameCurieBot._read_attachment_bytes.__get__(bot)
+    video = _File("party.mp4", "video/mp4", 1400)
+    images, media = _extract(bot, video)
+    assert not images
+    assert "Video input is off" in DameCurieBot._format_media_summary(media, [])
+    assert not media[0]["b64"] and media[0]["url"] == video.url

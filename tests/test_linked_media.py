@@ -6,7 +6,8 @@ never see or hear what was behind it.
 """
 
 import asyncio
-
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from bot import DameCurieBot
 
@@ -123,3 +124,26 @@ def test_video_link_is_skipped_when_video_input_is_disabled():
 
     assert calls == []
     assert media == []
+
+
+def test_model_exception_skips_audio_links_and_keeps_images() -> None:
+    """Pasted recordings follow the same capability as uploads."""
+    bot, calls = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
+    bot.ai_provider = SimpleNamespace(model="vision")
+    message = _FakeMessage("https://e.com/memo.ogg https://e.com/photo.png")
+    media = asyncio.run(DameCurieBot._extract_linked_media(bot, message))
+    assert [url for url, _ in calls] == ["https://e.com/photo.png"]
+    assert [item["mime_type"] for item in media] == ["image/png"]
+
+
+def test_mislabelled_image_link_cannot_advertise_audio() -> None:
+    """An image link can redirect to a recording with an unrelated filename."""
+    bot, _ = _harness({"process_images": True, "process_audio": True, "audio_input_disabled_models": ["vision"]})
+    bot.ai_provider = SimpleNamespace(model="vision")
+    link = "https://cdn.example/photo.png"
+    bot._fetch_public_payload = AsyncMock(return_value=(link, "audio/mpeg", b"sample"))
+    bot._is_gif_page_url = DameCurieBot._is_gif_page_url
+    bot._media_item = DameCurieBot._media_item
+    bot._download_embed_media = DameCurieBot._download_embed_media.__get__(bot)
+    media = asyncio.run(DameCurieBot._extract_linked_media(bot, _FakeMessage(link)))
+    assert not media

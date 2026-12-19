@@ -1189,6 +1189,8 @@ def test_a_failed_extraction_is_in_her_prompt_and_sends_no_file_to_see_image(
     message.attachments = [
         SimpleNamespace(filename="report.pdf", content_type="application/pdf", url=file_url),
         SimpleNamespace(filename="cat.png", content_type="image/png", url=image_url),
+        SimpleNamespace(filename="note.ogg", content_type="audio/ogg", url="https://cdn.example/note.ogg"),
+        SimpleNamespace(filename="clip.mp4", content_type="video/mp4", url="https://cdn.example/clip.mp4"),
     ]
     bot._extract_media = AsyncMock(side_effect=ValueError("synthetic parse failure"))
     bot._message_carries_media = lambda current: True
@@ -1273,3 +1275,32 @@ def test_summary_includes_every_confirmed_chunk(
         bot.memory._db.close()
 
     asyncio.run(run())
+
+
+def test_uncaptioned_voice_note_reaches_chat_without_an_image_retry(
+    raw_update_foreground: tuple[DameCurieBot, Message], measured_call: CallMetrics,
+) -> None:
+    """A voice-only Discord turn still needs a text reply when the model cannot listen."""
+    bot, message = raw_update_foreground
+    url = "https://cdn.example/voice-message.ogg"
+    message.content = ""
+    message.attachments = [
+        SimpleNamespace(filename="voice-message.ogg", duration=37, waveform=b"sample", content_type="audio/ogg", url=url)
+    ]
+    bot.ai_provider = SimpleNamespace(model="vision")
+    bot._control.update(process_audio=True, audio_input_disabled_models=["vision"])
+    # Use the real attachment handling and media summary on this turn.
+    for name in ("_message_carries_media", "_extract_media", "_current_binary_media", "_format_media_summary"):
+        delattr(bot, name)
+    bot._read_attachment_bytes = AsyncMock(return_value=b"recording")
+    bot._build_messages = AsyncMock(return_value=[{"role": "user", "content": "voice message"}])
+    bot._generate_response = AsyncMock(return_value=ProviderResult("Please send the words.", metrics=measured_call))
+    bot._dispatch_tool_calls = AsyncMock(return_value=("Please send the words.", [], []))
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    bot._read_attachment_bytes.assert_not_awaited()
+    summary = bot._build_messages.call_args.kwargs["media_summary"]
+    assert "see_image" not in summary and url in summary and "Direct audio input is off" in summary
+    assert bot._build_messages.call_args.kwargs["has_media"] is False
+    assert bot._generate_response.await_count == 1
+    assert bot._generate_response.call_args.kwargs["media"] == []
+    assert any("Please send the words." in sent.content for sent in message.channel.sent)

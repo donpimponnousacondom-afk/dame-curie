@@ -281,10 +281,7 @@ class Config:
 
     locals().update(parse_provider_settings(os.environ, require_primary=False))
 
-    # Toggle for "omni" (audio+vision capable) model input. On by default:
-    # Gemini behind the current proxy transcribes wav/mp3; endpoints that
-    # 400 on input_audio fall back to text-only via the media-incapable path.
-    # The process_audio control can still turn it off at runtime.
+    # The process_audio control takes precedence. Model exceptions can disable audio.
     ENABLE_AUDIO_INPUT = _feature_env("ENABLE_AUDIO_INPUT", default=True)
 
     # -------------------------------------------------------------------------

@@ -386,6 +386,7 @@ from control_defaults import (  # noqa: E402
     DEAD_CONTROL_KEYS,
     DEFAULT_CONTROL,
     SERVER_PROMPT_MAX_BYTES,
+    audio_input_enabled,
     parse_bool,
 )
 import guild_onboarding  # noqa: E402
@@ -459,11 +460,13 @@ from turn_budget import (
     set_foreground_turn,
 )
 from utils import (  # fd-safe, single source of truth  # noqa: E402
+    AUDIO_EXTENSIONS,
     _atomic_json_write_sync,
     _coerce_utc_datetime,
     _safe_int,
     _spawn_background,
     _stored_chat_text,
+    attachment_is_voice,
     format_reactions_annotation,
     is_gif_page_url,
     iter_message_payloads,
@@ -613,21 +616,6 @@ def _web_result_snippet(content: str, title: str, limit: int = 96) -> str:
             i += 1
         text = "\n".join(lines[i:])
     return token_prefix(text.strip(), limit, "…")
-
-
-def _owner_audio_input_enabled(owner) -> bool:
-    """Whether audio should be extracted and forwarded to the model.
-
-    The ``process_audio`` control wins when present. Otherwise fall back to
-    ``ENABLE_AUDIO_INPUT``. Defaulting the extract paths to False while the
-    env/control defaults are True is how a clip could be fetched and then
-    silently dropped before the provider ever saw it.
-    """
-    control = getattr(owner, "_control", None) or {}
-    if isinstance(control, dict) and "process_audio" in control:
-        return parse_bool(control.get("process_audio"), False)
-    cfg = getattr(owner, "config", None)
-    return parse_bool(getattr(cfg, "ENABLE_AUDIO_INPUT", False), False)
 
 
 def _unresolved_reply_meta(message: object) -> dict[str, str]:
@@ -2106,7 +2094,7 @@ class DameCurieBot(commands.Bot):
             extra_body=config.OPENAI_EXTRA_BODY,
             retry_attempts=config.OPENAI_RETRY_ATTEMPTS,
             empty_response_retries=getattr(config, "OPENAI_EMPTY_RESPONSE_RETRIES", None),
-            enable_audio_input=_owner_audio_input_enabled(self),
+            enable_audio_input=audio_input_enabled(self, config.OPENAI_MODEL),
         )
 
     async def _generate_response(self, messages: list[dict], **kwargs):
@@ -2129,7 +2117,7 @@ class DameCurieBot(commands.Bot):
         if provider is None:
             provider = create_job_provider(
                 JobProvider.AUTONOMY, self.config,
-                enable_audio_input=_owner_audio_input_enabled(self),
+                enable_audio_input=audio_input_enabled(self, endpoint.model),
             )
             if self.autonomy_provider is not None:
                 retire_provider(self, self.autonomy_provider)
@@ -2158,7 +2146,7 @@ class DameCurieBot(commands.Bot):
         if provider is None:
             provider = create_job_provider(
                 JobProvider.AUX, self.config,
-                enable_audio_input=_owner_audio_input_enabled(self),
+                enable_audio_input=audio_input_enabled(self, endpoint.model),
             )
             if self.aux_provider is not None:
                 retire_provider(self, self.aux_provider)
@@ -8506,6 +8494,12 @@ class DameCurieBot(commands.Bot):
             migrate_context_limits(loaded)
             control = dict(DEFAULT_CONTROL)
             control.update(loaded)
+            disabled = control["audio_input_disabled_models"]
+            if not isinstance(disabled, list) or any(
+                not isinstance(model, str) or not model or model != model.strip() for model in disabled
+            ):
+                self._audio_control_error = "audio_input_disabled_models must be a list of exact model IDs"
+                raise ValueError(self._audio_control_error)
             for dead_key in DEAD_CONTROL_KEYS:
                 control.pop(dead_key, None)
             for key, default in DEFAULT_CONTROL.items():
@@ -8535,6 +8529,7 @@ class DameCurieBot(commands.Bot):
             if self.config.DAME_CURIE_PROMPTS_DIR:
                 control.pop("base_personality", None)
             self._control = control
+            self._audio_control_error = None
             self._sync_audio_input_flags()
             # 2026-07-22: the old global progress_messages re-apply is gone -
             # progress is now per-server via _progress_servers / the env
@@ -8549,12 +8544,11 @@ class DameCurieBot(commands.Bot):
             logger.error(f"Failed to load control settings: {e}")
 
     def _sync_audio_input_flags(self) -> None:
-        """Keep every provider's audio flag in lockstep with process_audio."""
-        enabled = _owner_audio_input_enabled(self)
+        """A control reload can affect only some of the configured models."""
         for attr in ("ai_provider", "autonomy_provider", "aux_provider"):
             provider = getattr(self, attr, None)
             if provider is not None:
-                provider.enable_audio_input = enabled
+                provider.enable_audio_input = audio_input_enabled(self, provider.model)
 
     async def _control_reload_loop(self):
         # These raise on a bad file and keep the list in memory. Each has its
@@ -9783,9 +9777,7 @@ class DameCurieBot(commands.Bot):
 
     async def _extract_media(self, message) -> tuple[list[str], list[dict]]:
         proc_img = DameCurieBot._image_input_enabled(self)
-        proc_aud = _owner_audio_input_enabled(self)
-        # Without image and audio input, the loop collects only file links.
-        # (process_audio / ENABLE_AUDIO_INPUT controls audio input to the model)
+        proc_aud = audio_input_enabled(self)
         images = []
         media = []
         # Read the media size setting only for media input, as before. File
@@ -9855,7 +9847,8 @@ class DameCurieBot(commands.Bot):
                 else ""
             )
             att_size = int(getattr(attachment, "size", 0) or 0)
-            if not DameCurieBot._attachment_is_media(attachment):
+            kind = DameCurieBot._attachment_media_kind(attachment)
+            if not kind:
                 # Root, 1 December 2026: a file that is not media reaches her
                 # as a link, also a long paste that Discord made a file. Her
                 # prompt never holds its contents; she downloads the exact file.
@@ -9873,7 +9866,14 @@ class DameCurieBot(commands.Bot):
                     item["source"] = "forward"
                 media.append(item)
                 continue
+            if kind == "audio" and not proc_aud:
+                not_downloaded(attachment, "Direct audio input is off for this model. You cannot hear this recording.")
+                continue
+            if kind == "video" and not parse_bool(getattr(self.config, "ENABLE_VIDEO_INPUT", True), True):
+                not_downloaded(attachment, "Video input is off. No frames or audio were supplied.")
+                continue
             if not proc_img and not proc_aud:
+                not_downloaded(attachment, "Image and audio input are off.")
                 continue
             # Enforce absolute size limit for all media attachments
             absolute_max = 50 * 1024 * 1024  # 50MB hard cap
@@ -9928,10 +9928,6 @@ class DameCurieBot(commands.Bot):
                     mime = "image/svg+xml"
                 mime = image_mime(blob, mime)
                 filename = attachment.filename
-                # Respect process_audio (the audio-input toggle) - skip pure audio attachments
-                # if disabled. Video may still yield image frames even if audio track skipped later.
-                if mime.startswith("audio/") and not proc_aud:
-                    continue
                 if mime.startswith("image/") and not proc_img:
                     continue
                 if mime != "image/svg+xml" and (mime == "image/gif" or ext == ".gif"):
@@ -9941,12 +9937,6 @@ class DameCurieBot(commands.Bot):
                     if normalized:
                         blob, mime, filename = normalized
                 if mime.startswith("video/"):
-                    # Do not leak raw video_url parts when video input is
-                    # disabled; providers reject those on the wire.
-                    if not parse_bool(
-                        getattr(self.config, "ENABLE_VIDEO_INPUT", True), True
-                    ):
-                        continue
                     normalized = await self._normalize_video(
                         blob, attachment.filename, max_size
                     )
@@ -10028,16 +10018,20 @@ class DameCurieBot(commands.Bot):
         ]
 
     @staticmethod
-    def _attachment_is_media(attachment) -> bool:
-        """An image, audio or video by extension or type. An archive never is."""
+    def _attachment_media_kind(attachment: object) -> str:
+        """Classify uploads before a download and before suggesting an image retry."""
         filename = str(getattr(attachment, "filename", "") or "")
         ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
         if ext in _ARCHIVE_MEDIA_EXTS:
-            return False
-        content_type = getattr(attachment, "content_type", None) or ""
-        return ext in set(MIME_MAP) | {".svg"} or content_type.startswith(
-            ("image/", "video/", "audio/")
-        )
+            return ""
+        if attachment_is_voice(attachment):
+            return "audio"
+        mime = (getattr(attachment, "content_type", None) or "").split(";", 1)[0].strip().lower()
+        if mime.startswith(("image/", "video/", "audio/")):
+            return mime.partition("/")[0]
+        if ext == ".svg":
+            return "image"
+        return MIME_MAP.get(ext, "").partition("/")[0]
 
     @staticmethod
     def _media_item(
@@ -10096,10 +10090,7 @@ class DameCurieBot(commands.Bot):
                     "veryfast",
                     "-crf",
                     "23",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
+                    *(["-c:a", "aac", "-b:a", "128k"] if audio_input_enabled(self) else ["-an"]),
                     "-movflags",
                     "+faststart",
                     str(output_path),
@@ -10212,10 +10203,7 @@ class DameCurieBot(commands.Bot):
                             f"Video frame extraction failed for {filename}: {stderr.decode(errors='replace')[-300:]}"
                         )
 
-                # Extract audio track only if process_audio (omni audio input) is enabled.
-                # This prevents sending audio to non-omni or when user disabled audio models.
-                proc_aud = _owner_audio_input_enabled(self)
-                if proc_aud:
+                if audio_input_enabled(self):
                     audio_path = tmp_path / "audio.wav"
                     audio_cmd = [
                         *self._ffmpeg_input_argv(video_path),
@@ -10787,6 +10775,8 @@ class DameCurieBot(commands.Bot):
         mime = image_mime(blob, mime)
         if ext in _ARCHIVE_MEDIA_EXTS and mime.startswith("image/"):
             return None
+        if mime.startswith("audio/") and not audio_input_enabled(self):
+            return None
         if not mime.startswith(("image/", "video/", "audio/")):
             logger.warning(
                 f"Skipping embed media {url[:120]}: unsupported mime {mime or 'unknown'}"
@@ -10872,7 +10862,7 @@ class DameCurieBot(commands.Bot):
         max_size = self._max_media_bytes()
         turn = current_foreground_turn()
         proc_img = DameCurieBot._image_input_enabled(self)
-        proc_aud = _owner_audio_input_enabled(self)
+        proc_aud = audio_input_enabled(self)
         video_input_enabled = parse_bool(
             getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
             True,
@@ -11020,9 +11010,7 @@ class DameCurieBot(commands.Bot):
             ".apng",
         }
     )
-    _LINK_AUDIO_EXTS = frozenset(
-        {".mp3", ".wav", ".ogg", ".oga", ".opus", ".m4a", ".flac", ".aac", ".wma"}
-    )
+    _LINK_AUDIO_EXTS = frozenset(AUDIO_EXTENSIONS)
     _LINK_VIDEO_EXTS = frozenset(
         {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".mpeg", ".mpg", ".3gp"}
     )
@@ -11073,7 +11061,7 @@ class DameCurieBot(commands.Bot):
         extension only decides what is worth fetching, never what it is.
         """
         proc_img = DameCurieBot._image_input_enabled(self)
-        proc_aud = _owner_audio_input_enabled(self)
+        proc_aud = audio_input_enabled(self)
         if not proc_img and not proc_aud:
             return []
         skip = skip_urls or set()
@@ -11254,12 +11242,14 @@ class DameCurieBot(commands.Bot):
         # cached meme in the channel. Only mix when the user asks for history.
         return bool(PRIOR_VISUAL_REFERENCE_RE.search(str(content or "")))
 
-    @staticmethod
-    def _current_binary_media(media: list[dict]) -> list[dict]:
+    def _current_binary_media(self, media: list[dict]) -> list[dict]:
+        """A control reload can disable audio while a download or a Discord edit is pending."""
+        enabled = audio_input_enabled(self)
         return [
             item
             for item in media
             if item.get("b64") and not item.get("is_text") and not item.get("is_image")
+            and (enabled or not str(item.get("mime_type", "")).startswith("audio/"))
         ]
 
     @staticmethod
@@ -11285,10 +11275,8 @@ class DameCurieBot(commands.Bot):
             if str(item.get("mime_type", "")).startswith("image/")
             and item.get("source") != "emoji_grid"
         ]
-        active_non_images = [
-            item
-            for item in active_media
-            if not str(item.get("mime_type", "")).startswith("image/")
+        active_audio = [
+            item for item in active_media if str(item.get("mime_type", "")).startswith("audio/")
         ]
         parts = []
 
@@ -11327,14 +11315,12 @@ class DameCurieBot(commands.Bot):
                 ":name: emoji and [sticker_name] actually depicts, and pick ones "
                 "whose picture fits what you mean instead of guessing from the name."
             )
-        if active_non_images:
-            lines = []
-            for i, item in enumerate(active_non_images, 1):
-                lines.append(_media_line(i, item, "media", "media", "new"))
-            parts.append(
-                "Audio/video available to inspect in the multimodal message payload. Use the actual attached media when answering:\n"
-                + "\n".join(lines)
-            )
+        if active_audio:
+            lines = [
+                _media_line(i, item, "audio", "audio", "new")
+                for i, item in enumerate(active_audio, 1)
+            ]
+            parts.append("Audio attached for this turn:\n" + "\n".join(lines))
         files = [item for item in current_other if item.get("is_file")]
         if files:
             lines = [
@@ -12041,16 +12027,14 @@ class DameCurieBot(commands.Bot):
                 + f"linked media of this message ({media_error}). "
                 + "None of them is in your prompt."
             ).strip()
-        # If the message carries attachable media but nothing made it into the
-        # turn (a failed/partial extraction, an embed that didn't download, a
-        # forward snapshot), don't leave the model blind - hand it the raw
-        # attachment URLs so it can fetch them itself with see_image, and log
-        # the miss so we can see it in the logs.
-        if not active_media and self._message_carries_media(message):
+        # Only an image can be recovered with see_image.
+        if not active_media and self._message_carries_media(message) and parse_bool(
+            self._control.get("process_images"), True
+        ):
             raw_urls = [
                 str(getattr(a, "url", "") or "").strip()
                 for a in self._payload_attr_list(message, "attachments", 5)
-                if DameCurieBot._attachment_is_media(a)
+                if DameCurieBot._attachment_media_kind(a) == "image"
             ]
             raw_urls = [u for u in raw_urls if u.startswith("http")]
             if raw_urls:
@@ -15022,6 +15006,8 @@ class DameCurieBot(commands.Bot):
         # model sees each one with its cause, so it does not guess why
         # something is missing and can tell root.
         memory_gaps: list[str] = []
+        if audio_error := getattr(self, "_audio_control_error", None):
+            memory_gaps.append(f"the control reload failed ({audio_error}). Previous settings still apply")
         settings_error = _short_turn_settings_error(self._control)
         if settings_error is not None:
             logger.warning("Short-turn gate off for this turn: %s", settings_error)
@@ -15153,6 +15139,12 @@ class DameCurieBot(commands.Bot):
         # A provider reload replaces ai_provider, so read it each turn.
         # It is first, because a prompt budget trim keeps the head of this block.
         dynamic_parts: list[str] = [f"Your model for this reply: {self.ai_provider.model}"]
+        if not audio_input_enabled(self):
+            dynamic_parts.append(
+                "Direct audio input is off for this model. You cannot hear voice messages or video soundtracks. "
+                "Video frames are visual only. Use captions or transcripts as text. "
+                "Ask for a transcript only if you need the missing words."
+            )
         active = None if JOB_TURN.get() else current_foreground_turn()
         if active and active.status:
             dynamic_parts.append(
@@ -15813,11 +15805,6 @@ class DameCurieBot(commands.Bot):
                         + ", ".join(f"[STICKER ({sname})]" for sname in sticker_items)
                     )
                 system_parts.append("\n".join(grid_parts))
-        if has_media:
-            dynamic_parts.append(
-                "Multimodal: images/audio/video are in the payload (oldest→newest). "
-                "Inspect them; don't claim you can't see/hear them unless none were sent."
-            )
         append_inbox = getattr(self, "_append_inbox_dynamic", None)
         if callable(append_inbox):
             await append_inbox(dynamic_parts, gaps=memory_gaps)
