@@ -436,7 +436,26 @@ def test_bad_audio_exceptions_reject_the_control_reload(
     (tmp_path / "bot_control.json").write_text(json.dumps({
         "process_audio": True, "audio_input_disabled_models": invalid,
     }))
-    bot._load_control(force=True)
+    bot._control_mtime = 0
+    bot._load_control()
     assert "audio_input_disabled_models" in caplog.text
     assert bot._control == {"process_audio": False}
     assert bot.ai_provider.enable_audio_input is False
+    assert bot._audio_control_error == "audio_input_disabled_models must be a list of exact model IDs"
+    (tmp_path / "bot_control.json").write_text('{"process_audio": true}')
+    bot._load_control()
+    assert bot._audio_control_error is None
+    assert bot.ai_provider.enable_audio_input is True
+
+
+def test_invalid_audio_list_stops_startup_before_channel_restrictions_can_be_lost(tmp_path: Path) -> None:
+    """Startup has no previous control file to fall back on."""
+    bot = _make_bot(tmp_path)
+    bot.config.DATA_DIR = tmp_path
+    bot._ai_concurrency = 2
+    (tmp_path / "bot_control.json").write_text(json.dumps({
+        "process_audio": False, "allowed_channels": ["23"], "disabled_tools": ["shell"],
+        "audio_input_disabled_models": "primary-model",
+    }))
+    with pytest.raises(ValueError, match="audio_input_disabled_models must be a list of exact model IDs"):
+        bot._load_control(force=True)

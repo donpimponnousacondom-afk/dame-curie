@@ -391,3 +391,35 @@ def test_a_failed_web_result_transaction_rolls_back_and_raises(tmp_path, monkeyp
         assert rows["c"] == 1
 
     asyncio.run(run())
+
+
+def test_disabled_audio_never_displaces_a_real_background_failure(
+    mention_bot: SimpleNamespace, app_message: SimpleNamespace,
+) -> None:
+    """Intentionally skipped uploads must keep their links without using failure slots."""
+    mention_bot._control.update(process_images=True, process_audio=False)
+    mention_bot._failure_notices = FailureNotices()
+    channel = str(app_message.channel.id)
+    mention_bot._failure_notices.record(channel, "Could not save an earlier post. Disk full.")
+    before = mention_bot._failure_notices.pending(channel)
+    app_message.content = "voice memos"
+    app_message.attachments = [
+        SimpleNamespace(filename=f"memo-{i}.ogg", content_type="audio/ogg", size=720,
+                        url=f"https://cdn.example.test/memo-{i}.ogg")
+        for i in range(8)
+    ]
+    mention_bot._message_carries_media = lambda message: True
+    mention_bot._extract_media = DameCurieBot._extract_media.__get__(mention_bot)
+    mention_bot._payload_attr_list = DameCurieBot._payload_attr_list
+    mention_bot._media_item = DameCurieBot._media_item
+    mention_bot._max_media_bytes = DameCurieBot._max_media_bytes.__get__(mention_bot)
+    mention_bot._extract_sticker_emoji_media = AsyncMock(return_value=[])
+    mention_bot._extract_embeds = AsyncMock(return_value=[])
+    mention_bot._extract_linked_media = AsyncMock(return_value=[])
+    mention_bot._cache_media_context = MagicMock()
+    asyncio.run(DameCurieBot._on_message_impl(mention_bot, app_message))
+    assert mention_bot._failure_notices.pending(channel) == before
+    media = mention_bot._cache_media_context.call_args.args[1]
+    summary = DameCurieBot._format_media_summary(media, [])
+    assert summary.count("Direct audio input is off") == len(app_message.attachments)
+    assert all(attachment.url in summary for attachment in app_message.attachments)

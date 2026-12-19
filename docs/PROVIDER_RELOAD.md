@@ -29,7 +29,8 @@ To disable it for selected models, add their exact model IDs to `audio_input_dis
 IDs are case-sensitive. Each provider uses its resolved model ID at creation and at control reload.
 A model switch at idle uses the new ID. Unlisted models keep the existing audio setting.
 Remove an ID to let that model use the setting again. The default list is empty.
-An invalid list rejects the control reload. The log and the chat prompt show the cause.
+An invalid list stops startup. A command that changes controls reports the cause and leaves the file unchanged.
+During automatic reload, the bot keeps the last valid controls. The log and the chat prompt show the cause.
 
 The bot tells the model when it cannot hear recordings. A voice upload keeps its filename and link.
 A video can still supply frames when image and video input are enabled.

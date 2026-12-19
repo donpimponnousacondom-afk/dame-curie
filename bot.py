@@ -386,8 +386,10 @@ from control_defaults import (  # noqa: E402
     DEAD_CONTROL_KEYS,
     DEFAULT_CONTROL,
     SERVER_PROMPT_MAX_BYTES,
+    AudioInputConfigError,
     audio_input_enabled,
     parse_bool,
+    validate_audio_models,
 )
 import guild_onboarding  # noqa: E402
 from inbox import (  # noqa: E402
@@ -6308,6 +6310,9 @@ class DameCurieBot(commands.Bot):
             logger.warning("Command Discord operation forbidden: %s", _exc)
             with contextlib.suppress(discord.HTTPException):
                 await send_public_error(self, message.channel)
+        except AudioInputConfigError as exc:
+            logger.error("Control change failed: %s", exc)
+            await send_harness(self, message.channel, f"Control change failed. {exc}.")
         except PromptStorageError as exc:
             logger.error("Prompt command failed: %s", exc)
             await send_public_error(self, message.channel)
@@ -8494,12 +8499,7 @@ class DameCurieBot(commands.Bot):
             migrate_context_limits(loaded)
             control = dict(DEFAULT_CONTROL)
             control.update(loaded)
-            disabled = control["audio_input_disabled_models"]
-            if not isinstance(disabled, list) or any(
-                not isinstance(model, str) or not model or model != model.strip() for model in disabled
-            ):
-                self._audio_control_error = "audio_input_disabled_models must be a list of exact model IDs"
-                raise ValueError(self._audio_control_error)
+            validate_audio_models(control)
             for dead_key in DEAD_CONTROL_KEYS:
                 control.pop(dead_key, None)
             for key, default in DEFAULT_CONTROL.items():
@@ -8542,6 +8542,10 @@ class DameCurieBot(commands.Bot):
                 self._drop_watches_for_sleep()
         except Exception as e:
             logger.error(f"Failed to load control settings: {e}")
+            if isinstance(e, AudioInputConfigError):
+                self._audio_control_error = str(e)
+                if force:
+                    raise
 
     def _sync_audio_input_flags(self) -> None:
         """A control reload can affect only some of the configured models."""
@@ -9822,7 +9826,7 @@ class DameCurieBot(commands.Bot):
             id(item) for item in list(getattr(message, "attachments", None) or [])
         }
 
-        def not_downloaded(attachment, cause: str) -> None:
+        def not_downloaded(attachment: discord.Attachment, cause: str, *, disabled: bool = False) -> None:
             # Root, 1 December 2026: she sees which media was not downloaded
             # and why, with its link.
             content_type = getattr(attachment, "content_type", None) or ""
@@ -9834,7 +9838,7 @@ class DameCurieBot(commands.Bot):
                 message_id=getattr(message, "id", None),
                 url=getattr(attachment, "url", "") or "",
             )
-            item["error"] = cause
+            item["skipped" if disabled else "error"] = cause
             if id(attachment) not in wrapper_att_ids:
                 item["source"] = "forward"
             media.append(item)
@@ -9867,13 +9871,15 @@ class DameCurieBot(commands.Bot):
                 media.append(item)
                 continue
             if kind == "audio" and not proc_aud:
-                not_downloaded(attachment, "Direct audio input is off for this model. You cannot hear this recording.")
+                not_downloaded(
+                    attachment, "Direct audio input is off for this model. You cannot hear this recording.", disabled=True
+                )
                 continue
             if kind == "video" and not parse_bool(getattr(self.config, "ENABLE_VIDEO_INPUT", True), True):
-                not_downloaded(attachment, "Video input is off. No frames or audio were supplied.")
+                not_downloaded(attachment, "Video input is off. No frames or audio were supplied.", disabled=True)
                 continue
             if not proc_img and not proc_aud:
-                not_downloaded(attachment, "Image and audio input are off.")
+                not_downloaded(attachment, "Image and audio input are off.", disabled=True)
                 continue
             # Enforce absolute size limit for all media attachments
             absolute_max = 50 * 1024 * 1024  # 50MB hard cap
@@ -11333,12 +11339,12 @@ class DameCurieBot(commands.Bot):
                 "Download a file to read or use it. "
                 "Discord links expire after about 24 hours:\n" + "\n".join(lines)
             )
-        failed = [item for item in current_media if item.get("error")]
-        if failed:
+        missing = [item for item in current_media if item.get("error") or item.get("skipped")]
+        if missing:
             lines = [
                 f"{i}. {item['filename']} ({item['mime_type']}): "
-                f"{item.get('url') or 'Discord gave no link'} ({item['error']})"
-                for i, item in enumerate(failed, 1)
+                f"{item.get('url') or 'Discord gave no link'} ({item.get('skipped') or item['error']})"
+                for i, item in enumerate(missing, 1)
             ]
             parts.append(
                 "Media attachments that the harness did not download:\n"

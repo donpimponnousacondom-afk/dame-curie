@@ -22,6 +22,19 @@ def parse_bool(value, default: bool = False) -> bool:
     return default
 
 
+class AudioInputConfigError(ValueError):
+    """Report the invalid model list without printing private control values."""
+
+
+def validate_audio_models(control: dict) -> None:
+    """Reject the same invalid list at startup, at reload and before a command writes controls."""
+    disabled = control.get("audio_input_disabled_models", [])
+    if not isinstance(disabled, list) or any(
+        not isinstance(model, str) or not model or model != model.strip() for model in disabled
+    ):
+        raise AudioInputConfigError("audio_input_disabled_models must be a list of exact model IDs")
+
+
 def audio_input_enabled(owner: object, model: str | None = None) -> bool:
     """Use the candidate model during a reload and the active model during a turn."""
     control = getattr(owner, "_control", None) or {}
