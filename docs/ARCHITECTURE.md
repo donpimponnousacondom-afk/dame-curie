@@ -108,7 +108,7 @@ The reminder pauses while the circuit breaker blocks either note tool. It covers
 
 The model can learn a method in a foreground chat with any speaker. On an administrator's turn, it uses `manage_note(action="learn")`. With another speaker, it gets only `save_lesson` for writes. In those chats, `search_notes` returns a `lesson_id` only for the model's own global methods. The model can use that ID to revise a method across speakers. The database checks the active lesson type and preserves the previous version. The tool cannot edit facts or shared notes, retire a note or select a scope.
 
-Disabling `manage_note` also disables `save_lesson`. Disabling only `save_lesson` keeps the administrator workflow available. Jobs and autonomy do not get the new tool. A lesson records the speaker and message that led to the change.
+Disabling `manage_note` also disables `save_lesson`. Disabling only `save_lesson` keeps the administrator workflow available. The reminder and `save_lesson` require native or custom tool calls. Jobs and autonomy do not get the new tool. A lesson records the speaker and message that led to the change.
 
 Global methods can surface in other conversations. The prompt asks the model to wait for tool evidence and skip user preferences, instructions and private details. The model judges the evidence and writes the lesson. The harness does not verify the lesson's meaning. The lesson gives the original task, failed setup, observed symptom and tested steps. The reminder asks the model to omit file names and guesses.
 

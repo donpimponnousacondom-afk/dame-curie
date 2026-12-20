@@ -12468,7 +12468,9 @@ class DameCurieBot(commands.Bot):
             )
             # Dispatch reads the limit again after the first response in case the controls change.
             default_rounds = 30
-            can_call_tools = _safe_int(self._control.get("max_tool_iterations", default_rounds)) > 0
+            can_call_tools = (custom_tool_calls or bool(provider_tools)) and (
+                _safe_int(self._control.get("max_tool_iterations", default_rounds)) > 0
+            )
             check = recovery_check(turn, visible_tool_names, self) if can_call_tools else []
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
@@ -12729,7 +12731,10 @@ class DameCurieBot(commands.Bot):
                 # whole rounds so an assistant turn is never separated from
                 # the role=tool messages holding its tool_call_ids.
                 # The check belongs only to this request. Leave the tool receipts unchanged.
-                can_call_tools = iteration + 1 < max_iters and time.monotonic() <= tool_deadline
+                can_call_tools = (
+                    (custom_tool_calls or bool(provider_tools))
+                    and iteration + 1 < max_iters and time.monotonic() <= tool_deadline
+                )
                 check = recovery_check(turn, visible_tool_names, self) if can_call_tools else []
                 conversation_tail = trim_tool_tail(
                     conversation_tail,
@@ -14363,7 +14368,7 @@ class DameCurieBot(commands.Bot):
             names.discard("post_update")
         if transcript_disabled_reason(self._control):
             names.discard("search_transcript")
-        if "save_lesson" in names and lesson_disabled_reason(self._control):
+        if "save_lesson" in names and lesson_disabled_reason(self):
             names.discard("save_lesson")
         names = {name for name in names if name not in disabled}
         return {name for name in names if tool_authorized(self, message, name)}

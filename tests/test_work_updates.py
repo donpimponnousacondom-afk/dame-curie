@@ -760,6 +760,7 @@ def test_each_speaker_gets_one_writer(recovery_bot: SimpleNamespace, admin: bool
     bot, request = recovery_bot, Message()
     bot._is_admin = lambda uid: admin
     bot._control["native_tool_calls"] = native
+    bot.config.CUSTOM_TOOL_CALLS = not native
     token = set_foreground_turn(ForegroundTurn.from_controls({}))
     try:
         names = bot._turn_tool_names("discord", request)
@@ -783,7 +784,7 @@ def test_each_speaker_gets_one_writer(recovery_bot: SimpleNamespace, admin: bool
 
 
 @pytest.mark.parametrize(
-    "mode", ["no actor", "autonomy", "outside", "job", "tools", "manage_note", "save_lesson", "global", "zero"]
+    "mode", ["no actor", "autonomy", "outside", "job", "tools", "protocol", "manage_note", "save_lesson", "global", "zero"]
 )
 def test_lesson_controls_apply_to_catalog_and_execution(recovery_bot: SimpleNamespace, mode: str) -> None:
     """Refuse a fabricated lesson call even if a job inherited the foreground budget."""
@@ -794,6 +795,9 @@ def test_lesson_controls_apply_to_catalog_and_execution(recovery_bot: SimpleName
         request.author = SimpleNamespace(id=None if mode == "no actor" else "autonomy")
     elif mode == "tools":
         bot._control["tools_enabled"] = False
+    elif mode == "protocol":
+        bot._control["native_tool_calls"] = False
+        bot.config.CUSTOM_TOOL_CALLS = False
     elif mode in ("manage_note", "save_lesson"):
         bot._control["disabled_tools"] = [mode]
     elif mode == "global":

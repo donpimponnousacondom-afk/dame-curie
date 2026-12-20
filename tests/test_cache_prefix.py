@@ -146,6 +146,37 @@ def test_automatic_catalog_failure_reaches_recovery(
     assert "Error listing YouTube playlist: playlist unavailable" in caplog.text
 
 
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("protocol", ["native", "custom", "off"])
+def test_recovery_requires_an_active_protocol_at_http(
+    cache_bot: SimpleNamespace, admin: bool, protocol: str
+) -> None:
+    """Keep the attachment error even if the request has no way to call a lesson writer."""
+    from test_prompt_tiers import _Memory
+
+    bot = cache_bot
+    bot._is_admin = lambda uid: admin
+    bot._control.update(long_term_memory_enabled=True, native_tool_calls=protocol == "native")
+    bot.config.CUSTOM_TOOL_CALLS = protocol == "custom"
+    bot.memory = _Memory()
+    bot._format_media_summary = DameCurieBot._format_media_summary
+    cause = "Image download failed"
+    bot._extract_media.return_value = ([], [{"filename": "test", "mime_type": "image/png", "error": cause}])
+    session = FakeSequenceSession([FakeResponse()])
+    bot.ai_provider._session = session
+    request = Message()
+    request.mentions = []
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    (payload,) = session.payloads
+    messages = json.dumps(payload["messages"])
+    assert cause in messages
+    assert payload["provider"] == ROUTE
+    assert ("tools" in payload) is (protocol == "native")
+    assert ("Custom tool protocol:" in messages) is (protocol == "custom")
+    assert ("Recovery check" in messages) is (protocol != "off")
+    assert ("save_lesson" in messages) is (not admin and protocol != "off")
+
+
 @pytest.mark.parametrize("source", ["error", "extraction", "skipped"])
 def test_recovery_uses_the_current_attachment_failure(cache_bot: SimpleNamespace, source: str) -> None:
     """Show the actual download error and keep intentional skips separate."""
