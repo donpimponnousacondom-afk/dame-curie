@@ -10,7 +10,7 @@ class ToolAuthority(Protocol):
 
     _shell_whitelist: set[str]
 
-    def _is_admin(self, user_id: int) -> bool: ...
+    def _is_admin(self, user_id: int | str) -> bool: ...
 
 
 def tool_authorized(bot: ToolAuthority | None, message: Message | None, name: str) -> bool:

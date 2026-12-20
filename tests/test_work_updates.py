@@ -904,6 +904,68 @@ def test_recovery_is_a_choice_on_existing_requests_at_http(
     assert "Recovery check" not in str(bot.memory.add_to_channel_memory.await_args_list)
 
 
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("rounds", [0, 1, 2])
+def test_recovery_requires_another_tool_round_at_http(
+    recovery_bot: SimpleNamespace, admin: bool, rounds: int
+) -> None:
+    """Keep the original failure and any verified result when another tool call cannot run."""
+    bot, request = recovery_bot, Message()
+    bot._is_admin = lambda uid: admin
+    bot._control["max_tool_iterations"] = rounds
+    failure = "Error: thumbnail unavailable"
+    verified = "Verified full image, 480 x 360"
+    fetch = AsyncMock(side_effect=[failure, verified])
+    bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=fetch)
+    if not rounds:
+        bot._ensure_reply_chain_resolved.return_value = failure
+    calls = [tool_call("see_image", url=f"https://example.invalid/{path}") for path in ("small", "full")]
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    session = _recovery_session(bot, calls[:rounds], settings)
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert fetch.await_count == rounds
+    assert len(session.payloads) == rounds + 1
+    tools = session.payloads[0]["tools"]
+    for index, payload in enumerate(session.payloads):
+        messages = payload["messages"]
+        assert payload == {"model": "model", "tools": tools, "messages": messages, **settings}
+        assert ("Recovery check" in json.dumps(messages)) is (0 < index < rounds)
+    final = json.dumps(session.payloads[-1]["messages"])
+    assert failure in final
+    assert (verified in final) is (rounds == 2)
+    bot.memory.manage_global_note.assert_not_called()
+
+
+def test_recovery_stops_when_a_tool_uses_the_remaining_time_at_http(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the tool failure visible when time runs out before the last allowed round."""
+    import time
+
+    bot, request = recovery_bot, Message()
+    request.author = SimpleNamespace(id=98, display_name="Hazel", bot=False)
+    bot._control["tool_iteration_timeout_seconds"] = 5
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr("bot.time", clock)
+
+    async def fetch(message: Message, url: str) -> str:
+        """Advance only the tool loop clock during the failed request."""
+        assert message is request and url == "https://example.invalid/small"
+        clock.monotonic.return_value = 16
+        return "Error: image download failed"
+
+    bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=fetch)
+    call = tool_call("see_image", url="https://example.invalid/small")
+    session = _recovery_session(bot, [call], {})
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == 2
+    final = json.dumps(session.payloads[-1]["messages"])
+    assert "Error: image download failed" in final
+    assert "Recovery check" not in final
+    bot.memory.manage_global_note.assert_not_called()
+
+
 def test_recovery_check_never_displaces_the_original_error(recovery_bot: SimpleNamespace) -> None:
     """Keep the live input and failure across rounds even with no spare base tokens."""
     from context_tokens import schema_tokens, token_count

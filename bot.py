@@ -12466,7 +12466,10 @@ class DameCurieBot(commands.Bot):
             turn.review_recovery = (
                 turn.review_recovery or bool(turn_failures or media_error) or any(item.get("error") for item in media)
             )
-            check = recovery_check(turn, visible_tool_names, self)
+            # Dispatch reads the limit again after the first response in case the controls change.
+            default_rounds = 30
+            can_call_tools = _safe_int(self._control.get("max_tool_iterations", default_rounds)) > 0
+            check = recovery_check(turn, visible_tool_names, self) if can_call_tools else []
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
             )
@@ -12549,7 +12552,7 @@ class DameCurieBot(commands.Bot):
                 else max(
                     0,
                     min(
-                        _safe_int(self._control.get("max_tool_iterations", 30) or 0, 0),
+                        _safe_int(self._control.get("max_tool_iterations", default_rounds) or 0, 0),
                         100,
                     ),
                 )
@@ -12586,7 +12589,7 @@ class DameCurieBot(commands.Bot):
             # the same size, so one request can carry about 40 MiB.
             turn_tool_media: list[dict] = []
             turn_tool_keys: set[str] = set()
-            for _iteration in range(max_iters):
+            for iteration in range(max_iters):
                 if time.monotonic() > tool_deadline:
                     if pending_native:
                         loop_end = (
@@ -12726,7 +12729,8 @@ class DameCurieBot(commands.Bot):
                 # whole rounds so an assistant turn is never separated from
                 # the role=tool messages holding its tool_call_ids.
                 # The check belongs only to this request. Leave the tool receipts unchanged.
-                check = recovery_check(turn, visible_tool_names, self)
+                can_call_tools = iteration + 1 < max_iters and time.monotonic() <= tool_deadline
+                check = recovery_check(turn, visible_tool_names, self) if can_call_tools else []
                 conversation_tail = trim_tool_tail(
                     conversation_tail,
                     max_messages=TOOL_TAIL_MAX_MESSAGES - len(check),
