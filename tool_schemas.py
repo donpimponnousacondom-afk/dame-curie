@@ -106,22 +106,15 @@ TOOL_DISCOVERY_GROUPS: dict[str, frozenset[str]] = {
 TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "image_generator": _obj(
         {
-            "prompt": _str(
-                "What to generate, or - with input images - the change to make"
-            ),
+            "prompt": _str("Describe the scene or the changes to make."),
             "image": _str(
-                "Optional image URL, data URI, or local path Dame Curie wrote; for several, pass a "
-                "JSON list or comma-separated refs (max 4). Omit to use message attachments. "
-                "Pass an empty string or empty JSON list to generate from scratch without attachments."
+                "URL, data URI or saved path. Up to four references as a JSON list or comma-separated string. "
+                "An empty string or empty JSON list ignores attachments."
             ),
             "auto_send": {
                 "type": "boolean",
                 "default": False,
-                "description": (
-                    "Default false: generate/edit and save only; present with send_file(path=..., caption=...) "
-                    "or a normal image-preview link. True: upload once immediately; __IMAGE_SENT__ "
-                    "means already sent, do not resend its URL or add commentary."
-                ),
+                "description": "Post immediately after saving.",
             },
         },
         ["prompt"],
@@ -839,7 +832,7 @@ def result_contract(name: str) -> str:
     """The one-line result contract appended to `name`'s description."""
     if returns_result(name):
         return (
-            " [returns saved image by default; auto_send=true + __IMAGE_SENT__ means already delivered, no repeat]"
+            " [returns help or a saved image. auto_send=true with __IMAGE_SENT__ means already delivered]"
             if name == "image_generator" else _CONTRACT_RESULT
         )
     if name in TURN_ENDING_TOOL_NAMES:
@@ -890,34 +883,87 @@ def image_features(config: Any, model: str) -> frozenset[str]:
     return frozenset(names) if isinstance(names, list) else frozenset()
 
 
+def image_model_catalog(config: Any) -> str:
+    """Keep model selection and supported options identical in the catalog and the guide."""
+    models = image_model_choices(config)
+    if not models:
+        return "No image models are configured. Set IMAGE_GEN_MODELS and IMAGE_GEN_MODEL."
+    lines = [
+        f"Use the requested model or choose by task. Pass its full ID. Omit model for {config.IMAGE_GEN_MODEL}."
+        if len(models) > 1 else "The operator selects the image model."
+    ]
+    for model, guidance in models.items():
+        features = image_features(config, model)
+        options = [f"output_format={fmt}" for fmt in sorted(features & {"svg", "gif"})]
+        if "markup" in features:
+            options.append("markup")
+        suffix = f" ({', '.join(options)})" if options else ""
+        lines.append(f"{model}{suffix}: {guidance}")
+    return "\n".join(lines)
+
+
+class ImageGuide(str):
+    """Give the current turn the instructions and keep only a receipt in history."""
+
+    SUMMARY = "Read image help. No image was created or sent."
+
+    @classmethod
+    def for_profile(cls, config: Any) -> ImageGuide:
+        """Explain only the options available to the current image tool."""
+        models = image_model_choices(config)
+        features = {name for model in models for name in image_features(config, model)}
+        lines = [
+            cls.SUMMARY,
+            "If asked to create or edit, call image_generator again with a nonempty prompt. "
+            "Specify subject, composition, style and lighting. Quote exact lettering. "
+            "Describe each reference by number, what to change and what to preserve.",
+            'Omit image to use attached stills. Use image="" to start from scratch. '
+            "Use PNG, JPEG or WebP references. "
+            "For specific inputs, pass a URL, saved path, data URI or a JSON list of up to four references.",
+        ]
+        if "gif" in features:
+            lines.extend((
+                'For animation use output_format="gif" with text or stills. '
+                'Describe the motion and camera. Try "The robot raises one hand, waves and returns to its starting pose. '
+                'Keep the camera and background still. Loop smoothly."',
+                "GIF timing is optional. GPT Image 2.6 defaults to 9 frames at 200 ms each (1.8 s). "
+                "Choose frame_count from 2 to 16 and frame_duration_ms from 20 to 2000. "
+                "The API rounds delays to the nearest 10 ms. "
+                "For a 1.2 s loop use frame_count=12 and frame_duration_ms=100.",
+            ))
+        if "svg" in features:
+            lines.append(
+                'Use output_format="svg" for static editable paths and shapes. '
+                "Specify colors and layout."
+            )
+        if "markup" in features:
+            lines.append("For markup, supply a transparent PNG overlay the same size as the first input image.")
+        lines.extend((
+            "Omit unused options. Leave quality and size to the operator. "
+            "Share the result once via send_file or a preview link, unless auto_send=true already posted it.",
+            image_model_catalog(config),
+        ))
+        return cls("\n".join(lines))
+
+
 def _image_properties(config: Any) -> dict[str, Any]:
     """Advertise the union of enabled arguments. Execution checks the selected model."""
     properties: dict[str, Any] = {}
     models = image_model_choices(config)
     if len(models) > 1:
-        properties["model"] = _str(
-            "Use the requested model when specified. Otherwise choose by task. "
-            f"Pass the exact ID with its prefix. Omit for {config.IMAGE_GEN_MODEL}.",
-            enum=list(models),
-        )
+        properties["model"] = _str("Exact model ID with prefix.", enum=list(models))
     features = {name for model in models for name in image_features(config, model)}
     formats = sorted(features & {"gif", "svg"})
     if formats:
-        instructions = ["Omit for the configured default. Use a format enabled for the selected model."]
+        instructions = ["Omit for default output."]
         if "svg" in formats:
-            instructions.append("Use svg for editable vector artwork. Supply raster references for edits.")
+            instructions.append("svg for editable vectors from text or raster images.")
         if "gif" in formats:
-            instructions.append("For gif, pass an empty image string and describe the motion and loop.")
+            instructions.append("gif from text or stills. Describe motion and loop. See help for timing.")
         properties["output_format"] = _str(" ".join(instructions), enum=formats)
     if "gif" in features:
-        properties["frame_count"] = {
-            "type": "integer",
-            "description": "GIF frames. Only with output_format gif. Omit for the API default.",
-        }
-        properties["frame_duration_ms"] = {
-            "type": "integer",
-            "description": "Delay per GIF frame in ms. Only with output_format gif. Omit for the API default.",
-        }
+        properties["frame_count"] = _int("GIF only. Number of frames.")
+        properties["frame_duration_ms"] = _int("GIF only. Milliseconds per frame.")
     if "markup" in features:
         properties["markup"] = _str(
             "Edit only: a local path or URL of a transparent PNG annotation layer for the first "

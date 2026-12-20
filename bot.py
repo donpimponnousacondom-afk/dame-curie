@@ -442,6 +442,7 @@ from plugin_manager import PluginManager, PluginReloadFailure  # noqa: E402
 from tool_policy import tool_authorized
 from tool_schemas import (  # noqa: E402
     CORE_TOOL_NAMES,
+    ImageGuide,
     RESULT_TOOL_NAMES,
     TOOL_DISCOVERY_GROUPS,
     build_openai_tools,
@@ -13263,6 +13264,7 @@ class DameCurieBot(commands.Bot):
         # Re-strip server-only _-keys AFTER extract so reasoning stays out too.
         params = {k: v for k, v in params.items() if not str(k).startswith("_")}
         result_text = ""
+        is_guide = False
         try:
             plugin_manager = getattr(self, "plugin_manager", None)
             available_plugins = {}
@@ -13337,7 +13339,9 @@ class DameCurieBot(commands.Bot):
                         raw = await tool.execute(message, **params)
                 result_text = str(raw) if raw else "executed successfully"
                 logger.info("Tool %s finished: %d chars", name, len(result_text))
-                if result_text.startswith(("Error", "Error:")):
+                if isinstance(raw, ImageGuide):
+                    is_guide = True
+                elif result_text.startswith(("Error", "Error:")):
                     self._tool_breaker.record_failure(name)
                 else:
                     self._tool_breaker.record_success(name)
@@ -13357,13 +13361,16 @@ class DameCurieBot(commands.Bot):
             params=params,
             result=result_text,
         )
-        return f"Tool {name}: {result_text}"
+        line = f"Tool {name}: {result_text}"
+        return ImageGuide(line) if is_guide else line
 
     async def _remember_tool_call(
         self, message, name: str, params: dict, result: str, *, delivery_ids: list[str] | None = None,
     ) -> None:
         if not self._control.get("store_memory", True):
             return
+        if isinstance(result, ImageGuide):
+            result = ImageGuide.SUMMARY
         channel = getattr(message, "channel", None)
         channel_id = getattr(channel, "id", None)
         if channel_id is None or not hasattr(self, "memory"):

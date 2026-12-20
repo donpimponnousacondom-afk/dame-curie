@@ -40,6 +40,14 @@ Quality and the SVG author stay under operator control. The bot makes no catalog
 
 ## Tool calls
 
+For an ordinary image, call the tool directly. For special options, use `image_generator(prompt="")` to read the current guide.
+Native calls still require `explanation`. Supply no image options with an empty prompt.
+Help reads the active model instructions and features. It fetches no references and makes no image request.
+The current turn gets the guide. Channel history and the action log keep a short receipt.
+An omitted prompt or a prompt of spaces alone gives an error.
+
+An empty `image` has a different purpose. With a real prompt it starts a new image and ignores attachments.
+
 ```text
 image_generator(prompt="…")
 image_generator(prompt="A quick draft of a lighthouse", model="provider/model-b")
@@ -74,7 +82,7 @@ The gateway can remove its own prefix in the response. A missing field gives no 
 
 Follow the [OpenAI image prompting guide](https://developers.openai.com/api/docs/guides/image-prompting).
 Honor a requested model first. Otherwise, use Sunburst for fine detail, demanding layouts and precise reference edits.
-Use Flare for quick drafts, simple changes and rapid variations. Both can generate SVG artwork.
+Use Flare for quick drafts, simple changes and rapid variations. Both can generate SVG artwork and animated GIFs.
 Model choice and rendering quality are separate decisions.
 
 This example uses a gateway with the `openAI/` prefix and a project that requires an SVG author.
@@ -83,7 +91,7 @@ This example uses a gateway with the `openAI/` prefix and a project that require
 IMAGE_GEN_MODELS='{"openAI/gpt-image-2.6-sunburst":"Use for fine detail, demanding layouts, typography and precise edits.","openAI/gpt-image-2.6-flare":"Use for quick drafts, simple changes and rapid variations when speed matters."}'
 IMAGE_GEN_MODEL=openAI/gpt-image-2.6-sunburst
 IMAGE_GEN_ALLOW_MODEL_SELECTION=true
-IMAGE_GEN_FEATURES='{"openAI/gpt-image-2.6-sunburst":["svg"],"openAI/gpt-image-2.6-flare":["svg"]}'
+IMAGE_GEN_FEATURES='{"openAI/gpt-image-2.6-sunburst":["svg","gif"],"openAI/gpt-image-2.6-flare":["svg","gif"]}'
 IMAGE_GEN_SVG_MODEL=gpt-5.5
 IMAGE_GEN_QUALITY=high
 ```
@@ -104,6 +112,24 @@ Do not also set `svg` in `IMAGE_GEN_EXTRA_BODY`. That object applies to every re
 Leave `n` unset for the API default of one image, or set it to 1.
 The API bills the reference image and the author tokens separately.
 
+### Choose GIF output
+
+The project needs GIF preview access for the selected model.
+Use `output_format="gif"`. Describe the starting pose, motion, camera and return to the start.
+Use a PNG, JPEG or WebP reference to animate a still. Omit `image` to use the message attachments.
+Use `image=""` to start a new animation when attachments are present.
+
+```text
+image_generator(prompt="A buoy rises with a wave and returns to its starting height. Fixed camera. Seamless loop.", image="", output_format="gif")
+image_generator(prompt="The robot waves and returns to its starting pose. Keep its colors and background still.", output_format="gif", frame_count=12, frame_duration_ms=100)
+```
+
+In the second example, attach the robot image to the message. Twelve frames at 100 ms give a 1.2 second loop.
+Omit both timing fields for the API defaults. The bot sends only the values requested.
+The [OpenAI guide](https://developers.openai.com/api/docs/guides/image-generation) specifies 2 to 16 frames and 20 to 2000 ms per frame.
+The API rounds delays to 10 ms. The default is 9 frames at 200 ms each.
+The total pixel limit can restrict frame count at large sizes.
+
 ### Feature controls
 
 GIF and SVG use the same publication policy as PNG and JPEG.
@@ -119,7 +145,7 @@ IMAGE_GEN_FEATURES='{"provider/gpt-image-2.6-sunburst":["gif","svg","markup"]}'
 
 | Feature | Tool arguments | Request |
 |---|---|---|
-| `gif` | `output_format="gif"`, `frame_count`, `frame_duration_ms` | `POST /images/generations` |
+| `gif` | `output_format="gif"`, optional `frame_count` and `frame_duration_ms` | `POST /images/generations` or `POST /images/edits` |
 | `svg` | `output_format="svg"` | `POST /images/generations` or `POST /images/edits` |
 | `markup` | `markup` (path, URL or data URI of a PNG) with an input image | `POST /images/edits`, field `markup: {"image_url": <data URI>}` |
 
@@ -138,7 +164,5 @@ Checked on 20 December 2026 against the [generation reference](https://developer
   Use PNG, JPEG or WebP references. Omit streaming, partial images, `output_compression` and `prompt_rewriter` for SVG.
 - The [Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst) and [Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare) cards list the same token rates.
   Per million tokens, text input costs $5, image input costs $8 and image output costs $30.
-- GIF requires preview access. The reference lists 2 to 16 frames, with defaults of 9 frames and 200 ms per frame.
-  Use `image=""` to generate a new animation if the message has attachments.
 - Markup uses a transparent PNG with the same dimensions as the first input image.
   Do not combine markup with `mask` or `prompt_rewriter`.
