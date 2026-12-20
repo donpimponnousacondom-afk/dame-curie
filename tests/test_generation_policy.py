@@ -167,6 +167,7 @@ def test_summary_payload_at_the_http_boundary(
     provider._session = session
     bot = shared_bot
     bot.ai_provider = provider
+    bot.config = bot_mod.Config()
     bot.config.DATA_DIR = str(tmp_path)
     bot.config.MEMORY_MESSAGE_LIMIT = 100
     bot.config.REM_EVENT_BUFFER_MAX = 10

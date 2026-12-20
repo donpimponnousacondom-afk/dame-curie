@@ -23,7 +23,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import sqlite3
 import time
 import uuid
@@ -33,14 +32,16 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from sys import getsizeof
+from typing import Concatenate
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 import numpy as np
 
+from config import Config
 from context_budget import SHARED_NOTE_CACHE_CHARS, SHARED_NOTE_CACHE_ROWS, rank_shared_facts
 from context_tokens import token_count
 from note_recall import MAX_SUBJECT_NOTES, NoteQuery, SharedScope, note_order, note_time, rank_room_posts, rank_subject_notes
@@ -53,11 +54,9 @@ from conversation_memory import (
 
 logger = logging.getLogger(__name__)
 
-# The query vector for one turn: (query text, vector). The bot sets it for a
-# warm turn; _embed_for_query returns the vector for that exact text, so all
-# memory searches of the turn run at once. A contextvar keeps it inside the
-# task of that turn.
-QUERY_VECTOR_OVERRIDE: ContextVar[tuple[str, np.ndarray] | None] = ContextVar(
+# A warm turn shares its vector across searches for the same text.
+# A child task can inherit this value, so the vector must also match the active backend.
+QUERY_VECTOR_OVERRIDE: ContextVar[tuple[str, np.ndarray, str] | None] = ContextVar(
     "dame_curie_query_vector_override", default=None
 )
 
@@ -103,27 +102,6 @@ def _report_search_error(line: str) -> None:
 
 # ─── constants ────────────────────────────────────────────────────────
 
-# Embedding backend. The default is a local Ollama serving
-# qwen3-embedding:0.6b - it wins on context length (32k tokens ≈ 128k
-# chars, vs bge-m3's 8k), which suits whole conversations rather than
-# single sentences, and it is free. `ollama pull qwen3-embedding:0.6b`.
-#
-# Nothing here is hardcoded any more: point DAME_CURIE_EMBED_BASE_URL at any
-# OpenAI-compatible /v1/embeddings service (OpenAI, OpenRouter, LM Studio,
-# vLLM, Infinity) and set DAME_CURIE_EMBED_MODEL / DAME_CURIE_EMBED_DIM to match.
-# Both the Ollama and the OpenAI response shapes are parsed below, so the
-# only thing you change is the URL.
-from config import Config as _Cfg
-
-EMBED_MODEL = _Cfg.EMBED_MODEL
-EMBED_DIM = _Cfg.EMBED_DIM
-# Sent as the "dimensions" request field only when bot.env sets it.
-EMBED_REQUEST_DIMENSIONS = _Cfg.EMBED_REQUEST_DIMENSIONS
-EMBED_API_KEY = _Cfg.EMBED_API_KEY
-EMBED_BASE_URL = _Cfg.EMBED_BASE_URL
-EMBEDDINGS_ENABLED = _Cfg.ENABLE_RAG
-
-
 def _embed_endpoint(base_url: str) -> str:
     """Turn a base URL into the actual embeddings endpoint.
 
@@ -137,13 +115,6 @@ def _embed_endpoint(base_url: str) -> str:
     if not path.endswith(("/api/embed", "/embeddings")):
         path += "/embeddings" if path.endswith("/v1") or "/v1/" in path else "/api/embed"
     return urlunsplit(parts._replace(path=path))
-
-
-EMBED_URL = _embed_endpoint(EMBED_BASE_URL)
-# Ollama needs no auth; hosted endpoints do. Empty key = no header.
-EMBED_HEADERS = {"Authorization": f"Bearer {EMBED_API_KEY}"} if EMBED_API_KEY else {}
-# Kept as an alias: older code (and a few tests) referenced this name.
-OLLAMA_EMBED_URL = EMBED_URL
 
 
 def _extract_embeddings(data: dict) -> list[list[float]]:
@@ -175,43 +146,6 @@ def _extract_embeddings(data: dict) -> list[list[float]]:
     return []
 
 
-def _float_env(name: str, default: float, minimum: float, maximum: float) -> float:
-    try:
-        value = float(os.getenv(name, str(default)))
-    except (TypeError, ValueError):
-        value = default
-    return max(minimum, min(maximum, value))
-
-
-# The local qwen3 embedder is CPU-bound. RAG is optional context, so a query
-# must never wait for the full background-embedding timeout before the actual
-# LLM reply can start. A short cooldown also prevents the three searches in a
-# single prompt from retrying the same unavailable/slow endpoint.
-RAG_QUERY_TIMEOUT_SECONDS = _float_env(
-    "DAME_CURIE_RAG_QUERY_TIMEOUT_SECONDS", 30.0, 0.25, 180.0
-)
-RAG_QUERY_FAILURE_COOLDOWN_SECONDS = _float_env(
-    "DAME_CURIE_RAG_QUERY_FAILURE_COOLDOWN_SECONDS", 15.0, 1.0, 120.0
-)
-# How long to stop calling the embedder after a connection-level failure.
-# Short enough that a restarted Ollama is picked up within a message or two,
-# long enough that a dead one doesn't cost a connect attempt per message.
-EMBED_ENDPOINT_COOLDOWN_SECONDS = _float_env(
-    "DAME_CURIE_EMBED_ENDPOINT_COOLDOWN_SECONDS", 30.0, 5.0, 600.0
-)
-EMBED_HTTP_TIMEOUT_SECONDS = _float_env(
-    "DAME_CURIE_EMBED_HTTP_TIMEOUT_SECONDS", 30.0, 2.0, 180.0
-)
-MAX_BACKGROUND_EMBED_TASKS = int(
-    max(
-        1,
-        min(
-            64,
-            _float_env("DAME_CURIE_MAX_BACKGROUND_EMBED_TASKS", 8.0, 1.0, 64.0),
-        ),
-    )
-)
-
 # Long-content embedding. Past EMBED_MAX_CHARS we split into sentence-boundary
 # chunks, embed each, and mean-pool. Module-level (not local to _embed) so the
 # batch migration path in _embed_pending_all agrees with the single path -
@@ -230,9 +164,9 @@ def embedding_backend_id(
 ) -> str:
     """Fingerprint the vector space and input derivation, never the API key."""
     specification = [
-        _embed_endpoint(EMBED_URL if endpoint is None else endpoint),
-        EMBED_MODEL if model is None else model,
-        EMBED_DIM if dimension is None else dimension,
+        _embed_endpoint(Config.EMBED_BASE_URL if endpoint is None else endpoint),
+        Config.EMBED_MODEL if model is None else model,
+        Config.EMBED_DIM if dimension is None else dimension,
         "normalized-mean-pool-v2",
         EMBED_MAX_CHARS,
         EMBED_CHUNK_OVERLAP,
@@ -301,11 +235,11 @@ def embedding_eligible(kind: str, source: str, content: str, author_id: str = ""
 
 
 def embedding_status(
-    db: sqlite3.Connection, backend: str | None = None, dimension: int | None = None
+    db: sqlite3.Connection, backend: str | None = None, dimension: int | None = None, *, enabled: bool | None = None,
 ) -> dict:
     """Read counts only, including legacy schemas; never migrate or contact a service."""
     backend = embedding_backend_id() if backend is None else backend
-    dimension = EMBED_DIM if dimension is None else dimension
+    dimension = Config.EMBED_DIM if dimension is None else dimension
     columns = {row[1] for row in db.execute("PRAGMA table_info(vectors)")}
     if not {"kind", "content", "embedding"} <= columns:
         raise ValueError("database has no RAG vectors table")
@@ -313,20 +247,20 @@ def embedding_status(
     source = "source" if "source" in columns else "'user'"
     author = "author_id" if "author_id" in columns else "''"
     eligible = f"embedding_eligible(kind, {source}, content, {author})"
-    db.create_function("embedding_valid", 1, lambda blob: embedding_blob_valid(blob, dimension))
+    db.create_function("status_embedding_valid", 1, lambda blob: embedding_blob_valid(blob, dimension))
     db.create_function("embedding_eligible", 4, embedding_eligible)
     counts = db.execute(
         f"SELECT COUNT(*), COALESCE(SUM(embedding IS NULL), 0), "
         f"COALESCE(SUM(embedding IS NOT NULL AND COALESCE({tag}, '') != ?), 0), "
-        f"COALESCE(SUM(embedding IS NOT NULL AND {tag} = ? AND NOT embedding_valid(embedding)), 0), "
+        f"COALESCE(SUM(embedding IS NOT NULL AND {tag} = ? AND NOT status_embedding_valid(embedding)), 0), "
         f"COALESCE(SUM(NOT {eligible}), 0), "
         f"COALESCE(SUM({eligible} AND (embedding IS NULL OR COALESCE({tag}, '') != ? "
-        f"OR NOT embedding_valid(embedding))), 0) FROM vectors",
+        f"OR NOT status_embedding_valid(embedding))), 0) FROM vectors",
         (backend, backend, backend),
     ).fetchone()
     total, unembedded, stale, invalid, excluded, eligible_pending = counts
     return {
-        "enabled": EMBEDDINGS_ENABLED,
+        "enabled": Config.ENABLE_RAG if enabled is None else enabled,
         "backend": backend,
         "dimension": dimension,
         "total": total,
@@ -360,14 +294,6 @@ MAX_ENTITY_FACTS_PER_USER = 200
 MAX_ENTITY_ALIASES = 8
 # Guilds recorded per person. Only used to describe where we know them from.
 MAX_ENTITY_GUILDS = 32
-
-# Cosine similarity threshold for RAG retrieval. Below this, results are
-# considered noise and filtered out. bot.env sets it per embedding model
-# (DAME_CURIE_RAG_FACT_MIN_SIMILARITY).
-SIM_THRESHOLD = _Cfg.RAG_FACT_MIN_SIMILARITY
-# A recall candidate with at least this cosine to a kind='negative' row is
-# left out (DAME_CURIE_RAG_NEGATIVE_SIMILARITY).
-NEGATIVE_SIMILARITY = _Cfg.RAG_NEGATIVE_SIMILARITY
 
 # ─── web result store (added 2026-08-09) ────────────────────────────────
 # When web_search runs, top results are persisted as kind='web_result' so
@@ -531,6 +457,12 @@ class _RecallRows:
                 self.size -= previous.cost
                 self.invalidations += 1
 
+    def invalidate_vectors(self) -> None:
+        """Invalidate the vector rows together with their sizes and leave shared text available."""
+        self.invalidations += len(self.rows)
+        self.rows.clear()
+        self.size = 0
+
     def _remember(self, row: sqlite3.Row) -> _RecallRow:
         """Account for text and blobs. Cap entry count separately for the mapping overhead."""
         item = _RecallRow(row)
@@ -567,9 +499,7 @@ class _RecallRows:
             count = db.execute("SELECT COUNT(*) FROM vectors WHERE " + where, params).fetchone()[0]
             version = db.execute("PRAGMA data_version").fetchone()[0]
             if version != self.version:
-                self.invalidations += len(self.rows)
-                self.rows.clear()
-                self.size = 0
+                self.invalidate_vectors()
                 self.version = version
             # Keep large scans from evicting each other. Include measured text costs once the cache is warm.
             row_bytes = max(4 * dimension, self.size // max(1, len(self.rows)))
@@ -1023,6 +953,22 @@ _CHANNEL_FLAGS = (
 # ─── RAGMemoryManager ────────────────────────────────────────────────
 
 
+def _embedding_operation[**P, R](
+    operation: Callable[Concatenate[RAGMemoryManager, P], Awaitable[R]],
+) -> Callable[Concatenate[RAGMemoryManager, P], Awaitable[R]]:
+    """Keep the same vector space across lane waits, HTTP calls and deferred SQLite writes."""
+    @wraps(operation)
+    async def tracked(memory: RAGMemoryManager, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Release the idle gate on cancellation and on errors as well as success."""
+        memory._embedding_operations += 1
+        try:
+            return await operation(memory, *args, **kwargs)
+        finally:
+            memory._embedding_operations -= 1
+
+    return tracked
+
+
 class RAGMemoryManager:
     """Vector-backed memory manager. Drop-in replacement for MemoryManager.
 
@@ -1054,20 +1000,15 @@ class RAGMemoryManager:
     """
 
     def __init__(
-        self, data_dir: str, max_messages: int = 10000, *, db_path: Path | None = None
+        self, data_dir: str, max_messages: int = 10000, *, db_path: Path | None = None,
+        config: Config | None = None,
     ):
         self.data_dir = Path(data_dir)
         self.max_messages = min(max_messages, 10000)
         self.db_path = self.data_dir / "dame-curie-rag.db" if db_path is None else Path(db_path)
         self._maintenance_only = db_path is not None
-        self.embed_url = EMBED_URL
-        self.embed_model = EMBED_MODEL
-        self.embed_dim = EMBED_DIM
-        self.embed_request_dimensions = EMBED_REQUEST_DIMENSIONS
-        self.embed_headers = dict(EMBED_HEADERS)
-        self.embedding_backend = embedding_backend_id(
-            self.embed_url, self.embed_model, self.embed_dim
-        )
+        self._embedding_operations = 0
+        self._set_embedding_profile(config if config is not None else Config())
         self._backfill_lock = asyncio.Lock()
         self._summary_lock = asyncio.Lock()
         self._summary_self_id = ""
@@ -1111,7 +1052,7 @@ class RAGMemoryManager:
         # Endpoint-level breaker. When Ollama is down entirely, every stored
         # message used to open a fresh TCP connection, fail, and log a
         # WARNING - two per message, forever. Now the first failure opens the
-        # circuit for EMBED_ENDPOINT_COOLDOWN_SECONDS and every embed in that
+        # circuit for the configured interval and every embed in that
         # window returns None immediately, with one summary line at the end
         # instead of a flood.
         self._embed_endpoint_down_until = 0.0
@@ -1123,6 +1064,39 @@ class RAGMemoryManager:
         self._init_db()
         self._recall_rows = _RecallRows(self._db)
 
+    def _set_embedding_profile(self, config: Config) -> None:
+        """Derive the same URL, authorization and vector identity at boot and at idle."""
+        url = _embed_endpoint(config.EMBED_BASE_URL)
+        backend = embedding_backend_id(url, config.EMBED_MODEL, config.EMBED_DIM)
+        self._embedding_config = config
+        self.embed_url = url
+        self.embed_model = config.EMBED_MODEL
+        self.embed_dim = config.EMBED_DIM
+        self.embed_request_dimensions = config.EMBED_REQUEST_DIMENSIONS
+        self.embed_headers = {"Authorization": f"Bearer {config.EMBED_API_KEY}"} if config.EMBED_API_KEY else {}
+        self.embedding_backend = backend
+
+    def embeddings_busy(self) -> bool:
+        """Include writes admitted before the event loop starts their coroutine."""
+        return bool(self._embedding_operations or any(not task.done() for task in self._embed_tasks))
+
+    def reload_embeddings(self, config: Config) -> bool:
+        """Keep durable rows. Drop transient vectors only when their space or availability changes."""
+        previous = self._embedding_config
+        backend = self.embedding_backend
+        self._set_embedding_profile(config)
+        changed = backend != self.embedding_backend or previous.ENABLE_RAG != config.ENABLE_RAG
+        if changed:
+            self._embed_cache.clear()
+            self._recall_rows.invalidate_vectors()
+        if changed or previous.EMBED_API_KEY != config.EMBED_API_KEY or (
+            previous.EMBED_REQUEST_DIMENSIONS != config.EMBED_REQUEST_DIMENSIONS
+        ):
+            self._embed_endpoint_down_until = self._query_embed_disabled_until = 0.0
+            self._embed_pause_reason = self._query_embed_pause_cause = ""
+            self._refusal_streak = self._embed_suppressed_failures = 0
+        return changed
+
     def pop_deferred_embeds(self) -> int:
         """Return the count of embeds deferred since the last call, and reset it."""
         count, self._deferred_embeds = self._deferred_embeds, 0
@@ -1133,11 +1107,11 @@ class RAGMemoryManager:
 
     def _spawn(self, coro) -> asyncio.Task | None:
         """Create a bounded, tracked background task for embed work."""
-        if not EMBEDDINGS_ENABLED or self._embed_endpoint_paused():
+        if not self.embeddings_enabled() or self._embed_endpoint_paused():
             with contextlib.suppress(Exception):
                 coro.close()
             return None
-        if len(self._embed_tasks) >= MAX_BACKGROUND_EMBED_TASKS:
+        if len(self._embed_tasks) >= self._embedding_config.MAX_BACKGROUND_EMBED_TASKS:
             # The row remains embedding=NULL. The bot's 10-minute catch-up
             # pass (backfill_embeddings) embeds it later. Deferring here is
             # safer than allowing a message burst to build an unbounded queue.
@@ -1148,7 +1122,7 @@ class RAGMemoryManager:
                 # One line per burst; the catch-up line states the count.
                 logger.info(
                     "Background embed deferred to the catch-up pass: %s tasks already queued",
-                    MAX_BACKGROUND_EMBED_TASKS,
+                    self._embedding_config.MAX_BACKGROUND_EMBED_TASKS,
                 )
             return None
         task = asyncio.ensure_future(coro)
@@ -1538,7 +1512,7 @@ class RAGMemoryManager:
 
     def embedding_status(self) -> dict:
         """Counts for the configured vector space, not every non-NULL blob."""
-        return embedding_status(self._db, self.embedding_backend, self.embed_dim)
+        return embedding_status(self._db, self.embedding_backend, self.embed_dim, enabled=self.embeddings_enabled())
 
     def _count_all(self) -> int:
         try:
@@ -1651,6 +1625,7 @@ class RAGMemoryManager:
 
     # ─── embedding ──────────────────────────────────────────────────
 
+    @_embedding_operation
     async def _embed(self, text: str, *, query: bool = False) -> np.ndarray | None:
         """Generate embedding via ollama, cached on disk to SQLite.
 
@@ -1664,7 +1639,7 @@ class RAGMemoryManager:
         query=True uses the query lane (prompt queries through
         _embed_for_query). Background writes use the default lane.
         """
-        if not EMBEDDINGS_ENABLED:
+        if not self.embeddings_enabled():
             # ENABLE_RAG=false: no embedding calls at all. Retrieval falls
             # back to plain recent-history context and the bot keeps working.
             _note_embed_failure("embeddings are off (ENABLE_RAG)")
@@ -1712,7 +1687,7 @@ class RAGMemoryManager:
             try:
                 async with lane:
                     lane_wait = time.monotonic() - queued_at
-                    if not EMBEDDINGS_ENABLED:
+                    if not self.embeddings_enabled():
                         _note_embed_failure("embeddings are off (ENABLE_RAG)")
                         return None
                     if queued_write:
@@ -1739,7 +1714,7 @@ class RAGMemoryManager:
                         return None
                     async with aiohttp.ClientSession() as session:
                         for piece, chunk_text in enumerate(chunks_to_embed, 1):
-                            if not EMBEDDINGS_ENABLED:
+                            if not self.embeddings_enabled():
                                 _note_embed_failure("embeddings are off (ENABLE_RAG)")
                                 return None
                             payload = {"model": self.embed_model, "input": chunk_text}
@@ -1749,7 +1724,7 @@ class RAGMemoryManager:
                                 self.embed_url,
                                 json=payload,
                                 headers=self.embed_headers,
-                                timeout=aiohttp.ClientTimeout(total=EMBED_HTTP_TIMEOUT_SECONDS),
+                                timeout=aiohttp.ClientTimeout(total=self._embedding_config.EMBED_HTTP_TIMEOUT_SECONDS),
                                 allow_redirects=False,
                             ) as resp:
                                 if resp.status in INPUT_REJECTION_STATUSES:
@@ -1867,13 +1842,13 @@ class RAGMemoryManager:
         _note_embed_failure(f"embedding failed ({self._embed_pause_reason})")
         first = time.monotonic() >= self._embed_endpoint_down_until
         self._embed_endpoint_down_until = (
-            time.monotonic() + EMBED_ENDPOINT_COOLDOWN_SECONDS
+            time.monotonic() + self._embedding_config.EMBED_ENDPOINT_COOLDOWN_SECONDS
         )
         if first:
             logger.warning(
                 "Embedding failed (%s); pausing embeds for %.0fs",
                 str(reason)[:200],
-                EMBED_ENDPOINT_COOLDOWN_SECONDS,
+                self._embedding_config.EMBED_ENDPOINT_COOLDOWN_SECONDS,
             )
 
     def _embed_endpoint_recovered(self) -> None:
@@ -1891,7 +1866,7 @@ class RAGMemoryManager:
     def query_embedding_gap(self) -> str:
         """Why _embed_for_query returns no vector now, in one phrase."""
         now = time.monotonic()
-        if not EMBEDDINGS_ENABLED:
+        if not self.embeddings_enabled():
             return "embeddings are off (ENABLE_RAG)"
         if now < self._embed_endpoint_down_until:
             return self._embed_pause_phrase()
@@ -1905,11 +1880,11 @@ class RAGMemoryManager:
 
     def embeddings_enabled(self) -> bool:
         """False when ENABLE_RAG turns embeddings off on purpose."""
-        return EMBEDDINGS_ENABLED
+        return self._embedding_config.ENABLE_RAG
 
     def cached_embedding(self, text: str) -> np.ndarray | None:
         """The cached vector of ``text``, or None. It sends no embedder request."""
-        if not EMBEDDINGS_ENABLED:
+        if not self.embeddings_enabled():
             return None
         projected = _embedding_projection(text)
         if not projected:
@@ -1933,6 +1908,7 @@ class RAGMemoryManager:
             return _blob_to_embedding(row["embedding"])
         return None
 
+    @_embedding_operation
     async def _embed_for_query(self, query: str) -> np.ndarray | None:
         """Best-effort query embedding with a strict interactive deadline.
 
@@ -1942,10 +1918,10 @@ class RAGMemoryManager:
         Once a request times out/fails, briefly open-circuit query embedding
         so the other RAG searches in the same turn return immediately too.
         """
-        if not EMBEDDINGS_ENABLED or not str(query or "").strip():
+        if not self.embeddings_enabled() or not str(query or "").strip():
             return None
         override = QUERY_VECTOR_OVERRIDE.get()
-        if override is not None and override[0] == query:
+        if override is not None and override[0] == query and override[2] == self.embedding_backend:
             return override[1]
         # A cached vector needs no embedder, so the pause below does not
         # apply to it.
@@ -1954,7 +1930,7 @@ class RAGMemoryManager:
         except sqlite3.Error as exc:
             cause = f"query embedding cache failed ({describe_failure(exc)})"
             self._query_embed_pause_cause = cause
-            self._query_embed_disabled_until = time.monotonic() + RAG_QUERY_FAILURE_COOLDOWN_SECONDS
+            self._query_embed_disabled_until = time.monotonic() + self._embedding_config.RAG_QUERY_FAILURE_COOLDOWN_SECONDS
             _report_search_error(cause)
             return None
         if cached is not None:
@@ -1967,20 +1943,20 @@ class RAGMemoryManager:
         try:
             vec = await asyncio.wait_for(
                 self._embed(query, query=True),
-                timeout=RAG_QUERY_TIMEOUT_SECONDS,
+                timeout=self._embedding_config.RAG_QUERY_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             self._query_embed_pause_cause = (
-                f"a query embedding timed out after {RAG_QUERY_TIMEOUT_SECONDS:.2f}s"
+                f"a query embedding timed out after {self._embedding_config.RAG_QUERY_TIMEOUT_SECONDS:.2f}s"
             )
             self._query_embed_disabled_until = (
-                time.monotonic() + RAG_QUERY_FAILURE_COOLDOWN_SECONDS
+                time.monotonic() + self._embedding_config.RAG_QUERY_FAILURE_COOLDOWN_SECONDS
             )
             logger.warning(
                 "RAG query embedding timed out after %.2fs; "
                 "skipping semantic memory for %.0fs",
-                RAG_QUERY_TIMEOUT_SECONDS,
-                RAG_QUERY_FAILURE_COOLDOWN_SECONDS,
+                self._embedding_config.RAG_QUERY_TIMEOUT_SECONDS,
+                self._embedding_config.RAG_QUERY_FAILURE_COOLDOWN_SECONDS,
             )
             return None
         finally:
@@ -1990,7 +1966,7 @@ class RAGMemoryManager:
                 failures[-1] if failures else "a query embedding returned no vector"
             )
             self._query_embed_disabled_until = (
-                time.monotonic() + RAG_QUERY_FAILURE_COOLDOWN_SECONDS
+                time.monotonic() + self._embedding_config.RAG_QUERY_FAILURE_COOLDOWN_SECONDS
             )
             return None
         self._query_embed_disabled_until = 0.0
@@ -2018,7 +1994,7 @@ class RAGMemoryManager:
 
     async def _embed_and_store(self, row_id: str, text: str) -> bool:
         """Embed a stored text snapshot; an edit/delete during HTTP must win."""
-        if not EMBEDDINGS_ENABLED:
+        if not self.embeddings_enabled():
             _note_embed_failure("embeddings are off (ENABLE_RAG)")
             return False
         row = self._db.execute(
@@ -2064,6 +2040,7 @@ class RAGMemoryManager:
         """Legacy startup hook: bounded, resumable and subject to ENABLE_RAG."""
         return await self.backfill_embeddings(batch_size=batch_size)
 
+    @_embedding_operation
     async def backfill_embeddings(
         self, *, limit: int = 100, batch_size: int = 4,
         max_seconds: float = 60.0, kind: str = "",
@@ -2077,7 +2054,7 @@ class RAGMemoryManager:
             "attempted": 0, "embedded": 0, "failed": 0, "failures": [], "skipped": 0,
             "cursor": 0, "scan_complete": False, "stopped": "disabled",
         }
-        if EMBEDDINGS_ENABLED:
+        if self.embeddings_enabled():
             try:
                 deadline = time.monotonic() + max_seconds
                 async with asyncio.timeout(max_seconds), self._backfill_lock:
@@ -2107,8 +2084,8 @@ class RAGMemoryManager:
             if time.monotonic() >= deadline:
                 report["stopped"] = "deadline"
                 break
-            if not EMBEDDINGS_ENABLED or self._embed_endpoint_paused():
-                report["stopped"] = "endpoint_paused" if EMBEDDINGS_ENABLED else "disabled"
+            if not self.embeddings_enabled() or self._embed_endpoint_paused():
+                report["stopped"] = "endpoint_paused" if self.embeddings_enabled() else "disabled"
                 break
             rows = self._db.execute(
                 "SELECT rowid AS position, * FROM vectors "
@@ -2130,7 +2107,7 @@ class RAGMemoryManager:
                 if time.monotonic() >= deadline:
                     report["stopped"] = "deadline"
                     return
-                if self._embed_endpoint_paused() or not EMBEDDINGS_ENABLED:
+                if self._embed_endpoint_paused() or not self.embeddings_enabled():
                     break
                 content = row["content"]
                 if not embedding_eligible(
@@ -3912,6 +3889,7 @@ class RAGMemoryManager:
             logger.debug(f"_prune_web_results_locked failed: {e}")
             return 0
 
+    @_embedding_operation
     async def store_web_results(
         self,
         query: str,
@@ -4059,7 +4037,7 @@ class RAGMemoryManager:
         *,
         guild_id: str = "",
         top_k: int = 5,
-        min_similarity: float = SIM_THRESHOLD,
+        min_similarity: float | None = None,
         max_age_days: int | None = None,
     ) -> list[dict]:
         """Retrieve previously stored web_result rows for a query.
@@ -4084,7 +4062,7 @@ class RAGMemoryManager:
             guild_id=guild_id,
             source="web",
             top_k=top_k,
-            min_similarity=min_similarity,
+            min_similarity=self._embedding_config.RAG_WEB_MIN_SIMILARITY if min_similarity is None else min_similarity,
             apply_recency=False,  # web results don't decay - TTL handles it
             over_fetch=1,
         )
@@ -4135,7 +4113,7 @@ class RAGMemoryManager:
                     "Its current embedding is missing or invalid."
                 )
             vector = validate_embedding(_blob_to_embedding(blob), self.embed_dim)
-            if float(np.max(stack @ vector)) < NEGATIVE_SIMILARITY:
+            if float(np.max(stack @ vector)) < self._embedding_config.RAG_NEGATIVE_SIMILARITY:
                 accepted.append(candidate)
         return accepted
 
@@ -4174,7 +4152,7 @@ class RAGMemoryManager:
         source: str | list[str] | None = None,
         author_id: str = "",
         top_k: int = 10,
-        min_similarity: float = SIM_THRESHOLD,
+        min_similarity: float | None = None,
         apply_recency: bool = True,
         recency_tau_days: float | None = None,  # override global RECENCY_TAU_SECONDS
         exclude_negatives: bool = True,
@@ -4221,6 +4199,8 @@ class RAGMemoryManager:
         """
         if exact_guild and not (guild_id and channel_id):
             raise ValueError("rag_search(exact_guild=True) needs a guild_id and a channel_id")
+        if min_similarity is None:
+            min_similarity = self._embedding_config.RAG_FACT_MIN_SIMILARITY
         query_vec = await self._embed_for_query(query)
         if query_vec is None:
             return []

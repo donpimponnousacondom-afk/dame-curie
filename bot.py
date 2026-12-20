@@ -24,6 +24,7 @@ import traceback
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -221,6 +222,9 @@ def _patch_voice_recv_decoder():
 
 _patch_voice_recv_decoder()
 
+# bot_tools preloads the file for owner IDs. Deleted provider keys must use the environment from before that read.
+INHERITED_ENVIRONMENT = dict(os.environ)
+
 from autonomy import AutonomyEngine, _reply_relation_bit  # noqa: E402
 import watch_policy  # noqa: E402
 import channel_watch  # noqa: E402
@@ -323,11 +327,10 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     close_shared_session,
 )
 from captcha_solver import CaptchaSolveError, build_solver  # noqa: E402
-from config import CHROME_PLATFORMS, ENV_FILE, INHERITED_ENVIRONMENT, Config, chrome_tls_target  # noqa: E402
+from config import AI_SETTINGS, CHROME_PLATFORMS, ENV_FILE, Config, chrome_tls_target  # noqa: E402 - capture the environment first
 from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
-from provider_settings import PROVIDER_FIELDS
 from conversation_memory import (
     BATCH_POSTS, MAX_RECAP_TOKENS, SUMMARY_IDLE_SECONDS, SUMMARY_POLL_SECONDS, SUMMARY_SCAN_RETRY_SECONDS,
     SummaryError, summary_prompt,
@@ -697,14 +700,15 @@ TOOL_LINE_RE = re.compile(r"(?im)^\s*(?:TOOL|CALL)\s+([A-Za-z_]\w*)\s*[:\-]?\s*"
 TEXT_ATTACHMENT_MAX_BYTES = 512 * 1024
 
 
-async def _synthesize_local_tts_wav(text: str, output_path: str) -> str | None:
+async def _synthesize_local_tts_wav(text: str, output_path: str, config: Config) -> str | None:
+    """Use the local settings selected for this voice request."""
     espeak = shutil.which("espeak-ng") or shutil.which("espeak")
     if not espeak:
         return None
     raw_path = output_path + ".local.wav"
-    voice = Config.TTS_LOCAL_VOICE
-    speed = Config.TTS_LOCAL_SPEED
-    pitch = Config.TTS_LOCAL_PITCH
+    voice = config.TTS_LOCAL_VOICE
+    speed = config.TTS_LOCAL_SPEED
+    pitch = config.TTS_LOCAL_PITCH
     options = []
     for flag, value in (("-v", voice), ("-s", speed), ("-p", pitch)):
         if value is not None:
@@ -770,10 +774,11 @@ async def _synthesize_local_tts_wav(text: str, output_path: str) -> str | None:
     return output_path
 
 
-async def _synthesize_tts_wav(text: str, output_path: str) -> str:
-    engine = Config.TTS_ENGINE
+async def _synthesize_tts_wav(text: str, output_path: str, config: Config) -> str:
+    """Keep the speech engine and voice together through playback preparation."""
+    engine = config.TTS_ENGINE
     if engine == "local":
-        local = await _synthesize_local_tts_wav(text, output_path)
+        local = await _synthesize_local_tts_wav(text, output_path, config)
         if not local:
             raise RuntimeError("Configured local TTS failed")
         return local
@@ -783,14 +788,14 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
         import riva.client
         from riva.client.proto import riva_audio_pb2
 
-        if not all((Config.NVIDIA_API_KEY, Config.TTS_RIVA_FUNCTION_ID, Config.TTS_RIVA_VOICE, Config.TTS_RIVA_LANGUAGE)):
+        if not all((config.NVIDIA_API_KEY, config.TTS_RIVA_FUNCTION_ID, config.TTS_RIVA_VOICE, config.TTS_RIVA_LANGUAGE)):
             raise ValueError("Riva TTS requires NVIDIA_API_KEY, TTS_RIVA_FUNCTION_ID, TTS_RIVA_VOICE and TTS_RIVA_LANGUAGE")
         auth = riva.client.Auth(
             uri="grpc.nvcf.nvidia.com:443",
             use_ssl=True,
             metadata_args=[
-                ["function-id", Config.TTS_RIVA_FUNCTION_ID],
-                ["authorization", f"Bearer {Config.NVIDIA_API_KEY}"],
+                ["function-id", config.TTS_RIVA_FUNCTION_ID],
+                ["authorization", f"Bearer {config.NVIDIA_API_KEY}"],
             ],
             options=[
                 ("grpc.max_receive_message_length", 64 * 1024 * 1024),
@@ -802,8 +807,8 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
             None,
             lambda: service.synthesize(
                 text=text,
-                voice_name=Config.TTS_RIVA_VOICE,
-                language_code=Config.TTS_RIVA_LANGUAGE,
+                voice_name=config.TTS_RIVA_VOICE,
+                language_code=config.TTS_RIVA_LANGUAGE,
                 sample_rate_hz=48000,
                 encoding=riva_audio_pb2.AudioEncoding.LINEAR_PCM,
             ),
@@ -825,10 +830,10 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
         await _synthesize_fish_tts(
             text,
             mp3_path,
-            api_key=Config.FISH_API_KEY,
-            model=Config.TTS_FISH_MODEL,
-            reference_id=Config.TTS_FISH_REFERENCE_ID,
-            fmt=Config.TTS_FISH_FORMAT,
+            api_key=config.FISH_API_KEY,
+            model=config.TTS_FISH_MODEL,
+            reference_id=config.TTS_FISH_REFERENCE_ID,
+            fmt=config.TTS_FISH_FORMAT,
         )
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg",
@@ -862,15 +867,9 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
             os.unlink(mp3_path)
 
 
-_riva_asr_service = None
-_riva_asr_auth_key = ""
-
-
-def _riva_asr_service_cached(api_key: str, function_id: str):
-    global _riva_asr_service, _riva_asr_auth_key
-    cache_key = f"{api_key}:{function_id}"
-    if _riva_asr_service is not None and _riva_asr_auth_key == cache_key:
-        return _riva_asr_service
+@lru_cache(maxsize=1)
+def _riva_asr_service_cached(api_key: str, function_id: str) -> Any:
+    """Reuse only a client with the same credential and Riva function, including after a cancelled call."""
     import riva.client
 
     auth = riva.client.Auth(
@@ -888,25 +887,24 @@ def _riva_asr_service_cached(api_key: str, function_id: str):
             ],
         ),
     )
-    _riva_asr_service = riva.client.ASRService(auth)
-    _riva_asr_auth_key = cache_key
-    return _riva_asr_service
+    return riva.client.ASRService(auth)
 
 
-def _transcribe_riva_wav_sync(wav_path: str) -> str:
+def _transcribe_riva_wav_sync(wav_path: str, config: Config) -> str:
     """Offline NVIDIA Riva ASR. Returns stripped transcript or empty string."""
     import wave
 
     import riva.client
+    from grpc import RpcError
     from riva.client.proto import riva_audio_pb2
 
-    api_key = Config.NVIDIA_API_KEY
+    api_key = config.NVIDIA_API_KEY
     if not api_key:
         raise RuntimeError("NVIDIA_API_KEY is not configured")
-    function_id = Config.ASR_RIVA_FUNCTION_ID
+    function_id = config.ASR_RIVA_FUNCTION_ID
     if not function_id:
         raise RuntimeError("ASR_RIVA_FUNCTION_ID is not configured")
-    language_code = Config.ASR_RIVA_LANGUAGE
+    language_code = config.ASR_RIVA_LANGUAGE
     if not language_code:
         raise RuntimeError("ASR_RIVA_LANGUAGE is not configured")
     with wave.open(wav_path, "rb") as wav_f:
@@ -915,14 +913,17 @@ def _transcribe_riva_wav_sync(wav_path: str) -> str:
         audio_bytes = wav_f.readframes(wav_f.getnframes())
     if not audio_bytes:
         return ""
-    config = riva.client.RecognitionConfig(
+    recognition = riva.client.RecognitionConfig(
         encoding=riva_audio_pb2.AudioEncoding.LINEAR_PCM,
         sample_rate_hertz=sample_rate,
         language_code=language_code,
         audio_channel_count=channels,
     )
-    service = _riva_asr_service_cached(api_key, function_id)
-    response = service.offline_recognize(audio_bytes, config)
+    try:
+        service = _riva_asr_service_cached(api_key, function_id)
+        response = service.offline_recognize(audio_bytes, recognition)
+    except RpcError as exc:
+        raise RuntimeError(describe_failure(exc)) from exc
     parts = []
     for result in getattr(response, "results", []) or []:
         alts = getattr(result, "alternatives", None) or []
@@ -933,16 +934,10 @@ def _transcribe_riva_wav_sync(wav_path: str) -> str:
     return " ".join(parts).strip()
 
 
-async def _transcribe_vc_wav(wav_path: str) -> str:
-    """Transcribe a VC utterance WAV via NVIDIA Riva ASR (not Whisper)."""
-    try:
-        text = await asyncio.get_running_loop().run_in_executor(
-            None, _transcribe_riva_wav_sync, wav_path
-        )
-        return (text or "").strip()
-    except Exception as e:
-        logger.warning("Riva ASR failed for %s: %s", Path(wav_path).name, e)
-        return ""
+async def _transcribe_vc_wav(wav_path: str, config: Config) -> str:
+    """Pass the selected profile into the worker. A failed request must remain distinct from silence."""
+    text = await asyncio.to_thread(_transcribe_riva_wav_sync, wav_path, config)
+    return text.strip()
 
 
 _ARCHIVE_MEDIA_EXTS = {
@@ -1611,12 +1606,9 @@ class DameCurieBot(commands.Bot):
             "OPENAI_API_KEY", "OPENAI_COMPAT_API_KEY", "OPENAI_FALLBACK_API_KEY",
             "OPENAI_VISION_API_KEY", "EMBED_API_KEY", "AUTONOMY_API_KEY", "AUX_API_KEY",
             "CAPTCHA_SOLVER_API_KEY", "IMAGE_GEN_API_KEY", "NVIDIA_API_KEY",
-            "PARALLEL_API_KEY",
+            "PARALLEL_API_KEY", "FISH_API_KEY",
         )
         credentials = [getattr(self.config, name, "") or "" for name in credential_names]
-        credentials.extend(os.getenv(name, "") for name in (
-            "FISH_API_KEY",
-        ))
         configure_incident_store(Path(self.config.DATA_DIR) / "error_history.json", secrets=credentials)
         root_logger = logging.getLogger()
         if not any(isinstance(handler, IncidentLoggingHandler) for handler in root_logger.handlers):
@@ -1879,8 +1871,7 @@ class DameCurieBot(commands.Bot):
         self._retired_providers: list[OpenAICompatibleProvider] = []
         self._provider_rounds_active = 0
         self._provider_reload = ProviderReload(
-            ENV_FILE, INHERITED_ENVIRONMENT,
-            {name: getattr(self.config, name) for name in PROVIDER_FIELDS},
+            ENV_FILE, INHERITED_ENVIRONMENT, AI_SETTINGS,
         )
         self._setup_memory()
         self._setup_tools()
@@ -2180,7 +2171,7 @@ class DameCurieBot(commands.Bot):
 
     def _setup_memory(self):
         self.memory = RAGMemoryManager(
-            data_dir=self.config.DATA_DIR, max_messages=self.config.MEMORY_MESSAGE_LIMIT
+            data_dir=self.config.DATA_DIR, max_messages=self.config.MEMORY_MESSAGE_LIMIT, config=self.config,
         )
 
         async def _ltm_summarizer_fn(transcript: str, max_facts: int = 20) -> str:
@@ -2206,6 +2197,19 @@ class DameCurieBot(commands.Bot):
         )
         self.inbox = InboxStore(self.config.DATA_DIR)
         # Notice ids the last prompt carried, marked read once he speaks.
+
+    def _provider_tools(self, config: Config) -> dict[str, Any]:
+        """Stage tool switches in startup order without rebuilding other tools or reloading plugins."""
+        tools = {}
+        if config.ENABLE_IMAGE_GEN:
+            tools["image_generator"] = ImageGeneratorTool(self)
+        for name, tool in self.tools.items():
+            if name in {"image_generator", "tts"}:
+                continue
+            tools[name] = tool
+            if name == "typing" and config.ENABLE_TTS:
+                tools["tts"] = TtsTool(self)
+        return tools
 
     def _setup_tools(self):
         # Every tool is gated by an ENABLE_* env var so a fresh install
@@ -6658,10 +6662,8 @@ class DameCurieBot(commands.Bot):
             try:
                 with tempfile.TemporaryDirectory(prefix="dame-curie-vc-") as tmp:
                     wav_path = str(Path(tmp) / "tts.wav")
-                    await _synthesize_tts_wav(
-                        rest[:400],
-                        wav_path,
-                    )
+                    async with provider_round(self):
+                        await _synthesize_tts_wav(rest[:400], wav_path, self.config)
                     key = self._vc_context_key(
                         message.guild,
                         getattr(vc, "channel", target_channel),
@@ -7106,7 +7108,13 @@ class DameCurieBot(commands.Bot):
             self._vc_gen_counter[key] = my_gen
             wav_bytes = Path(wav_path).stat().st_size
             t_asr = time.perf_counter()
-            transcript = await _transcribe_vc_wav(wav_path)
+            try:
+                transcript = await _transcribe_vc_wav(wav_path, self.config)
+            except (RuntimeError, ValueError, OSError, ImportError) as exc:
+                failure = f"Riva voice transcription failed ({describe_failure(exc)}). No voice request was sent."
+                logger.error("%s", failure)
+                self._failure_notices.record(str(getattr(text_channel, "id", "")), failure)
+                return
             t_media = time.perf_counter()
             if not transcript:
                 logger.info(
@@ -7260,10 +7268,7 @@ class DameCurieBot(commands.Bot):
                 t_tts = time.perf_counter()
                 if re.match(r"^\s*\[voice=", response):
                     raise ValueError("Voice selection must be set in the TTS configuration")
-                await _synthesize_tts_wav(
-                    response,
-                    wav_path,
-                )
+                await _synthesize_tts_wav(response, wav_path, self.config)
                 t_tts_done = time.perf_counter()
                 if sink:
                     sink.set_ignore_until(loop.time() + 90.0)
@@ -14657,7 +14662,7 @@ class DameCurieBot(commands.Bot):
                         f"({failed}); memory recall is ranked for a message {age:.0f}s ago"
                     )
                 _spawn_background(refresh())
-                token = QUERY_VECTOR_OVERRIDE.set((text, warm[0]))
+                token = QUERY_VECTOR_OVERRIDE.set((text, warm[0], memory.embedding_backend))
                 logger.info(
                     "Memory recall: warm, searching with the query vector from %.0fs ago; "
                     "the vector of this message is computed in the background",
@@ -15008,6 +15013,8 @@ class DameCurieBot(commands.Bot):
         # model sees each one with its cause, so it does not guess why
         # something is missing and can tell root.
         memory_gaps: list[str] = []
+        if (reload := getattr(self, "_provider_reload", None)) and reload.error:
+            memory_gaps.append(f"the provider reload failed ({reload.error}). Previous settings still apply")
         if audio_error := getattr(self, "_audio_control_error", None):
             memory_gaps.append(f"the control reload failed ({audio_error}). Previous settings still apply")
         settings_error = _short_turn_settings_error(self._control)
@@ -15471,6 +15478,10 @@ class DameCurieBot(commands.Bot):
                             )
                     _mark("channel_recap")
                 ctx_spare = ctx_plan.spare_after("entity", "recap")
+                recall_config = getattr(self, "config", Config)
+                fact_min = getattr(recall_config, "RAG_FACT_MIN_SIMILARITY", Config.RAG_FACT_MIN_SIMILARITY)
+                message_min = getattr(recall_config, "RAG_MESSAGE_MIN_SIMILARITY", Config.RAG_MESSAGE_MIN_SIMILARITY)
+                web_min = getattr(recall_config, "RAG_WEB_MIN_SIMILARITY", Config.RAG_WEB_MIN_SIMILARITY)
                 semantic = hasattr(self.memory, "rag_search") and (
                     not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
                 )
@@ -15492,7 +15503,7 @@ class DameCurieBot(commands.Bot):
                         kinds=["ltm"],
                         guild_id=str(getattr(message.guild, "id", "") or ""),
                         channel_id=str(getattr(message.channel, "id", "") or ""),
-                        min_similarity=Config.RAG_FACT_MIN_SIMILARITY,
+                        min_similarity=fact_min,
                         apply_recency=False,
                         top_k=max(candidates, ltm_cap + len(shown_facts)),
                         note_query=live_query if ltm_cap else None,
@@ -15501,7 +15512,7 @@ class DameCurieBot(commands.Bot):
                     rag_context = [
                         r
                         for r in rag_results
-                        if (r.get("subject_match") or r.get("similarity", 0) >= Config.RAG_FACT_MIN_SIMILARITY)
+                        if (r.get("subject_match") or r.get("similarity", 0) >= fact_min)
                         and str(r["content"]).strip() not in shown_facts
                     ]
                     if warm_recall:
@@ -15523,7 +15534,7 @@ class DameCurieBot(commands.Bot):
                         guild_id=recall_guild,
                         channel_id=str(getattr(message.channel, "id", "") or ""),
                         exact_guild=bool(recall_guild),
-                        min_similarity=Config.RAG_MESSAGE_MIN_SIMILARITY,
+                        min_similarity=message_min,
                         apply_recency=True,
                         recency_tau_days=3.0,  # tight tau - recent chat
                         top_k=max(candidates, RECALLED_POSTS),
@@ -15533,7 +15544,7 @@ class DameCurieBot(commands.Bot):
                     rag_recent = [
                         r
                         for r in recent_results
-                        if r.get("topic_anchor") or r.get("similarity", 0) >= Config.RAG_MESSAGE_MIN_SIMILARITY
+                        if r.get("topic_anchor") or r.get("similarity", 0) >= message_min
                     ]
                     if warm_recall:
                         direct = [row for row in rag_recent if row.get("topic_anchor")]
@@ -15575,14 +15586,14 @@ class DameCurieBot(commands.Bot):
                             query,
                             guild_id=str(getattr(message.guild, "id", "") or ""),
                             top_k=4,
-                            min_similarity=Config.RAG_WEB_MIN_SIMILARITY,
+                            min_similarity=web_min,
                             max_age_days=7,
                         )
                         _mark("web_results")
                         rag_web = [
                             r
                             for r in web_rows
-                            if r.get("similarity", 0) >= Config.RAG_WEB_MIN_SIMILARITY
+                            if r.get("similarity", 0) >= web_min
                         ]
                     except Exception as e:
                         cause = f"{type(e).__name__}: {e}"

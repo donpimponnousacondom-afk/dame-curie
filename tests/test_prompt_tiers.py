@@ -34,6 +34,8 @@ class PromptRows:
 
 
 class _Memory(PromptRows):
+    embedding_backend = "synthetic"
+
     def __init__(self, entity=None, facts=(), ltm=()):
         self.entity = entity
         self.facts = list(facts)

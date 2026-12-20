@@ -57,12 +57,11 @@ class Transport:
 
 @pytest.fixture(autouse=True)
 def embedding_config(monkeypatch):
-    monkeypatch.setattr(rag, "EMBED_DIM", 8)
-    monkeypatch.setattr(rag, "EMBED_MODEL", "test-model-a")
-    monkeypatch.setattr(rag, "EMBED_URL", "http://embedding.invalid/api/embed")
-    monkeypatch.setattr(rag, "EMBED_HEADERS", {})
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", True)
-    monkeypatch.setattr(rag_maintenance, "EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.EMBED_DIM", 8)
+    monkeypatch.setattr("config.Config.EMBED_MODEL", "test-model-a")
+    monkeypatch.setattr("config.Config.EMBED_BASE_URL", "http://embedding.invalid/api/embed")
+    monkeypatch.setattr("config.Config.EMBED_API_KEY", "")
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
 
     def forbidden_http(*args, **kwargs):
         raise UnmockedNetwork("unmocked embedding network request")
@@ -212,7 +211,7 @@ def test_failure_breaker_recovers_and_clears_query_cooldown(
     assert f"Embedding failed ({reason}" in caplog.text
     memory.embed_model = model
     memory._query_embed_disabled_until = 1000
-    clock[0] += rag.EMBED_ENDPOINT_COOLDOWN_SECONDS + 1
+    clock[0] += memory._embedding_config.EMBED_ENDPOINT_COOLDOWN_SECONDS + 1
     assert asyncio.run(memory._embed("recovery text")) is not None
     assert memory._embed_endpoint_down_until == 0
     assert memory._query_embed_disabled_until == 0
@@ -284,7 +283,7 @@ def test_shared_fact_and_entity_copy_reuse_one_embedding(
     """Keep both rows and send one configured request when both writes miss the cache."""
     text = "A synthetic fact about the speaker."
     memory.embed_request_dimensions = dimensions
-    monkeypatch.setattr(rag, "MAX_BACKGROUND_EMBED_TASKS", 2)
+    monkeypatch.setattr("config.Config.MAX_BACKGROUND_EMBED_TASKS", 2)
     transport = install_transport(
         monkeypatch, Reply({"embeddings": [vector()]}), Reply({"embeddings": [vector()]})
     )
@@ -536,7 +535,7 @@ def test_cached_backfill_honors_deadline_and_cooperative_cancellation(
 
 
 def test_disabled_rag_never_starts_network_and_keeps_raw_memory(memory, monkeypatch):
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     insert(memory)
 
     async def run():
@@ -644,7 +643,7 @@ def test_disabled_cli_backfill_does_not_even_migrate_schema(
     insert(memory)
     memory._db.execute("DROP INDEX idx_visible_vectors")
     memory._db.execute("ALTER TABLE vectors DROP COLUMN embedding_backend")
-    monkeypatch.setattr(rag_maintenance, "EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     assert rag_maintenance.main(["backfill", "--db", str(memory.db_path)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["stopped"] == "disabled"
@@ -756,7 +755,7 @@ def test_query_vector_override_serves_only_its_own_text(memory, monkeypatch):
     warm = np.array(vector(index=2), dtype=np.float32)
 
     async def run():
-        rag.QUERY_VECTOR_OVERRIDE.set(("new message", warm))
+        rag.QUERY_VECTOR_OVERRIDE.set(("new message", warm, memory.embedding_backend))
         same = await memory._embed_for_query("new message")
         other = await memory._embed_for_query("another text")
         return same, other
@@ -910,7 +909,7 @@ def test_a_second_build_in_one_task_drops_a_stale_override(memory, monkeypatch):
 
 def test_turn_query_vector_is_silent_when_embeddings_are_off(memory, monkeypatch, caplog):
     DameCurieBot, bot, message = _recall_bot(memory)
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     caplog.set_level("INFO")
     assert asyncio.run(DameCurieBot._prepare_turn_query_vector(bot, message, "a message")) is None
     assert "Memory recall" not in caplog.text
@@ -920,7 +919,7 @@ def test_query_pause_names_its_cause(memory, monkeypatch):
     async def never(_text, *, query=False):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(rag, "RAG_QUERY_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr("config.Config.RAG_QUERY_TIMEOUT_SECONDS", 0.25)
     monkeypatch.setattr(memory, "_embed", never)
     assert asyncio.run(memory._embed_for_query("slow query")) is None
     gap = memory.query_embedding_gap()
@@ -1127,7 +1126,7 @@ def test_catch_up_pass_embeds_the_facts_a_full_queue_deferred(memory, monkeypatc
     """Root, 2 November 2026: 1,495 of 3,079 facts had no vector because the queue was full."""
     from bot import DameCurieBot
 
-    monkeypatch.setattr(rag, "MAX_BACKGROUND_EMBED_TASKS", 1)
+    monkeypatch.setattr("config.Config.MAX_BACKGROUND_EMBED_TASKS", 1)
 
     async def run():
         transport = install_transport(
@@ -1192,9 +1191,9 @@ def test_negative_exclusion_uses_negative_similarity(memory, monkeypatch):
         )]
 
     # The candidate has cosine 0.8 to the negative row.
-    monkeypatch.setattr(rag, "NEGATIVE_SIMILARITY", 0.85)
+    monkeypatch.setattr("config.Config.RAG_NEGATIVE_SIMILARITY", 0.85)
     assert search() == ["candidate"]
-    monkeypatch.setattr(rag, "NEGATIVE_SIMILARITY", 0.75)
+    monkeypatch.setattr("config.Config.RAG_NEGATIVE_SIMILARITY", 0.75)
     assert search() == []
 
 

@@ -13,7 +13,7 @@ Root, 18 December 2026: she uses root's browser token and the identity of a Chro
 Root, 6 November 2026: she stays on 2.5 Sunburst as the only image model, because the routing of 2.6 is not trusted yet. The code stays. See [docs/IMAGE_GENERATION.md](docs/IMAGE_GENERATION.md).
 
 - Measured on 5 November 2026 through the local proxy: PNG and an edit returned 200. GIF returned 400 "GIF output is not enabled for this request". An SVG request returned a PNG, and the response said `output_format: png`.
-- [ ] When root says: back up `bot.env`, add the 2.6 ID to `IMAGE_GEN_MODELS`, set `IMAGE_GEN_MODEL` and `IMAGE_GEN_FEATURES`, and run `instance.py dame-curie restart`.
+- [ ] When root approves, back up `bot.env`. Update `IMAGE_GEN_MODELS`, `IMAGE_GEN_MODEL` and `IMAGE_GEN_FEATURES` together for 2.6. Verify the [reload at idle](docs/PROVIDER_RELOAD.md) with `!debug`.
 - [ ] Test one PNG, one GIF, one SVG and one markup edit in the test channel. Check the five points where the OpenAI pages disagree. Check that one SVG and one GIF reach their public URLs.
 
 ## Dirac retirement, left for root

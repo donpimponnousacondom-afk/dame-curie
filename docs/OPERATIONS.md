@@ -21,7 +21,7 @@ Canonical Dame Curie V2 on account `dame-curie`. Every command here reads or cha
 4. The script: when the bot runs, prints the user messages and provider calls of the last 60 s (deploy when both are 0); checks the image; backs up `compose.yaml`, `instance.py`, `deploy.env`, `bot.env` and `bot_control.json` to `/var/backups/dame-curie-v2-recovery/deploy-<UTC>`; syncs `/opt/dame-curie` to the image's source commit, read from its `org.opencontainers.image.revision` label (`git archive`, then `rsync --delete`, `.venv` kept); sets `APP_IMAGE` in `deploy.env`; runs `instance.py dame-curie up`; waits 25 s; prints the revision, restart count, error count and login lines. It exits 1 when the bot does not run, restarted, or has another revision than the image (`scripts/seat_health.sh`).
 5. Configuration edits for a release (`bot.env`, `bot_control.json`) are separate one-off steps before `up`, each with its own backup and a verification line. `bot_control.json` overrides `control_defaults.py`.
 6. After the deploy, read the log viewer for errors. When the change touches her prompt or tools, ask her in the test channel how it behaves.
-7. `instance.py dame-curie up` does not recreate a running container for an edit in `bot.env`. A chat provider setting reloads at idle; see [PROVIDER_RELOAD.md](PROVIDER_RELOAD.md). Any other setting needs `instance.py dame-curie restart`.
+7. `instance.py dame-curie up` does not recreate a running container for an edit in `bot.env`. The [AI settings](PROVIDER_RELOAD.md) reload at idle. Other startup settings require `instance.py dame-curie restart`.
 8. A change under `scripts/publisher/` needs its own restart, because the publisher is a separate service that runs from `/opt/dame-curie`: `sudo systemctl restart dame-curie-publisher.service`. `scripts/deploy.sh` does not restart it. A change of `scripts/publisher/dame-curie-publisher.service` also needs, before the restart: `sudo install -o root -g root -m 0644 /opt/dame-curie/scripts/publisher/dame-curie-publisher.service /etc/systemd/system/` and `sudo systemctl daemon-reload`. Then check `systemctl status dame-curie-publisher.service`: the `Status:` line names the last remote check, when the first job ended.
 9. Image housekeeping: keep the live app image, the previous one for rollback and the QA image. Remove older app images after each deploy (root, 2 November 2026).
 
@@ -71,7 +71,13 @@ $S health
 
 Live state since 2 November 2026: OpenAI `text-embedding-3-large` at 1536, cut-offs 0.15, 0.29, 0.21 and 0.74, and `DAME_CURIE_EMBED_MODE=external` in `deploy.env`. The local Ollama containers, image and model volume were deleted on 16 December 2026.
 
-A model change does not delete memory. The stored text stays. Each vector carries the identity of its model (`embedding_backend`), and search reads only the vectors of the configured model. To change the model:
+Save the new model, dimensions and cut-offs in one edit of `bot.env`. The bot applies them [at idle](PROVIDER_RELOAD.md).
+The text stays in memory. Search uses only vectors with the active `embedding_backend` identity.
+The catch-up worker replaces old vectors as it processes each row. This can incur embedding charges.
+Until then, semantic recall covers only the rows with current vectors.
+Changing only the API key preserves the vector cache.
+
+For a large change, the following optional maintenance procedure prepares the vectors on a copy before switching.
 
 1. Back up `dame-curie-rag.db`.
 2. Pre-warm: Put a copy of the database (made with the SQLite backup API) and `embed.env` with the new `DAME_CURIE_EMBED_*` settings in a work directory. Then `scripts/embed_eval/prewarm.sh <app-tag> <workdir>` runs `rag_maintenance.py backfill` on the copy in passes of up to 600 s until `eligible_pending` is 0. The live bot keeps running.

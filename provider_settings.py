@@ -61,25 +61,28 @@ def _float_field(
     return value
 
 
-def _json_field(env: Mapping[str, str], name: str) -> dict[str, object]:
+def json_field(env: Mapping[str, str], name: str) -> dict[str, object]:
+    """Read an optional JSON object without exposing the field value."""
     raw = env.get(name, "")
     if not raw.strip():
         return {}
     try:
         value = json.loads(raw)
-    except ValueError:
+    except (RecursionError, ValueError):
         raise ValueError(f"{name} must be a valid JSON object") from None
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be a JSON object")
     try:
         json.dumps(value, allow_nan=False)
+    except RecursionError:
+        raise ValueError(f"{name} is nested too deeply") from None
     except ValueError:
         raise ValueError(f"{name} must not contain non-finite numbers") from None
     return value
 
 
 def _headers_field(env: Mapping[str, str], name: str) -> dict[str, str]:
-    raw_headers = _json_field(env, name)
+    raw_headers = json_field(env, name)
     headers: dict[str, str] = {}
     for header, value in raw_headers.items():
         if not isinstance(value, str):
@@ -91,7 +94,8 @@ def _headers_field(env: Mapping[str, str], name: str) -> dict[str, str]:
     return headers
 
 
-def _url_field(env: Mapping[str, str], name: str) -> str:
+def url_field(env: Mapping[str, str], name: str) -> str:
+    """Check the endpoint without changing the configured URL."""
     value = env.get(name, "")
     if not value:
         return value
@@ -116,7 +120,7 @@ def parse_provider_settings(env: Mapping[str, str], *, require_primary: bool = T
             or name.startswith(("OPENAI_FALLBACK_", "OPENAI_VISION_"))
         ):
             raise ValueError(f"{name} is unsupported; remove this legacy setting and configure the provider profile explicitly")
-    base_url = _url_field(env, "OPENAI_BASE_URL")
+    base_url = url_field(env, "OPENAI_BASE_URL")
     model = env.get("OPENAI_MODEL", "")
     if require_primary and not base_url:
         raise ValueError("OPENAI_BASE_URL must not be blank")
@@ -132,13 +136,13 @@ def parse_provider_settings(env: Mapping[str, str], *, require_primary: bool = T
         "OPENAI_TOP_P": _float_field(env, "OPENAI_TOP_P", None),
         "OPENAI_TOP_K": _int_field(env, "OPENAI_TOP_K", None),
         "OPENAI_EXTRA_HEADERS": _headers_field(env, "OPENAI_EXTRA_HEADERS"),
-        "OPENAI_EXTRA_BODY": _json_field(env, "OPENAI_EXTRA_BODY"),
+        "OPENAI_EXTRA_BODY": json_field(env, "OPENAI_EXTRA_BODY"),
         "OPENAI_RETRY_ATTEMPTS": _int_field(env, "OPENAI_RETRY_ATTEMPTS", 3, minimum=1),
         "OPENAI_EMPTY_RESPONSE_RETRIES": _int_field(env, "OPENAI_EMPTY_RESPONSE_RETRIES", 2, minimum=0),
-        "AUTONOMY_BASE_URL": _url_field(env, "AUTONOMY_BASE_URL"),
+        "AUTONOMY_BASE_URL": url_field(env, "AUTONOMY_BASE_URL"),
         "AUTONOMY_API_KEY": env.get("AUTONOMY_API_KEY"),
         "AUTONOMY_MODEL": env.get("AUTONOMY_MODEL", ""),
-        "AUX_BASE_URL": _url_field(env, "AUX_BASE_URL"),
+        "AUX_BASE_URL": url_field(env, "AUX_BASE_URL"),
         "AUX_API_KEY": env.get("AUX_API_KEY"),
         "AUX_MODEL": env.get("AUX_MODEL", ""),
     }

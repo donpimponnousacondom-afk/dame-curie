@@ -7,6 +7,7 @@ This is the approved Discord-only **source contract**, not a claim about the run
 | Component | Source seam | Contract |
 | --- | --- | --- |
 | Discord and remote generation | `bot.py`, `message_pipeline.py`, `providers.py` | One Dame Curie identity; OpenAI-compatible `OPENAI_*` endpoint/model explicitly configured, not an OpenAI account or a local-generation claim |
+| [AI settings](PROVIDER_RELOAD.md) | `config.py`, `provider_settings.py`, `provider_reload.py` | Stage one file version for chat, tools, images, vector memory, transcription and speech. Apply it at idle. |
 | Memory and prompts | `rag_memory.py`, `knowledge_graph.py`, `prompt_storage.py` | Preserve functional RAG/REM/graph/context memory; server prompt is a separate protected message ([server-prompt contract](LONGPROMPT.md)) |
 | Tools and authoring | `bot_tools.py`, `tool_registry.py`, `tool_schemas.py`, `docker_runtime.py` | User/platform/disabled-tool gates, direct-container shell, local files/media and attachment paths |
 | Background jobs | `jobs.py`, `job_routing.py` | Trusted role/model selection, canonical personality and originating server prompt; no endpoint/key arguments |

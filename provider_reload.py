@@ -2,7 +2,9 @@
 
 import asyncio
 import copy
+import json
 import logging
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import StringIO
@@ -16,7 +18,9 @@ if TYPE_CHECKING:
 from dotenv.parser import parse_stream
 from dotenv.variables import parse_variables
 
-from provider_settings import parse_provider_settings
+from config import parse_ai_settings
+from error_reporting import register_secrets
+from provider_settings import PROVIDER_FIELDS
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +40,49 @@ def provider_environment(text: str, inherited: Mapping[str, str]) -> dict[str, s
     return {**inherited, **{key: value for key, value in parsed.items() if value is not None}}
 
 
+def _validate_profile_edit(settings: dict[str, object], changed: set[str]) -> None:
+    """Check coupled selectors before staging. Dormant profiles need no credentials."""
+    if settings["ENABLE_RAG"] and changed.intersection(
+        {"ENABLE_RAG", "EMBED_MODEL", "EMBED_BASE_URL", "EMBED_API_KEY"}
+    ):
+        if not settings["EMBED_BASE_URL"]:
+            raise ValueError("ENABLE_RAG requires DAME_CURIE_EMBED_BASE_URL")
+        if not str(settings["EMBED_MODEL"]).strip():
+            raise ValueError("ENABLE_RAG requires DAME_CURIE_EMBED_MODEL")
+    asr = ("ASR_RIVA_FUNCTION_ID", "ASR_RIVA_LANGUAGE")
+    if changed.intersection((*asr, "NVIDIA_API_KEY")) and any(settings[key] for key in asr):
+        for field in (*asr, "NVIDIA_API_KEY"):
+            if not str(settings[field]).strip():
+                raise ValueError(f"Riva transcription requires {field}")
+    engine = settings["TTS_ENGINE"]
+    if not any(key.startswith(("TTS_", "ENABLE_TTS")) for key in changed) and not (
+        (engine == "fish" and "FISH_API_KEY" in changed)
+        or (engine == "riva" and "NVIDIA_API_KEY" in changed)
+    ):
+        return
+    if engine == "local":
+        return
+    enabled = settings["ENABLE_TTS"] or settings["ENABLE_TTS_VC"]
+    if engine == "fish":
+        required = ("FISH_API_KEY", "TTS_FISH_MODEL", "TTS_FISH_REFERENCE_ID")
+    elif engine == "riva":
+        required = ("NVIDIA_API_KEY", "TTS_RIVA_FUNCTION_ID", "TTS_RIVA_VOICE", "TTS_RIVA_LANGUAGE")
+    elif enabled or ("TTS_ENGINE" in changed and engine):
+        raise ValueError("TTS_ENGINE must explicitly select fish, riva or local")
+    else:
+        return
+    if not enabled:
+        return
+    for field in required:
+        if not str(settings[field]).strip():
+            raise ValueError(f"TTS_ENGINE requires {field}")
+
+
 class ProviderReload:
     """Keep pending edits separate from the last provider configuration actually applied."""
 
-    def __init__(self, path: Path, inherited: Mapping[str, str], applied: dict[str, object]):
+    def __init__(self, path: Path, inherited: Mapping[str, str], applied: dict[str, object]) -> None:
+        """Keep the original environment separate from every file version."""
         self.path = path
         self.inherited = dict(inherited)
         self.applied = applied.copy()
@@ -47,9 +90,20 @@ class ProviderReload:
         self.checked: tuple[int, int, int, int] | None = None
         self.status = "unchanged"
         self.generation = 1
+        self.changed: set[str] = set()
+        self.error = ""
+
+    def reject(self, cause: str) -> None:
+        """Expose a field-level cause without logging credentials or file contents."""
+        self.pending = None
+        self.changed.clear()
+        if cause != self.error:
+            logger.error("Provider configuration reload rejected: %s. Previous settings still apply.", cause)
+        self.error = cause
+        self.status = "rejected"
 
     def poll(self) -> dict[str, object] | None:
-        """Read a stable file version; reject incomplete edits without exposing their values."""
+        """Read one stable file version. Reject incomplete edits without exposing their values."""
         try:
             stat = self.path.stat()
             stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
@@ -58,25 +112,35 @@ class ProviderReload:
                 after = self.path.stat()
                 if stamp != (after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
                     self.pending = None
+                    self.changed.clear()
+                    self.checked = None
                     self.status = "editing"
                     return None
                 self.checked = stamp
-                candidate = parse_provider_settings(provider_environment(text, self.inherited))
-                self.pending = candidate if candidate != self.applied else None
-                self.status = "pending idle" if self.pending is not None else "unchanged"
-        except (OSError, UnicodeError, ValueError) as error:
-            self.pending = None
-            if self.status != "rejected":
-                logger.warning(
-                    "Provider configuration reload rejected (%s); keeping active providers",
-                    type(error).__name__,
-                )
-            self.status = "rejected"
+                candidate = parse_ai_settings(provider_environment(text, self.inherited))
+                # Python compares True, 1 and 1.0 as equal. Their JSON request values differ.
+                changed = {
+                    key for key, value in candidate.items()
+                    if json.dumps(value) != json.dumps(self.applied[key])
+                }
+                _validate_profile_edit(candidate, changed)
+                self.changed = changed
+                self.error = ""
+                self.pending = candidate if changed else None
+                self.status = "pending idle" if changed else "unchanged"
+        except OSError as error:
+            self.checked = None
+            self.reject(f"Cannot read the environment file ({error.strerror})")
+        except UnicodeError:
+            self.reject("The environment file must use UTF-8")
+        except ValueError as error:
+            self.reject(str(error))
         return self.pending
 
     def accept(self, settings: dict[str, object]) -> None:
         """Advance the process-local generation only after the full provider swap succeeds."""
-        changed = sorted(key for key in settings if settings[key] != self.applied.get(key))
+        changed = sorted(self.changed)
+        self.changed.clear()
         self.applied = settings.copy()
         self.pending = None
         self.generation += 1
@@ -88,7 +152,8 @@ class ProviderReload:
 
     def describe(self) -> str:
         """Report applied configuration state without keys, endpoints or file contents."""
-        return f"Provider configuration generation: {self.generation} | reload: {self.status}"
+        detail = f" ({self.error})" if self.error else ""
+        return f"Provider configuration generation: {self.generation} | reload: {self.status}{detail}"
 
 
 @asynccontextmanager
@@ -122,29 +187,43 @@ def providers_idle(bot: DameCurieBot, excluding: asyncio.Task | None = None) -> 
 
 
 def apply_provider_reload(bot: DameCurieBot, *, excluding: asyncio.Task | None = None) -> bool:
-    """Swap validated settings synchronously at idle; no network or await can split the swap."""
+    """Apply validated settings at idle. No network call or await can split the swap."""
     reload = getattr(bot, "_provider_reload", None)
     settings = reload.poll() if reload is not None else None
     if settings is None or not providers_idle(bot, excluding):
         return False
+    changed = reload.changed
+    embedding_edit = any(
+        key.startswith(("EMBED_", "RAG_")) or key in {"ENABLE_RAG", "MAX_BACKGROUND_EMBED_TASKS"}
+        for key in changed
+    )
+    if embedding_edit and bot.memory.embeddings_busy():
+        return False
+
     candidate = copy.copy(bot.config)
     vars(candidate).update(settings)
     try:
-        provider = bot._create_main_provider(candidate)
+        provider = bot._create_main_provider(candidate) if changed.intersection(PROVIDER_FIELDS) else None
+        tools = bot._provider_tools(candidate) if changed.intersection({"ENABLE_IMAGE_GEN", "ENABLE_TTS"}) else None
     except (TypeError, ValueError) as error:
-        reload.pending = None
-        reload.status = "rejected"
-        logger.warning(
-            "Provider replacement rejected (%s); keeping active providers", type(error).__name__,
-        )
+        reload.reject(str(error))
         return False
-    retired = [item for item in (bot.ai_provider, bot.autonomy_provider, bot.aux_provider) if item is not None]
-    vars(bot.config).update(settings)
-    bot.ai_provider = provider
-    bot.autonomy_provider = bot.aux_provider = None
-    bot._autonomy_provider_sig = bot._aux_provider_sig = ""
-    for old in retired:
-        retire_provider(bot, old)
+    register_secrets(getattr(candidate, key) for key in changed if key.endswith("_API_KEY"))
+    if embedding_edit and bot.memory.reload_embeddings(candidate):
+        bot._warm_query_vectors = OrderedDict()
+        bot._warm_refresh_failures = {}
+    bot.config = candidate
+    if tools is not None:
+        bot.tools = tools
+    if provider is not None:
+        for old in (bot.ai_provider, bot.autonomy_provider, bot.aux_provider):
+            if old is not None:
+                retire_provider(bot, old)
+        bot.ai_provider = provider
+        bot.autonomy_provider = bot.aux_provider = None
+        bot._autonomy_provider_sig = bot._aux_provider_sig = ""
+    if "ENABLE_AUDIO_INPUT" in changed:
+        bot._sync_audio_input_flags()
     reload.accept(settings)
     return True
 

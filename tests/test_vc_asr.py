@@ -65,27 +65,27 @@ def test_transcribe_riva_wav_sync_parses_results(monkeypatch, tmp_path):
         "RecognitionConfig",
         lambda **kwargs: SimpleNamespace(**kwargs),
     )
-    text = botmod._transcribe_riva_wav_sync(str(wav_path))
+    text = botmod._transcribe_riva_wav_sync(str(wav_path), botmod.Config())
     assert text == "hey Curie"
     monkeypatch.setattr(botmod.Config, "ASR_RIVA_FUNCTION_ID", "")
     with pytest.raises(RuntimeError, match="ASR_RIVA_FUNCTION_ID is not configured"):
-        botmod._transcribe_riva_wav_sync(str(wav_path))
+        botmod._transcribe_riva_wav_sync(str(wav_path), botmod.Config())
     monkeypatch.setattr(botmod.Config, "ASR_RIVA_FUNCTION_ID", "synthetic-asr-function")
     monkeypatch.setattr(botmod.Config, "ASR_RIVA_LANGUAGE", "")
     with pytest.raises(RuntimeError, match="ASR_RIVA_LANGUAGE is not configured"):
-        botmod._transcribe_riva_wav_sync(str(wav_path))
+        botmod._transcribe_riva_wav_sync(str(wav_path), botmod.Config())
+
+
+def test_transcribe_vc_wav_propagates_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Distinguish a failed transcription from an empty recording."""
+    monkeypatch.setattr(botmod, "_transcribe_riva_wav_sync", Mock(side_effect=RuntimeError("no nvidia")))
+    with pytest.raises(RuntimeError, match="no nvidia"):
+        asyncio.run(botmod._transcribe_vc_wav("/tmp/missing.wav", botmod.Config()))
 
 
 @pytest.mark.parametrize("engine", ["gtts", "", "auto", "unknown"])
-def test_transcribe_vc_wav_returns_empty_on_error(monkeypatch, engine):
-    async def _run():
-        def boom(_path):
-            raise RuntimeError("no nvidia")
-
-        monkeypatch.setattr(botmod, "_transcribe_riva_wav_sync", boom)
-        return await botmod._transcribe_vc_wav("/tmp/missing.wav")
-
-    assert asyncio.run(_run()) == ""
+def test_unsupported_speech_engine_stops_before_synthesis(monkeypatch: pytest.MonkeyPatch, engine: str) -> None:
+    """Do not switch to a different engine when the selected one is unsupported."""
     gtts = Mock(side_effect=AssertionError("gTTS must not be constructed"))
     local = AsyncMock(side_effect=AssertionError("local fallback must not run"))
     subprocess = AsyncMock(side_effect=AssertionError("no subprocess should run"))
@@ -95,7 +95,7 @@ def test_transcribe_vc_wav_returns_empty_on_error(monkeypatch, engine):
     monkeypatch.setattr(botmod.asyncio, "create_subprocess_exec", subprocess)
     reason = "SDK injects undeclared request parameters" if engine == "gtts" else "must explicitly select"
     with pytest.raises(ValueError, match=reason):
-        asyncio.run(botmod._synthesize_tts_wav("synthetic text", "/unused/output.wav"))
+        asyncio.run(botmod._synthesize_tts_wav("synthetic text", "/unused/output.wav", botmod.Config()))
     gtts.assert_not_called()
     local.assert_not_awaited()
     subprocess.assert_not_awaited()
