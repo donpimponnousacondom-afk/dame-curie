@@ -17,6 +17,7 @@ from error_reporting import redact_sensitive_text
 from provider_reload import apply_provider_reload, provider_round
 from rag_memory import QUERY_VECTOR_OVERRIDE, RAGMemoryManager
 from test_hd_image_config import PNG
+from test_message_updates import _message as discord_message
 from test_prompt_tiers import _Memory, _bot, _message, _prompt
 from test_provider_reload import _attach_transport, _baseline_text, _make_bot, _settings
 from test_rag_backend import Reply, insert, install_transport, vector
@@ -793,6 +794,104 @@ def test_cache_honors_visual_switch_on_next_http_request(
     assert json.dumps(payload).count("data:image/") == len(expected)
     queen._control["process_images"] = False
     assert not queen._get_media_context("42")
+
+
+@pytest.fixture
+def delayed_video_edit(
+    queen: app.DameCurieBot, tone_clip: Path
+) -> tuple[SimpleNamespace, asyncio.Event, asyncio.Event]:
+    """Pause an edit during video processing, after the bot accepts the original download."""
+    queen._control["store_memory"] = False
+    queen._media_context = {}
+    queen._is_admin = Mock(return_value=False)
+    queen._update_recent_users = Mock()
+    queen._connection = SimpleNamespace(user=SimpleNamespace(id=1))
+    parent = discord_message(77, "https://media.tenor.com/synthetic/clip.mp4")
+    queen._fetch_public_payload = AsyncMock(
+        return_value=(parent.content, "video/mp4", tone_clip.read_bytes())
+    )
+    normalize = queen._normalize_gif
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_sheet(
+        blob: bytes, filename: str, max_size: int
+    ) -> tuple[bytes, str, str] | None:
+        """Resume the real conversion once the operator requests the new profile."""
+        started.set()
+        await release.wait()
+        return await normalize(blob, filename, max_size)
+
+    queen._normalize_gif = delayed_sheet
+    return parent, started, release
+
+
+@pytest.mark.parametrize("switch", ["ENABLE_IMAGE_INPUT", "ENABLE_VIDEO_INPUT"])
+def test_edit_extraction_holds_the_current_provider(
+    queen: app.DameCurieBot,
+    delayed_video_edit: tuple[SimpleNamespace, asyncio.Event, asyncio.Event],
+    switch: str,
+) -> None:
+    """Only the old endpoint may receive the frame from the overlapping edit."""
+    parent, started, release = delayed_video_edit
+    reply = discord_message(78, "what changed?")
+    reply.reference = SimpleNamespace(message_id=parent.id, resolved=parent)
+    messages = [{"role": "user", "content": reply.content}]
+    queen._build_messages = AsyncMock(return_value=messages)
+    replacement = "https://replacement.example.test/v1"
+
+    async def overlap() -> None:
+        """Register a reply to the edited post after the operator requests the new endpoint."""
+        task = asyncio.create_task(queen._refresh_edited_message(parent))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        _edit(queen, OPENAI_BASE_URL=replacement, **{switch: "false"})
+        apply_provider_reload(queen)
+        state = queen._begin_inflight_context(reply, reply.content)
+        state["message_ids"].add(str(parent.id))
+        release.set()
+        assert await task
+        *_, active, _, rebuilt = await queen._apply_inflight_refresh(
+            state, reply, reply.content, [], [], "", messages
+        )
+        current = _attach_transport(queen.ai_provider)
+        await current.generate_chat_completion(rebuilt, media=active)
+        assert "data:image/jpeg" in json.dumps(current._session.payloads[0])
+        assert current._session.urls == [
+            "https://primary.example.test/v1/chat/completions"
+        ]
+        queen._end_inflight_context(state)
+        assert apply_provider_reload(queen)
+        following = _attach_transport(queen.ai_provider)
+        await following.generate_chat_completion(
+            messages, media=queen._get_media_context("22", message_id=parent.id)
+        )
+        assert following._session.urls == [replacement + "/chat/completions"]
+        assert following._session.payloads[0]["messages"] == messages
+
+    asyncio.run(overlap())
+
+
+def test_cancelled_edit_releases_reload(
+    queen: app.DameCurieBot,
+    delayed_video_edit: tuple[SimpleNamespace, asyncio.Event, asyncio.Event],
+) -> None:
+    """Cancelling the last edit must let a pending profile take effect."""
+    parent, started, _ = delayed_video_edit
+
+    async def cancel() -> None:
+        """Check the idle gate before and after cancelling the edit."""
+        task = asyncio.create_task(queen._refresh_edited_message(parent))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        _edit(queen, OPENAI_MODEL="next")
+        assert not apply_provider_reload(queen)
+        assert queen._provider_reload.status == "pending idle"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert apply_provider_reload(queen)
+        assert queen.ai_provider.model == "next"
+
+    asyncio.run(cancel())
 
 
 @pytest.mark.parametrize("linked", [True, False])

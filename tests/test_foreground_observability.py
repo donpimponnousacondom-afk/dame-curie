@@ -169,6 +169,7 @@ def raw_update_foreground(foreground_bot):
     bot._compatible_tool_names = MethodType(DameCurieBot._compatible_tool_names, bot)
     bot._turn_tool_names = MethodType(DameCurieBot._turn_tool_names, bot)
     bot._inflight_context = {}
+    bot._provider_rounds_active = 0
     bot._media_context = {}
     bot._recent_users = {}
     bot._blacklist = set()

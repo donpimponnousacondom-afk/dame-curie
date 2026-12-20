@@ -4690,7 +4690,9 @@ class DameCurieBot(commands.Bot):
         media_refresh_ok = True
         if media_changed:
             try:
-                media = await self._extract_context_media(message)
+                # An edit can deliver frames directly to a reply that starts during extraction.
+                async with provider_round(self):
+                    media = await self._extract_context_media(message)
             except Exception:
                 media_refresh_ok = False
                 logger.warning(

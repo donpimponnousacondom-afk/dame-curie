@@ -91,7 +91,7 @@ YouTube captions stay available when images are off. When images are on, the bot
 
 The bot checks at message entry and every five seconds.
 A new file replaces any pending edit. The bot applies a valid edit in one step after active work ends.
-This includes replies, tool rounds, jobs, voice requests, autonomy, summaries and other provider calls.
+This includes replies, media extraction for Discord edits, tool rounds, jobs, voice requests, autonomy, summaries and other provider calls.
 An embedding edit also waits for queued writes, lookups and backfill.
 A change to image quality alone can proceed during a background embedding request.
 Continuous work can delay the reload. An edit does not cancel requests in progress.
