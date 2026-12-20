@@ -17,6 +17,7 @@ from bot import DameCurieBot
 from bot_tools import close_shared_session
 from config import parse_ai_settings
 from provider_reload import apply_provider_reload, provider_round
+from test_autonomy_engine import _engine
 from test_image_features import OVERLAY_URI, PNG, SVG
 from test_warm_ai_settings import IMAGES, _edit
 from test_warm_ai_settings import image_http as image_http
@@ -77,6 +78,54 @@ def test_catalogs_show_choices_and_features_only_when_enabled(
         )
     )
     assert result.startswith("Error:") and "model" in result
+
+
+def test_autonomy_receives_both_image_choices(
+    queen: DameCurieBot, tmp_path: Path
+) -> None:
+    """Inspect the actual planner prompt. It has no separate tool schema."""
+    _edit(queen, **CHOICES)
+    assert apply_provider_reload(queen)
+    engine = _engine(
+        tmp_path, tools={"image_generator": queen.tools["image_generator"]}
+    )
+    generate = AsyncMock(return_value='{"actions":[{"kind":"do_nothing"}]}')
+    engine.bot.ai_provider = SimpleNamespace(generate_response=generate)
+    engine.bot._acquire_ai_slot = AsyncMock()
+    engine.bot._release_ai_slot = AsyncMock()
+    asyncio.run(engine.plan("test"))
+    prompt = generate.await_args.args[0][0]["content"]
+    for model, guidance in MODELS.items():
+        assert f"{model} (output_format=svg): {guidance}" in prompt
+    assert "synthetic-author" not in prompt
+
+
+@pytest.mark.parametrize("route", ["source_channel_id", "channel_id"])
+def test_autonomy_resolves_the_room_before_image_execution(
+    queen: DameCurieBot, image_http: MagicMock, tmp_path: Path, route: str
+) -> None:
+    """Use the room for delivery. Keep routing metadata out of the image request."""
+    _edit(queen, **CHOICES)
+    assert apply_provider_reload(queen)
+    tool = queen.tools["image_generator"]
+    engine = _engine(tmp_path, tools={"image_generator": tool})
+    channel = SimpleNamespace(id=42, guild=None)
+    engine.bot.get_channel = lambda cid: channel if cid == channel.id else None
+    args = {route: "42", "model": FAST, "prompt": "draft", "output_format": "svg"}
+    action = {"kind": "run_tool", "tool_name": "image_generator", "tool_args": args}
+    result = {}
+    response = image_http.post.return_value.__aenter__.return_value
+    response.text.return_value = json.dumps(
+        {"data": [{"b64_json": base64.b64encode(SVG).decode()}]}
+    )
+    asyncio.run(engine._exec_run_tool(action, result))
+    assert result["result"] == "success", result
+    assert tool._deliver_generated_image.await_args.args[0].channel is channel
+    assert result["tool_args"][route] == "42"
+    image_http.post.assert_called_once()
+    payload = image_http.post.call_args.kwargs["json"]
+    assert payload["model"] == FAST and route not in payload
+    assert payload["svg"] == {"model": "synthetic-author"}
 
 
 async def _send_image_request(
@@ -343,4 +392,37 @@ def test_svg_default_keeps_operator_fields_and_exposes_gateway_downgrade(
     assert (done["reported_model"], done["reported_quality"]) == (
         "unexpected-route",
         "medium",
+    )
+
+
+def test_decode_error_keeps_the_gateway_report(
+    queen: DameCurieBot, image_http: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Record a reported downgrade even when the image cannot be decoded."""
+    caplog.set_level(logging.INFO, logger="bot_tools")
+    _edit(queen, **CHOICES)
+    assert apply_provider_reload(queen)
+    response = image_http.post.return_value.__aenter__.return_value
+    response.text.return_value = json.dumps(
+        {
+            "model": "unexpected-route",
+            "quality": "low",
+            "data": [{"b64_json": "!"}],
+        }
+    )
+    tool = queen.tools["image_generator"]
+    result = asyncio.run(tool.execute(SimpleNamespace(attachments=[]), prompt="icon"))
+    assert result.startswith("Error:") and "b64_json" in result
+    tool._deliver_generated_image.assert_not_awaited()
+    image_http.post.assert_called_once()
+    (done,) = [
+        json.loads(record.message.removeprefix("Image request done "))
+        for record in caplog.records
+        if record.message.startswith("Image request done ")
+    ]
+    assert done["outcome"] == "decode_error"
+    assert (done["model"], done["quality"]) == (DETAIL, "high")
+    assert (done["reported_model"], done["reported_quality"]) == (
+        "unexpected-route",
+        "low",
     )

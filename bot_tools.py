@@ -1159,11 +1159,12 @@ async def _image_generation_request(
                 )
                 return b"", ext, error
         stage = "decode"
-        image_bytes, ext = _decode_image_response(data)
         # A proxy can return a different model or quality. Keep its report separate from the request.
-        for field in ("model", "quality"):
-            if isinstance(data.get(field), str):
-                observation.context[f"reported_{field}"] = data[field]
+        if isinstance(data, dict):
+            for field in ("model", "quality"):
+                if isinstance(data.get(field), str):
+                    observation.context[f"reported_{field}"] = data[field]
+        image_bytes, ext = _decode_image_response(data)
         if requested_format in {"gif", "svg"} and ext != requested_format:
             outcome = "format_mismatch"
             error = tool_failure(
@@ -1260,7 +1261,7 @@ class ImageGeneratorTool(Tool):
             suffix = f" ({', '.join(options)})" if options else ""
             catalog.append(f"{model}{suffix}: {guidance}")
         return (
-            "Generate or edit an image. The operator sets quality. "
+            "Describe the image or edit in prompt. The operator sets quality. "
             + "\n".join(catalog) + "\n"
             "For an edit, describe the changes to make; provide an image URL or a local path, "
             "or up to four references. If image is None, attachments are used; image='' generates from scratch. "

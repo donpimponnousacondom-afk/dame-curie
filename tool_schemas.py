@@ -926,12 +926,15 @@ def _image_properties(config: Any) -> dict[str, Any]:
     return properties
 
 
+DEFAULT_TOOL_DESCRIPTION_TOKENS = 512
+
+
 def build_openai_tools(
     tools: dict[str, Any],
     *,
     allowed_names: set[str] | None = None,
     disabled_names: set[str] | None = None,
-    max_description_tokens: int = 512,
+    max_description_tokens: int = DEFAULT_TOOL_DESCRIPTION_TOKENS,
 ) -> list[dict[str, Any]]:
     """Build OpenAI ``tools`` payload from live tool instances.
 
