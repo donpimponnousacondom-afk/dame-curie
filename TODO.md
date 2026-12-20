@@ -8,13 +8,13 @@ Root, 18 December 2026: she uses root's browser token and the identity of a Chro
 - [x] 18 December 2026: `bot.env` has the two settings and root's new token. Deploy `87c8be0` logged in with the Chrome 152 Linux user agent and `chrome152`.
 - [ ] If Discord revokes the token again, stop the bot and wait for new upstream fingerprints (upstream issue 951).
 
-## GPT Image 2.6 is parked
+## GPT Image 2.6
 
-Root, 6 November 2026: she stays on 2.5 Sunburst as the only image model, because the routing of 2.6 is not trusted yet. The code stays. See [docs/IMAGE_GENERATION.md](docs/IMAGE_GENERATION.md).
+Root, 20 December 2026: enable Sunburst and Flare selection and SVG output. See the [image configuration](docs/IMAGE_GENERATION.md).
 
 - Measured on 5 November 2026 through the local proxy: PNG and an edit returned 200. GIF returned 400 "GIF output is not enabled for this request". An SVG request returned a PNG, and the response said `output_format: png`.
-- [ ] When root approves, back up `bot.env`. Update `IMAGE_GEN_MODELS`, `IMAGE_GEN_MODEL` and `IMAGE_GEN_FEATURES` together for 2.6. Verify the [reload at idle](docs/PROVIDER_RELOAD.md) with `!debug`.
-- [ ] Test one PNG, one GIF, one SVG and one markup edit in the test channel. Check the five points where the OpenAI pages disagree. Check that one SVG and one GIF reach their public URLs.
+- [x] On 20 December 2026 both 2.6 models returned SVG through the direct OpenAI route on the proxy. The project requires `svg.model`.
+- [ ] Before enabling GIF or markup, test their availability, size limits and delivery on this route.
 
 ## Dirac retirement, left for root
 

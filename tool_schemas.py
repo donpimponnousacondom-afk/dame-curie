@@ -125,6 +125,7 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             },
         },
         ["prompt"],
+        additional=False,
     ),
     "react": _obj({"emoji": _str("Emoji or custom emoji name")}, ["emoji"]),
     "edit_message": _obj(
@@ -871,24 +872,43 @@ EXPLANATION_PARAM: dict[str, Any] = {
 }
 
 
-def image_features(config: Any) -> frozenset[str]:
-    """The IMAGE_GEN_FEATURES entries of the configured default image model."""
+def image_model_choices(config: Any) -> dict[str, str]:
+    """Keep the text catalog, native schema and executor on the same operator-approved IDs."""
+    models = getattr(config, "IMAGE_GEN_MODELS", None)
+    default = getattr(config, "IMAGE_GEN_MODEL", "")
+    if not isinstance(models, dict) or default not in models:
+        return {}
+    if getattr(config, "IMAGE_GEN_ALLOW_MODEL_SELECTION", False):
+        return models
+    return {default: models[default]}
+
+
+def image_features(config: Any, model: str) -> frozenset[str]:
+    """Return only the features that the operator enabled for this exact image model."""
     table = getattr(config, "IMAGE_GEN_FEATURES", None)
-    names = table.get(getattr(config, "IMAGE_GEN_MODEL", "")) if isinstance(table, dict) else None
+    names = table.get(model) if isinstance(table, dict) else None
     return frozenset(names) if isinstance(names, list) else frozenset()
 
 
-def _image_feature_properties(features: frozenset[str]) -> dict[str, Any]:
-    """Tool arguments for the enabled features. No feature adds no argument."""
+def _image_properties(config: Any) -> dict[str, Any]:
+    """Advertise the union of enabled arguments. Execution checks the selected model."""
     properties: dict[str, Any] = {}
+    models = image_model_choices(config)
+    if len(models) > 1:
+        properties["model"] = _str(
+            "Use the requested model when specified. Otherwise choose by task. "
+            f"Pass the exact ID with its prefix. Omit for {config.IMAGE_GEN_MODEL}.",
+            enum=list(models),
+        )
+    features = {name for model in models for name in image_features(config, model)}
     formats = sorted(features & {"gif", "svg"})
     if formats:
-        properties["output_format"] = _str(
-            "Omit for the configured default. gif: an animation; describe the subject, the motion "
-            "and the loop in the prompt. svg: a static vector graphic. Both are generation only: "
-            "pass image as an empty string.",
-            enum=formats,
-        )
+        instructions = ["Omit for the configured default. Use a format enabled for the selected model."]
+        if "svg" in formats:
+            instructions.append("Use svg for editable vector artwork. Supply raster references for edits.")
+        if "gif" in formats:
+            instructions.append("For gif, pass an empty image string and describe the motion and loop.")
+        properties["output_format"] = _str(" ".join(instructions), enum=formats)
     if "gif" in features:
         properties["frame_count"] = {
             "type": "integer",
@@ -962,7 +982,7 @@ def build_openai_tools(
         props = dict(raw_props) if isinstance(raw_props, dict) else {}
         if name == "image_generator":
             config = getattr(getattr(tool, "bot", None), "config", None)
-            props.update(_image_feature_properties(image_features(config)))
+            props.update(_image_properties(config))
         # `explanation` is the first property and the first required name.
         # The prompt tells the model to write it first; the schema must agree.
         props = {"explanation": props.pop("explanation", EXPLANATION_PARAM), **props}
