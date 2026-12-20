@@ -781,6 +781,9 @@ def test_recovery_is_a_choice_on_existing_requests_at_http(
             assert hints == [messages[-1]]
             assert hints[0]["role"] == "system"
             assert 'manage_note(action="learn")' in hints[0]["content"]
+            assert "Wait for a tool result that proves the fix" in hints[0]["content"]
+            assert "Never batch a lesson with the attempt" in hints[0]["content"]
+            assert "original task" in hints[0]["content"]
             assert messages[2]["content"] == f"Tool shell: {failure}"
         else:
             assert not hints

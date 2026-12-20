@@ -4,13 +4,14 @@ from tool_schemas import TOOL_DISCOVERY_GROUPS, contract_groups, result_contract
 
 
 RECOVERY_CHECK = (
-    "Recovery check. Was a failure costly or likely to recur? If so, search_notes now by one short term. "
-    "Skip routine mistakes and known fixes. Verify the exact result you will deliver, including file path and size. "
-    'Once a tool proves the fix, use manage_note(action="learn") before final delivery, even unasked. '
-    'Revise a matching lesson by ID. Keep verified details. One global method in about 40 words: '
-    '"<Original input type> to <output type>. Tried <flags in order>. Saw <exact symptom>. Worked <tested steps>." '
-    "Copy parameter names and order exactly or use prose. Omit guessed causes, blanket rules, exit codes, paths, "
-    "private and test details."
+    "Recovery check. For a costly or repeatable failure, search_notes now by one short term. "
+    "Skip known fixes and routine mistakes such as typos or a wrong directory. "
+    "Wait for a tool result that proves the fix. Check the actual deliverable, including file path and size. "
+    "Never batch a lesson with the attempt. Once verified, use "
+    'manage_note(action="learn") before final delivery, even unasked. Revise a matching lesson by ID. '
+    "One global method, about 40 words. Start with the original task, from the user's input type to the final output type. "
+    "Give the failed setup, observed symptom and tested steps. Copy options exactly in order or use prose. "
+    "Omit guessed causes, blanket rules, exit codes, filenames, paths, private and test details."
 )
 
 
