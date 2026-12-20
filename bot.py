@@ -394,6 +394,7 @@ from control_defaults import (  # noqa: E402
     image_input_enabled,
     parse_bool,
     validate_audio_models,
+    video_input_enabled,
 )
 import guild_onboarding  # noqa: E402
 from inbox import (  # noqa: E402
@@ -9861,8 +9862,11 @@ class DameCurieBot(commands.Bot):
                     attachment, "Direct audio input was off at download. You cannot hear this recording.", disabled=True
                 )
                 continue
-            if kind == "video" and not parse_bool(getattr(self.config, "ENABLE_VIDEO_INPUT", True), True):
+            if kind == "video" and not video_input_enabled(self):
                 unavailable(attachment, "Video input is off. No frames or audio were supplied.", disabled=True)
+                continue
+            if kind == "image" and not proc_img:
+                unavailable(attachment, "Image input is off.", disabled=True)
                 continue
             if not proc_img and not proc_aud:
                 unavailable(attachment, "Image and audio input are off.", disabled=True)
@@ -9921,6 +9925,7 @@ class DameCurieBot(commands.Bot):
                     mime = image_mime(blob, mime)
                 filename = attachment.filename
                 if mime.startswith("image/") and not proc_img:
+                    unavailable(attachment, "The file contained an image. Image input is off.", disabled=True)
                     continue
                 if mime == "image/gif":
                     normalized = await self._normalize_gif(
@@ -10773,12 +10778,20 @@ class DameCurieBot(commands.Bot):
         mime = image_mime(blob, mime)
         if ext in _ARCHIVE_MEDIA_EXTS and mime.startswith("image/"):
             return None
+        video = mime.startswith("video/")
+        disabled = ""
         if mime.startswith("audio/") and not audio_input_enabled(self):
+            disabled = "Direct audio"
+        elif mime.startswith("image/") and not image_input_enabled(self):
+            disabled = "Image"
+        elif video and not video_input_enabled(self):
+            disabled = "Video"
+        if disabled:
             # A visual tool needs the actual response type to explain the mismatch.
             item = self._media_item(
                 b64="", mime_type=mime, filename=filename, is_image=False, message_id=message_id, url=url
             )
-            item["skipped"] = f"URL returned {mime}. Direct audio input was off at download."
+            item["skipped"] = f"URL returned {mime}. {disabled} input was off at download."
             return item
         if not mime.startswith(("image/", "video/", "audio/")):
             logger.warning(
@@ -10790,7 +10803,7 @@ class DameCurieBot(commands.Bot):
             normalized = await self._normalize_gif(blob, anim_name, max_size)
             if normalized:
                 blob, mime, filename = normalized
-        elif mime.startswith("video/") and gif_host:
+        elif video and gif_host and image_input_enabled(self):
             normalized = await self._normalize_gif(
                 blob,
                 filename if Path(filename).suffix else f"{filename}.mp4",
@@ -10802,7 +10815,7 @@ class DameCurieBot(commands.Bot):
         logger.info(
             f"Extracted embed media {filename} ({len(blob)} bytes, mime={mime})"
         )
-        return self._media_item(
+        item = self._media_item(
             b64=base64.b64encode(blob).decode("utf-8"),
             mime_type=mime,
             filename=filename,
@@ -10813,6 +10826,10 @@ class DameCurieBot(commands.Bot):
             # original instead of only having a base64 copy.
             url=url,
         )
+        if video and is_image:
+            # A contact sheet keeps its origin even when a caller relabels the link.
+            item["from_video"] = True
+        return item
 
     async def _extract_video_item_derivatives(
         self,
@@ -10833,10 +10850,7 @@ class DameCurieBot(commands.Bot):
         encoded = str(item.get("b64") or "")
         if not encoded:
             return []
-        if not parse_bool(
-            getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        ):
+        if not video_input_enabled(self):
             return []
         try:
             blob = base64.b64decode(encoded, validate=True)
@@ -10866,10 +10880,7 @@ class DameCurieBot(commands.Bot):
         turn = current_foreground_turn()
         proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
-        video_input_enabled = parse_bool(
-            getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        )
+        proc_video = video_input_enabled(self)
         media = []
         text_blocks = []
         message_id = getattr(message, "id", None)
@@ -10900,10 +10911,10 @@ class DameCurieBot(commands.Bot):
                     break
                 if _YouTubeTool._is_youtube_url(url):
                     continue
-                if label in {"image", "thumbnail"} and not proc_img:
+                if label != "video" and not proc_img:
                     continue
                 if label == "video" and (
-                    not video_input_enabled or not (proc_img or proc_aud)
+                    not proc_video or not (proc_img or proc_aud)
                 ):
                     continue
                 ext = Path(urlparse(url).path).suffix.lower()
@@ -10920,7 +10931,7 @@ class DameCurieBot(commands.Bot):
                 if not item:
                     continue
                 if item.get("skipped"):
-                    # Explain the missing audio without spending a visual slot.
+                    # Preserve the reason without spending a visual slot.
                     media.append(item)
                     continue
                 raw = str(item.get("b64") or "")
@@ -10937,7 +10948,7 @@ class DameCurieBot(commands.Bot):
                     pending_video.append(item)
                     continue
                 if mime.startswith("video/"):
-                    if not video_input_enabled:
+                    if not proc_video:
                         continue
                     pending_video.append(item)
                     continue
@@ -11073,10 +11084,7 @@ class DameCurieBot(commands.Bot):
             return []
         skip = skip_urls or set()
         video_exts = getattr(self, "_LINK_VIDEO_EXTS", DameCurieBot._LINK_VIDEO_EXTS)
-        video_input_enabled = parse_bool(
-            getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        )
+        proc_video = video_input_enabled(self)
         wanted = [
             (url, ext)
             for url, ext in self._media_link_refs(
@@ -11088,7 +11096,7 @@ class DameCurieBot(commands.Bot):
                 (ext in self._LINK_IMAGE_EXTS and proc_img)
                 or (ext in self._LINK_AUDIO_EXTS and proc_aud)
                 or (
-                    ext in video_exts and video_input_enabled and (proc_img or proc_aud)
+                    ext in video_exts and proc_video and (proc_img or proc_aud)
                 )
             )
         ]
@@ -11168,7 +11176,7 @@ class DameCurieBot(commands.Bot):
                 "filename": fname,
                 "message_id": mid,
                 "url": item.get("url", ""),
-                "source": item.get("source"),
+                "from_video": item.get("from_video") or (item.get("source") or "").endswith("_frame"),
                 "uses_left": MEDIA_CONTEXT_USES,
             }
             replaced = False
@@ -11194,10 +11202,10 @@ class DameCurieBot(commands.Bot):
     def _get_media_context(self, channel_id: str, message_id=None) -> list[dict]:
         if not image_input_enabled(self):
             return []
-        video = getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True)
+        video = video_input_enabled(self)
         active = []
         for item in self._media_context.get(channel_id, []):
-            if not video and (item.get("source") or "").endswith("_frame"):
+            if not video and item["from_video"]:
                 continue
             if message_id is not None and str(item.get("message_id")) != str(
                 message_id
@@ -12119,11 +12127,11 @@ class DameCurieBot(commands.Bot):
                     yt_done = await asyncio.gather(*yt_tasks)
                     for _, yt_result in yt_done:
                         if yt_result:
-                            pre_results.append(f"Tool youtube (auto): {yt_result}")
-                            _IMG_RE = re.compile(
-                                r"__IMAGE_B64__([A-Za-z0-9+/=\s]+)__END_IMAGE_B64__"
-                            )
-                            for match in _IMG_RE.finditer(yt_result):
+                            text = TOOL_IMAGE.sub("", yt_result).strip()
+                            pre_results.append(f"Tool youtube (auto): {text}")
+                            if not image_input_enabled(self):
+                                continue
+                            for match in TOOL_IMAGE.finditer(yt_result):
                                 raw = re.sub(r"\s+", "", match.group(1))
                                 if len(raw) >= 5_000_000:
                                     continue

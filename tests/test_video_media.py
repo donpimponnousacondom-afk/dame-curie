@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from bot import DameCurieBot, ToolCircuitBreaker
-from bot_tools import FetchUrlTool, SeeImageTool, SeeVideoTool
+from bot_tools import FetchUrlTool, SeeImageTool, SeeVideoTool, YouTubeTool
 from test_cache_prefix import ROUTE, cache_bot as cache_bot
 from test_foreground_observability import Message, foreground_bot as foreground_bot, tool_call
 from test_providers import FakeResponse, FakeSequenceSession
@@ -31,6 +31,46 @@ def test_video_tool_is_registered_and_keeps_youtube_on_its_own_path():
     )
     assert SeeVideoTool.looks_video("https://notyoutube.com/clip.mp4")
     assert not SeeVideoTool.looks_video("https://example.com/article")
+
+
+@pytest.mark.parametrize("images", [True, False])
+def test_youtube_caption_and_thumbnail_at_http(cache_bot: SimpleNamespace, images: bool) -> None:
+    """The first request includes the transcript and at most one copy of the thumbnail."""
+    bot = cache_bot
+    bot.config.ENABLE_IMAGE_INPUT = images
+    bot._control["process_images"] = True
+    bot.tools["youtube"] = tool = YouTubeTool(bot)
+    tool._video_info = AsyncMock(return_value={"title": "Synthetic"})
+    tool._download_transcript = AsyncMock(return_value="A fox on the pier.")
+    tool._extract_frames = AsyncMock(return_value=[])
+    pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    tool._thumbnail_image = AsyncMock(return_value=f"thumbnail\n__IMAGE_B64__{pixels}__END_IMAGE_B64__")
+    bot.ai_provider._session = session = FakeSequenceSession([FakeResponse()])
+    message = Message()
+    message.mentions = []
+    message.content = "https://youtu.be/dQw4w9WgXcQ"
+    asyncio.run(DameCurieBot._handle_message(bot, message))
+    (request,) = session.payloads
+    prompt = json.dumps(request["messages"])
+    assert "A fox on the pier." in prompt
+    assert "__IMAGE_B64__" not in prompt
+    assert prompt.count("data:image/") == int(images)
+    assert tool._thumbnail_image.await_count == int(images)
+    if not images:
+        tool._extract_frames.assert_not_awaited()
+        assert pixels not in prompt
+
+
+def test_youtube_keeps_captions_when_video_frames_are_disabled() -> None:
+    """An explicit timestamp cannot bypass disabled video input."""
+    tool = YouTubeTool(SimpleNamespace(config=SimpleNamespace(ENABLE_VIDEO_INPUT=False)))
+    tool._video_info = AsyncMock(return_value={"title": "Synthetic"})
+    tool._download_transcript = AsyncMock(return_value="A fox on the pier.")
+    tool._extract_frames = AsyncMock(return_value=["frame"])
+    tool._thumbnail_image = AsyncMock(return_value="")
+    result = asyncio.run(tool.execute(None, url="https://youtu.be/dQw4w9WgXcQ", timestamps="0:02"))
+    assert "A fox on the pier." in result and "video input is disabled" in result
+    tool._extract_frames.assert_not_awaited()
 
 
 def test_fetch_url_delegates_direct_video_without_decoding_it(monkeypatch):

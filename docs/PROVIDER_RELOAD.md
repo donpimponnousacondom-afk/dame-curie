@@ -83,7 +83,9 @@ Use the full configured model ID in `audio_input_disabled_models`.
 If the mapping or input types are unknown, leave the model unlisted.
 Unlisted models get audio when the global switch is on. A provider rejection stays visible and does not change future requests.
 Image input permits video frames. It does not imply support for raw video or soundtracks.
-The image switches also apply to cached images and tool results. Disabling video input excludes cached frames while ordinary images remain available.
+The image switches also apply to cached images, embed icons and tool results.
+Disabling video input excludes cached frames and video contact sheets. Ordinary images remain available.
+YouTube captions stay available when images are off. When images are on, the bot sends each thumbnail once as media.
 
 ## When it takes effect
 

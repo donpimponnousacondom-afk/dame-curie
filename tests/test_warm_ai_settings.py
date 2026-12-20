@@ -20,6 +20,7 @@ from test_hd_image_config import PNG
 from test_prompt_tiers import _Memory, _bot, _message, _prompt
 from test_provider_reload import _attach_transport, _baseline_text, _make_bot, _settings
 from test_rag_backend import Reply, insert, install_transport, vector
+from test_video_media import tone_clip as tone_clip
 from tool_schemas import build_openai_tools
 
 OFF = dict.fromkeys(
@@ -792,6 +793,88 @@ def test_cache_honors_visual_switch_on_next_http_request(
     assert json.dumps(payload).count("data:image/") == len(expected)
     queen._control["process_images"] = False
     assert not queen._get_media_context("42")
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_video_contact_sheet_keeps_its_origin_after_reload(
+    queen: app.DameCurieBot, tone_clip: Path, linked: bool
+) -> None:
+    """Convert an MP4 to a real JPEG. A later model must not receive it with video off."""
+    queen._media_context = {}
+    url = "https://media.tenor.com/synthetic/clip.mp4"
+    queen._fetch_public_payload = AsyncMock(
+        return_value=(url, "video/mp4", tone_clip.read_bytes())
+    )
+    message = SimpleNamespace(
+        id=78,
+        content=url,
+        embeds=[SimpleNamespace(video=SimpleNamespace(url=url))],
+    )
+    extract = queen._extract_linked_media if linked else queen._extract_embeds
+    media = asyncio.run(extract(message))
+    (sheet,) = [item for item in media if item.get("is_image")]
+    assert sheet["mime_type"] == "image/jpeg"
+    assert base64.b64decode(sheet["b64"]).startswith(b"\xff\xd8")
+    queen._cache_media_context("42", media)
+    assert queen._get_media_context("42")[0]["b64"] == sheet["b64"]
+    _edit(queen, ENABLE_VIDEO_INPUT="false", OPENAI_MODEL="next")
+    assert apply_provider_reload(queen)
+    provider = _attach_transport(queen.ai_provider)
+    messages = [{"role": "user", "content": "follow-up"}]
+    asyncio.run(
+        provider.generate_chat_completion(
+            messages, media=queen._get_media_context("42")
+        )
+    )
+    (request,) = provider._session.payloads
+    assert request["model"] == "next" and request["messages"] == messages
+    assert not queen._get_media_context("42", message_id=78)
+    # A new link with an image extension can also resolve to the original video.
+    queen._normalize_gif = AsyncMock()
+    result = asyncio.run(
+        queen.tools["see_image"].execute(
+            message, url="https://media.tenor.com/synthetic/preview.png"
+        )
+    )
+    queen._normalize_gif.assert_not_awaited()
+    assert "video/mp4" in result and "Video input was off" in result
+
+
+def test_embed_icons_and_unexpected_images_follow_the_image_switch(
+    queen: app.DameCurieBot,
+) -> None:
+    """Do not download icons or admit an image returned in place of video or audio."""
+    _edit(
+        queen,
+        ENABLE_IMAGE_INPUT="false",
+        ENABLE_VIDEO_INPUT="true",
+        ENABLE_AUDIO_INPUT="true",
+    )
+    assert apply_provider_reload(queen)
+    icon = SimpleNamespace(icon_url="https://cdn.example.test/icon.png", name="Lee")
+    footer = SimpleNamespace(
+        icon_url="https://cdn.example.test/badge.png", text="Details"
+    )
+    video = SimpleNamespace(url="https://cdn.example.test/movie.mp4")
+    sound = "https://cdn.example.test/voice.wav"
+    queen._fetch_public_payload = AsyncMock(return_value=(video.url, "image/png", PNG))
+    message = SimpleNamespace(
+        id=82,
+        content=sound,
+        embeds=[
+            SimpleNamespace(
+                author=icon, footer=footer, video=video, description="Keep the caption"
+            )
+        ],
+    )
+    media = asyncio.run(queen._extract_embeds(message))
+    assert [call.args[0] for call in queen._fetch_public_payload.await_args_list] == [
+        video.url
+    ]
+    assert "Keep the caption" in media[0]["text"] and "Details" in media[0]["text"]
+    media.extend(asyncio.run(queen._extract_linked_media(message)))
+    assert queen._fetch_public_payload.await_args.args[0] == sound
+    assert not any(item.get("b64") for item in media)
 
 
 def test_image_tools_use_active_switch(queen: app.DameCurieBot) -> None:

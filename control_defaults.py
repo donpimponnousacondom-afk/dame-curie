@@ -42,6 +42,12 @@ def image_input_enabled(owner: object) -> bool:
     return getattr(config, "ENABLE_IMAGE_INPUT", True) and parse_bool(control.get("process_images"), True)
 
 
+def video_input_enabled(owner: object) -> bool:
+    """Use one video switch for uploads, resolved URLs, cached frames and tool calls."""
+    config = getattr(owner, "config", None)
+    return parse_bool(getattr(config, "ENABLE_VIDEO_INPUT", True), True)
+
+
 def audio_input_enabled(owner: object, model: str | None = None) -> bool:
     """Use the candidate model during a reload and the active model during a turn."""
     control = getattr(owner, "_control", None) or {}

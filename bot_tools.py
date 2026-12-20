@@ -41,7 +41,7 @@ from image_media import ImageMediaError, image_mime, normalize_image
 from discord_history import SearchMessagesTool as SearchMessagesTool
 from response_observability import clean_message_content, harness_block, prepare_delivery, record_delivery, strip_footer
 from context_tokens import token_count, token_prefix
-from control_defaults import audio_input_enabled, image_input_enabled, parse_bool
+from control_defaults import audio_input_enabled, image_input_enabled, parse_bool, video_input_enabled
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
     AUDIO_EXTENSIONS,
@@ -6137,10 +6137,7 @@ class SeeVideoTool(Tool):
             return "Error: empty video"
         if self.bot is None or not hasattr(self.bot, "_extract_video_derivatives"):
             return "Error: see_video is unavailable"
-        if not parse_bool(
-            getattr(getattr(self.bot, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        ):
+        if not video_input_enabled(self.bot):
             return "Error: video input is disabled"
         process_images = image_input_enabled(self.bot)
         if not process_images and not audio_input_enabled(self.bot):
@@ -6929,11 +6926,16 @@ class YouTubeTool(Tool):
             info_task = asyncio.create_task(self._video_info(url))
             transcript = await self._download_transcript(url, lang, tmp)
             info = await info_task
-            frame_results = await self._extract_frames(url, requested_ts, tmp)
-            if not any("__IMAGE_B64__" in item for item in frame_results):
-                thumbnail = await self._thumbnail_image(url)
-                if thumbnail:
-                    frame_results.append(thumbnail)
+            if not image_input_enabled(self.bot):
+                frame_results = ["image processing is disabled"]
+            elif requested_ts and not video_input_enabled(self.bot):
+                frame_results = ["video input is disabled"]
+            else:
+                frame_results = await self._extract_frames(url, requested_ts, tmp)
+                if not any("__IMAGE_B64__" in item for item in frame_results):
+                    thumbnail = await self._thumbnail_image(url)
+                    if thumbnail:
+                        frame_results.append(thumbnail)
 
         title = str(info.get("title") or "YouTube video")
         uploader = str(info.get("uploader") or info.get("channel") or "unknown")
