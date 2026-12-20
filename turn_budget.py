@@ -38,6 +38,7 @@ class ForegroundTurn:
     media_bytes: int = 0
     media_count: int = 0
     failure_notice_sequence: int = 0
+    review_recovery: bool = False
     deadline_seconds: int = 0
     request_media: list[dict] = field(default_factory=list)
     posted_updates: list[str] = field(default_factory=list)

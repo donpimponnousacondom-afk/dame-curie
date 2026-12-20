@@ -83,6 +83,36 @@ def test_full_window_keeps_the_http_prefix(cache_bot: SimpleNamespace) -> None:
     assert "post 52" in after["messages"][-1]["content"]
 
 
+@pytest.mark.parametrize("stage", ["inference", "prompt"])
+def test_a_failure_notice_invites_review_only_while_visible(
+    cache_bot: SimpleNamespace, stage: str
+) -> None:
+    """Keep the original cause and the stable prompt prefix. Never ask for a write on the next clean turn."""
+    from test_prompt_tiers import _Memory
+
+    cache_bot._is_admin = lambda uid: uid == 7
+    cache_bot._control["long_term_memory_enabled"] = True
+    cache_bot.memory = _Memory()
+    session = FakeSequenceSession([FakeResponse(), FakeResponse()])
+    cache_bot.ai_provider._session = session
+    request = Message()
+    request.mentions = []
+    cause = RuntimeError("upstream refused a batch")
+    if stage == "inference":
+        DameCurieBot._record_failure(cache_bot, request, "inference failed", cause, replied=True)
+    else:
+        cache_bot.memory.compaction_status.side_effect = [cause, "No compaction receipts here."]
+    for _ in range(2):
+        asyncio.run(DameCurieBot._handle_message(cache_bot, request))
+    alerted, clean = session.payloads
+    assert alerted["tools"] == clean["tools"]
+    assert alerted["messages"][:2] == clean["messages"][:2]
+    assert "RuntimeError: upstream refused a batch" in json.dumps(alerted["messages"])
+    assert alerted["messages"][-1]["content"].startswith("Recovery check")
+    assert "upstream refused a batch" not in json.dumps(clean["messages"])
+    assert "Recovery check" not in json.dumps(clean["messages"])
+
+
 def test_discovery_appends_native_schemas(cache_bot: SimpleNamespace) -> None:
     """Two discoveries preserve each earlier schema in its original position."""
     responses = []

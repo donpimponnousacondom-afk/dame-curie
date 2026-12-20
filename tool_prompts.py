@@ -3,6 +3,16 @@
 from tool_schemas import TOOL_DISCOVERY_GROUPS, contract_groups, result_contract
 
 
+RECOVERY_CHECK = (
+    "Recovery check. Was a failure costly or likely to recur? If so, search_notes now by one short term. "
+    "Skip routine mistakes and known fixes. Wait for a tool result that proves the fix worked. "
+    'Then use manage_note(action="learn") before final delivery, even unasked. Revise a matching lesson by ID. '
+    'One global method, under 100 tokens. "<Original task from first input type to final output type>. '
+    'Failed setup: <key flags and limits in original order>. Observed: <verbatim symptom of that step only>. '
+    'Worked: <tested steps>." Never infer the cause. Omit paths, private or test details and shell exit codes.'
+)
+
+
 DISCORD_CAPABILITIES = (
     "Some tools are hidden until requested. Use only tools listed in this turn's catalog; "
     "if an inbox action needs a hidden inbox_list or inbox_act tool, call "
@@ -183,7 +193,7 @@ LEAN_TOOL_PROTOCOL = (
 
 def tool_system_prompt(
     names: list[str], descriptions: dict[str, str], *, native: bool, background: bool = False,
-    discoverable: set[str] | None = None, has_plugins: bool = False,
+    discoverable: set[str] | None = None, has_plugins: bool = False, global_notes: bool = True,
 ) -> str:
     """Render already-selected tools without reading identity, controls or storage."""
     groups = contract_groups(names)
@@ -276,8 +286,14 @@ def tool_system_prompt(
             "Search first. Replace or retire the matching note by its full ID to keep its scope. "
             "Save creates a global note. Do not copy a personal or room correction into a new global note. "
             "Your own replies cannot confirm a fact. "
-            "Confirm a successful change briefly. Do not recite IDs unless asked."
+            "Confirm a requested change briefly. Do not recite IDs unless asked."
         )
+        if global_notes and "search_notes" in names:
+            header += (
+                "\nBefore a costly or tricky operation, check relevant lessons in context or search_notes. "
+                'When you fix a repeatable failure, keep your own tested solution with manage_note(action="learn"), '
+                "even without a request. Update a matching lesson by ID. Global lessons describe methods only."
+            )
     if "spawn_background" in names:
         header += (
             "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "

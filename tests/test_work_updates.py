@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import MethodType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -13,6 +13,7 @@ import tool_progress
 from bot import DameCurieBot, ToolCircuitBreaker, _tool_results_need_followup
 from context_budget import Transcript
 from jobs import JOB_TURN
+from memory_tools import ManageNoteTool, SearchNotesTool
 from providers import OpenAICompatibleProvider, ProviderResult
 from response_observability import NOTICE_SEND
 from test_foreground_observability import Message, tool_call
@@ -678,8 +679,6 @@ def test_status_follows_live_display_and_tool_mode(
 
 def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
     """Expose the write contract to the admin. Leave routing and generation settings alone."""
-    from memory_tools import ManageNoteTool, SearchNotesTool
-
     work_bot.tools = {
         "search_notes": SearchNotesTool(work_bot),
         "manage_note": ManageNoteTool(work_bot),
@@ -713,9 +712,11 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
         "save",
         "replace",
         "retire",
+        "learn",
     ]
     assert "[returns output]" in spec["description"]
     assert "Use manage_note" in messages[0]["content"]
+    assert 'manage_note(action="learn")' in messages[0]["content"]
     assert "visible shared notes from the fact watcher" in messages[0]["content"]
     assert "full ID to keep its scope" in messages[0]["content"]
     assert "global or shared note" in spec["parameters"]["properties"]["action"]["description"]
@@ -732,10 +733,117 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
     ] == ["search_notes"]
 
 
+@pytest.fixture
+def recovery_bot(work_bot: SimpleNamespace) -> SimpleNamespace:
+    """Keep the live note contract with an observable in-memory write target."""
+    bot = work_bot
+    bot._control["max_tool_iterations"] = 4
+    bot.memory.manage_global_note = Mock(return_value=("Saved lesson", "new"))
+    bot.tools["manage_note"] = ManageNoteTool(bot)
+    bot.tools["search_notes"] = SearchNotesTool(bot)
+    return bot
+
+
+@pytest.mark.parametrize("learn", [False, True])
+def test_recovery_is_a_choice_on_existing_requests_at_http(
+    recovery_bot: SimpleNamespace, learn: bool
+) -> None:
+    """Deliver one prompt after a tool failure. Only a model call can write a lesson."""
+    bot, request = recovery_bot, Message()
+    failure = "building preview\n[stderr] process killed\n[exit code: 127]"
+    bot.tools["shell"].execute.side_effect = [bot_tools.ToolFailure(failure, None), "Verified preview, 200 bytes"]
+    calls = [tool_call("shell", command="render"), tool_call("shell", command="render --size 20")]
+    lesson = "For preview export, set a finite image size."
+    if learn:
+        calls.append(tool_call("manage_note", action="learn", content=lesson))
+    responses = []
+    for i, call in enumerate(calls):
+        call["id"] = f"op-{i}"
+        assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+        response = FakeResponse()
+        response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
+        responses.append(response)
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}, "reasoning": {"effort": "max"}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    session = FakeSequenceSession([*responses, FakeResponse(), FakeResponse()])
+    provider._session = session
+    bot._generate_response = provider.generate_response
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == len(calls) + 1
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert len(session.payloads) == len(calls) + 2
+    for index, payload in enumerate(session.payloads):
+        messages = payload["messages"]
+        assert payload == {"model": "model", "tools": session.payloads[0]["tools"], "messages": messages, **settings}
+        hints = [row for row in messages if str(row.get("content")).startswith("Recovery check")]
+        if index in (1, 2):
+            assert hints == [messages[-1]]
+            assert hints[0]["role"] == "system"
+            assert 'manage_note(action="learn")' in hints[0]["content"]
+            assert messages[2]["content"] == f"Tool shell: {failure}"
+        else:
+            assert not hints
+    if learn:
+        bot.memory.manage_global_note.assert_called_once_with(
+            "learn", note_id="", content=lesson, actor="7", message_id="7"
+        )
+        assert "Active global note_id=new" in session.payloads[3]["messages"][-1]["content"]
+    else:
+        bot.memory.manage_global_note.assert_not_called()
+    assert "Recovery check" not in str(bot.memory.add_to_channel_memory.await_args_list)
+
+
+@pytest.mark.parametrize("mode", ["no search", "no write", "no global", "success"])
+def test_no_recovery_prompt_without_authority_or_failure(
+    recovery_bot: SimpleNamespace, mode: str
+) -> None:
+    """A successful shell can print error text. Its typed outcome decides."""
+    bot = recovery_bot
+    if mode == "no global":
+        bot._control["long_term_memory_enabled"] = False
+    elif mode == "no search":
+        bot._control["disabled_tools"] = ["search_notes"]
+    elif mode == "no write":
+        bot._control["disabled_tools"] = ["manage_note"]
+    text = "Error example [exit code: 9]"
+    bot.tools["shell"].execute.return_value = text if mode == "success" else bot_tools.ToolFailure(text, None)
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call("shell", command="inspect")]),
+        ProviderResult("Done."),
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._generate_response.await_count == 2
+    assert "Recovery check" not in str(bot._generate_response.await_args_list)
+    if mode != "success":
+        assert 'manage_note(action="learn")' not in bot._tool_system_prompt(message=Message())
+
+
+@pytest.mark.parametrize("failure", ["Error - upload refused", RuntimeError("upload refused")])
+def test_recovery_check_cannot_reopen_a_finished_delivery(
+    recovery_bot: SimpleNamespace, failure: str | RuntimeError
+) -> None:
+    """Keep the original delivery failure. A successful captioned retry ends the turn without another request."""
+    bot = recovery_bot
+    bot.tools["send_file"] = SimpleNamespace(
+        get_description=str, execute=AsyncMock(side_effect=[failure, "__FILE_SENT__\n__CAPTION_SENT__"])
+    )
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call("send_file", path=path, caption="Here.")])
+        for path in ["poster.png", "compressed.png"]
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._generate_response.await_count == 2
+    messages = bot._generate_response.await_args_list[1].args[0]
+    assert "upload refused" in messages[-2]["content"]
+    assert "before final delivery" in messages[-1]["content"]
+    assert bot.tools["send_file"].execute.await_count == 2
+    bot.memory.manage_global_note.assert_not_called()
+
+
 def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot) -> None:
     """Verify tool visibility and the exact HTTP request for older conversation retrieval."""
     from discord_history import SearchMessagesTool
-    from memory_tools import SearchNotesTool
     from transcript_search import SearchTranscriptTool
 
     work_bot.tools = {

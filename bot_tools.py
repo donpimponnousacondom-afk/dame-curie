@@ -5649,13 +5649,11 @@ class ShellTool(Tool):
                 combined += "\n"
             combined += f"[stderr] {err.strip()}"
         incident_id = getattr(execution, "incident_id", None)
-        if exit_code != 0:
-            combined += f"\n[exit code: {exit_code}]"
-            if incident_id is None:
-                incident_id = capture_incident(
-                    "tool.shell", f"Command exited with status {exit_code}",
-                    details=f"Command: {normalized}\n[stdout]\n{out}\n[stderr]\n{err}\n[exit code: {exit_code}]",
-                )
+        if exit_code != 0 and incident_id is None:
+            incident_id = capture_incident(
+                "tool.shell", f"Command exited with status {exit_code}",
+                details=f"Command: {normalized}\n[stdout]\n{out}\n[stderr]\n{err}\n[exit code: {exit_code}]",
+            )
         if exit_code != 0 and sess is not None and slot is not None and getattr(self.bot, "_control", {}).get("error_replies", True):
             with contextlib.suppress(Exception):
                 await self._finish_shell_progress(message, sess, slot, PUBLIC_ERROR_TEXT)
@@ -5663,6 +5661,8 @@ class ShellTool(Tool):
         max_out = self._max_output()
         if max_out and len(combined) > max_out:
             combined = combined[:max_out] + "\n... (truncated)"
+        if exit_code != 0:
+            combined += f"\n[exit code: {exit_code}]"
 
         result = combined if combined else "(command produced no output)"
 

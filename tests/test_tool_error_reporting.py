@@ -174,6 +174,7 @@ def test_shell_private_spool_retains_output_beyond_model_cap(incidents, monkeypa
     result = asyncio.run(run())
     assert isinstance(result, ToolFailure)
     assert "... (truncated)" in result
+    assert result.endswith("[exit code: 7]")
     assert "STDOUT-END" not in result
     incident = incidents.get(0)
     assert stdout_body.decode() in incident.details

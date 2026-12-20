@@ -134,11 +134,63 @@ def test_save_deduplicates_without_rewriting_existing_evidence(
     )
 
 
+def test_a_lesson_can_be_found_revised_and_retired_after_restart(
+    admin: SimpleNamespace, tmp_path: Path
+) -> None:
+    """Keep the method distinct from an administrator's fact and preserve the original on revision."""
+    initial = "When exporting a poster, size the canvas before rendering."
+    assert "Saved lesson" in change(admin, action="learn", content=initial)
+    original = admin.memory.find_global_notes("poster")[0]
+    assert original["source"] == "tool_lesson"
+    assert "Already saved" in change(admin, action="learn", content=initial)
+    result = asyncio.run(SearchNotesTool(admin).execute(_message(), query="poster"))
+    assert f"note_id={original['id']}" in result and "[your lesson]" in result
+    revision = "For poster export, set the canvas size and verify the dimensions after rendering."
+    assert "Revised lesson" in change(admin, action="learn", note_id=original["id"], content=revision)
+    reopened = RAGMemoryManager(str(tmp_path))
+    try:
+        current, = reopened.find_global_notes("poster")
+        assert current["content"] == revision and current["source"] == "tool_lesson"
+        assert current["id"] != original["id"]
+        row = reopened._db.execute(
+            "SELECT content,metadata FROM vectors WHERE kind='ltm_revision' AND id=?", (original["id"],)
+        ).fetchone()
+        assert row["content"] == initial
+        meta = json.loads(row["metadata"])
+        assert meta["superseded_by"] == current["id"]
+        assert meta["retirement"]["actor_id"] == "456"
+        assert meta["retirement"]["action"] == "learn"
+        assert "Retired" in change(admin, action="retire", note_id=current["id"])
+        assert reopened.find_global_notes("poster") == []
+    finally:
+        reopened._db.close()
+
+
+def test_learning_cannot_claim_an_existing_fact_or_change_its_scope(admin: SimpleNamespace) -> None:
+    """An ID or a wording collision must not transfer authorship."""
+    admin._control["cross_context_enabled"] = True
+    assert "Saved" in change(admin, action="save", content="Clover is a ferry.")
+    assert "Saved lesson" in change(admin, action="learn", content="Keep dimensions during poster export.")
+    lesson = admin.memory.find_global_notes("poster")[0]["id"]
+    before = admin.memory._db.total_changes
+    for phrase in ("Clover", "Oregano"):
+        fact = admin.memory.find_global_notes(phrase)[0]
+        assert "only your own" in change(admin, action="learn", note_id=fact["id"], content="Another method.")
+        assert "already belongs" in change(admin, action="learn", note_id=lesson, content=fact["content"])
+        assert "already belongs" in change(admin, action="learn", content=fact["content"])
+    assert "only your own" in change(admin, action="learn", note_id="shared:1", content="Different.")
+    assert admin.memory._db.total_changes == before
+    assert asyncio.run(admin.memory.edit_long_term_memory(lesson, "Poster width is 40."))
+    assert admin.memory.find_global_notes("poster")[0]["source"] != "tool_lesson"
+
+
 @pytest.mark.parametrize(
     "fields",
     [
         {},
         {"action": "drop"},
+        {"action": "learn"},
+        {"action": "learn", "content": "123" * 129},
         {"action": "save", "content": "   "},
         {"action": "save", "content": "123" * 129},
         {"action": "save", "content": "a", "note_id": "abc"},
@@ -154,7 +206,10 @@ def test_bad_calls_cannot_mutate_the_archive(
 ) -> None:
     """Reject malformed calls before a partial write can become visible."""
     before = admin.memory._db.total_changes
-    assert change(admin, **fields).startswith("Error")
+    result = change(admin, **fields)
+    assert result.startswith("Error")
+    if fields.get("content") == "123" * 129:
+        assert "content has 129 tokens. Use 1 to 128 tokens" in result
     assert before == admin.memory._db.total_changes
 
 
@@ -184,6 +239,7 @@ def test_only_the_administrator_can_change_global_notes(admin: SimpleNamespace) 
     assert not DameCurieBot._turn_tool_names(admin, "discord", request)
     assert not tool_authorized(admin, request, "manage_note")
     assert "administrator" in change(admin, action="save", content="Clover")
+    assert "administrator" in change(admin, action="learn", content="Clover")
     assert not admin.memory.find_global_notes("Clover")
     assert "note_id=" not in asyncio.run(
         SearchNotesTool(admin).execute(request, query="Oregano")
@@ -214,6 +270,7 @@ def test_foreign_scopes_and_disabled_recall_keep_their_contents(
     for flag in ("long_term_memory_enabled", "long_term_memory_max_items"):
         admin._control[flag] = 0
         assert change(admin, action="retire", note_id=old).startswith("Error")
+        assert "recall is off" in change(admin, action="learn", content="Different.")
         del admin._control[flag]
     assert memory.find_global_notes("Oregano")[0]["id"] == old
 

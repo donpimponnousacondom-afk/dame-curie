@@ -44,7 +44,7 @@ import numpy as np
 from config import Config
 from context_budget import SHARED_NOTE_CACHE_CHARS, SHARED_NOTE_CACHE_ROWS, rank_shared_facts
 from context_tokens import token_count
-from note_recall import MAX_SUBJECT_NOTES, NoteQuery, SharedScope, note_order, note_time, rank_room_posts, rank_subject_notes
+from note_recall import MAX_SUBJECT_NOTES, NoteQuery, SharedScope, matching_lesson, note_order, note_time, rank_room_posts, rank_subject_notes
 from error_reporting import bounded_notice, describe_failure
 from conversation_memory import (
     Activity, SUMMARY_BACKOFF_MINUTES, SUMMARY_IDLE_SECONDS, SUMMARY_MAX_WAIT_MINUTES, SUMMARY_SPLIT_MINUTES,
@@ -2512,7 +2512,8 @@ class RAGMemoryManager:
         """Reuse matching evidence without changing its date. Create a fresh ID for new wording."""
         key = self._fact_hash(text)
         existing = self._db.execute(
-            "SELECT id,scope,guild_id,content FROM vectors WHERE kind='ltm' AND channel_id='' "
+            "SELECT id,scope,guild_id,content,json_extract(metadata,'$.source') AS origin "
+            "FROM vectors WHERE kind='ltm' AND channel_id='' "
             "AND content_hash=?", (key,),
         ).fetchone()
         if existing:
@@ -2520,9 +2521,12 @@ class RAGMemoryManager:
                 raise ValueError("the same note key exists outside the global archive")
             if existing["content"] != text:
                 raise ValueError("the note key conflicts with different global wording")
+            if record["action"] == "learn" and existing["origin"] != "tool_lesson":
+                raise ValueError("that wording already belongs to a different global note")
             return existing["id"], False
         mid = uuid.uuid4().hex
-        meta = {"source": "manage_note", "change": record}
+        source = "tool_lesson" if record["action"] == "learn" else "manage_note"
+        meta = {"source": source, "change": record}
         if previous:
             meta["supersedes"] = [previous]
         self._db.execute(
@@ -2536,18 +2540,22 @@ class RAGMemoryManager:
     @staticmethod
     def _note_text(action: str, note_id: str, content: str) -> str:
         """Check the complete edit request before either archive opens a transaction."""
-        if action not in ("save", "replace", "retire"):
-            raise ValueError("action must be save, replace or retire")
-        if not isinstance(note_id, str) or bool(note_id) != (action != "save"):
-            raise ValueError("supply a note_id from search_notes only for replace or retire")
+        if action not in ("save", "replace", "retire", "learn"):
+            raise ValueError("action must be save, replace, retire or learn")
+        if not isinstance(note_id, str):
+            raise ValueError("note_id must be text")
+        if action == "save" and note_id:
+            raise ValueError("save takes no ID")
+        if action in ("replace", "retire") and not note_id:
+            raise ValueError("supply the full note_id from search_notes for replace or retire")
         if not isinstance(content, str):
             raise ValueError("content must be text")
         text = " ".join(content.split())
         if action == "retire":
             if text:
                 raise ValueError("retire takes no content")
-        elif not 1 <= token_count(text) <= MAX_FACT_TOKENS:
-            raise ValueError(f"content must have 1 to {MAX_FACT_TOKENS} tokens")
+        elif not 1 <= (size := token_count(text)) <= MAX_FACT_TOKENS:
+            raise ValueError(f"content has {size} tokens. Use 1 to {MAX_FACT_TOKENS} tokens")
         return text
 
     def manage_global_note(
@@ -2561,11 +2569,14 @@ class RAGMemoryManager:
             self._db.execute("BEGIN IMMEDIATE")
             if note_id:
                 previous = self._db.execute(
-                    "SELECT content FROM vectors WHERE id=? AND kind='ltm' AND scope='global' "
+                    "SELECT content,json_extract(metadata,'$.source') AS origin "
+                    "FROM vectors WHERE id=? AND kind='ltm' AND scope='global' "
                     "AND channel_id='' AND guild_id=''", (note_id,),
                 ).fetchone()
                 if not previous:
                     raise ValueError("this global note is no longer active or the ID is wrong. Search again")
+                if action == "learn" and previous["origin"] != "tool_lesson":
+                    raise ValueError("learn can revise only your own global lesson")
                 if text and previous[0] == text:
                     return "Unchanged", note_id
             new_id, created = self._active_global_note(text, record, note_id) if text else ("", False)
@@ -2579,6 +2590,8 @@ class RAGMemoryManager:
                 )
         if created:
             self._spawn(self._embed_and_store(new_id, text))
+        if action == "learn":
+            return ("Revised lesson" if note_id else "Saved lesson"), new_id
         return {"save": "Saved", "replace": "Replaced", "retire": "Retired"}[action], new_id or note_id
 
     async def edit_long_term_memory(self, memory_id: str, content: str) -> bool:
@@ -2587,7 +2600,7 @@ class RAGMemoryManager:
         ch = self._fact_hash(content)
         cursor = self._db.execute(
             "UPDATE vectors SET content=?, content_hash=?, embedding=NULL, "
-            "metadata=CASE WHEN json_extract(metadata, '$.source')='auto_summary' AND content!=? "
+            "metadata=CASE WHEN json_extract(metadata, '$.source') IN ('auto_summary','tool_lesson') AND content!=? "
             "THEN json_remove(metadata,'$.source','$.source_message_ids','$.source_timestamp',"
             "'$.source_author_ids','$.source_guild_id','$.source_channel_id','$.supersedes') ELSE metadata END "
             "WHERE id=? AND kind='ltm'",
@@ -3286,6 +3299,8 @@ class RAGMemoryManager:
             raise ValueError("only an administrator can replace or retire a shared note")
         if action == "save":
             raise ValueError("save takes no ID. Use a shared note_id only for replace or retire")
+        if action == "learn":
+            raise ValueError("learn can revise only your own global lesson")
         text = self._note_text(action, note_id, content)
         now = _utcnow_iso()
         record = {"actor_id": access.user, "message_id": message_id, "action": action, "time": now}
@@ -4367,9 +4382,12 @@ class RAGMemoryManager:
         candidates = results[: top_k * over_fetch]
         ranked_ids = {row["id"] for row in candidates}
         candidates.extend(hit for mid, hit in direct_hits.items() if mid not in ranked_ids)
+        lesson = matching_lesson(results, note_query) if note_query and kinds == ["ltm"] else None
+        if lesson and lesson["id"] not in ranked_ids and lesson["id"] not in direct_hits:
+            candidates.append(lesson)
         if exclude_negatives:
             candidates = self._without_negative_matches(candidates, rows)
-        if not direct_hits:
+        if not direct_hits and not lesson:
             return candidates[:top_k]
         available = {hit["id"] for hit in candidates}
         direct = [mid for mid in direct_ids if mid in available and mid in direct_hits][:MAX_SUBJECT_NOTES]
@@ -4377,6 +4395,9 @@ class RAGMemoryManager:
             {**direct_hits[mid], **({"topic_anchor": anchors[mid]} if anchors else {"subject_match": True})}
             for mid in direct
         ]
+        if lesson and lesson["id"] in available and lesson["id"] not in direct:
+            selected.append({**lesson, "lesson_match": True})
+            direct.append(lesson["id"])
         selected.extend(hit for hit in candidates if hit["id"] in ranked_ids and hit["id"] not in direct)
         return selected[:top_k]
 
