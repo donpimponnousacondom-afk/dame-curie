@@ -152,6 +152,8 @@ def rank_subject_notes(
             meta = json.loads(row["metadata"] or "{}")
             if not isinstance(meta, dict):
                 raise ValueError("the metadata must be an object")
+            if meta.get("source") == "tool_lesson":
+                continue
             cited = meta.get("source_guild_id") == guild and bool(
                 found.intersection(meta.get("source_author_ids", ()))
             )

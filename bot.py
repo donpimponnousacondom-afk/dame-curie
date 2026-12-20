@@ -12450,13 +12450,13 @@ class DameCurieBot(commands.Bot):
                 messages.insert(
                     catalog_index + 1, {"role": "system", "content": snip}
                 )
-            turn.review_recovery = bool(turn.failure_notice_sequence or turn_failures or turn.review_recovery)
+            turn.review_recovery = bool(turn_failures) or turn.review_recovery
             check = recovery_check(turn, visible_tool_names, self._control)
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
             )
             # Keep the fitted base for later rounds. Each request gets at most one current check.
-            messages = initial_prompt[:-1] if check else initial_prompt
+            messages = initial_prompt[:-1] if check and initial_prompt[-1]["content"] is RECOVERY_CHECK else initial_prompt
             if turn.status:
                 turn.status.stage = "Waiting for a response."
             await self._acquire_ai_slot(
@@ -14871,6 +14871,10 @@ class DameCurieBot(commands.Bot):
             return out
 
         total = measure()
+        # If the first request is full, keep the error and the user's input ahead of optional guidance.
+        if total > budget and not tail_tokens and out and out[-1].get("content") is RECOVERY_CHECK:
+            total -= message_tokens(out.pop())
+            total = measure()
         if total <= budget and tail_tokens <= TOOL_TAIL_MAX_TOKENS:
             return accepted()
         history_index = next(
@@ -15918,9 +15922,6 @@ class DameCurieBot(commands.Bot):
         messages.append({"role": "system", "content": details})
         messages.append({"role": "system", "content": AudioInputStatus.render(audio_input_enabled(self))})
         if memory_gaps:
-            gap_turn = current_foreground_turn()
-            if gap_turn is not None and not JOB_TURN.get():
-                gap_turn.review_recovery = True
             messages.append({
                 "role": "system",
                 "content": TURN_FAILURE_HEADER
@@ -15930,9 +15931,11 @@ class DameCurieBot(commands.Bot):
         notice_sequence, notices = self._failure_notices.pending(channel_id)
         if notices is not None:
             messages.append({"role": "system", "content": notices})
-            notice_turn = current_foreground_turn()
-            if notice_turn is not None:
-                notice_turn.failure_notice_sequence = notice_sequence
+        # An edit can replace the whole prompt before the first request.
+        notice_turn = current_foreground_turn()
+        if notice_turn is not None and not JOB_TURN.get():
+            notice_turn.failure_notice_sequence = notice_sequence
+            notice_turn.review_recovery = bool(memory_gaps or notices)
         # The live message is appended as a final user turn below. The
         # historical channel turns above give the model full context of
         # who-said-what, but per the persona rules the bot only RESPONDS

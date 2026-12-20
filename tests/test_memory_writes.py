@@ -166,17 +166,47 @@ def test_a_lesson_can_be_found_revised_and_retired_after_restart(
         reopened._db.close()
 
 
+def test_replace_then_learn_keeps_one_active_lesson(admin: SimpleNamespace) -> None:
+    """A general edit must preserve the method so a later correction can use its returned ID."""
+    from turn_budget import ForegroundTurn, reset_foreground_turn, set_foreground_turn
+
+    assert "Saved lesson" in change(admin, action="learn", content="Poster export. Use a fixed canvas.")
+    first, = admin.memory.find_global_notes("poster")
+    turn = ForegroundTurn.from_controls({})
+    turn.review_recovery = True
+    token = set_foreground_turn(turn)
+    try:
+        result = change(admin, action="replace", note_id=first["id"], content="Poster export. Check dimensions.")
+    finally:
+        reset_foreground_turn(token)
+    second, = admin.memory.find_global_notes("poster")
+    assert second["id"] in result and second["source"] == "tool_lesson"
+    assert not turn.review_recovery
+    corrected = "Poster export. Set a fixed width and verify the height."
+    assert "Revised lesson" in change(admin, action="learn", note_id=second["id"], content=corrected)
+    final, = admin.memory.find_global_notes("poster")
+    assert final["content"] == corrected and final["source"] == "tool_lesson"
+    for row, previous, action in ((second, first, "replace"), (final, second, "learn")):
+        saved = admin.memory._db.execute("SELECT metadata FROM vectors WHERE id=?", (row["id"],)).fetchone()
+        meta = json.loads(saved["metadata"])
+        assert meta["change"]["action"] == action and meta["supersedes"] == [previous["id"]]
+
+
 def test_learning_cannot_claim_an_existing_fact_or_change_its_scope(admin: SimpleNamespace) -> None:
     """An ID or a wording collision must not transfer authorship."""
     admin._control["cross_context_enabled"] = True
     assert "Saved" in change(admin, action="save", content="Clover is a ferry.")
-    assert "Saved lesson" in change(admin, action="learn", content="Keep dimensions during poster export.")
+    method = "Keep dimensions during poster export."
+    assert "Saved lesson" in change(admin, action="learn", content=method)
     lesson = admin.memory.find_global_notes("poster")[0]["id"]
     before = admin.memory._db.total_changes
+    assert "already belongs" in change(admin, action="save", content=method)
     for phrase in ("Clover", "Oregano"):
         fact = admin.memory.find_global_notes(phrase)[0]
+        assert "already belongs" in change(admin, action="replace", note_id=fact["id"], content=method)
         assert "only your own" in change(admin, action="learn", note_id=fact["id"], content="Another method.")
         assert "already belongs" in change(admin, action="learn", note_id=lesson, content=fact["content"])
+        assert "already belongs" in change(admin, action="replace", note_id=lesson, content=fact["content"])
         assert "already belongs" in change(admin, action="learn", content=fact["content"])
     assert "only your own" in change(admin, action="learn", note_id="shared:1", content="Different.")
     assert admin.memory._db.total_changes == before

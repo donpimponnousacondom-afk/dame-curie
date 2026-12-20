@@ -273,6 +273,26 @@ def test_one_applicable_lesson_can_survive_a_crowded_archive(
     assert all("Python" in hit["content"] for hit in hits)
 
 
+def test_lessons_do_not_take_speaker_priority(archive: rag.RAGMemoryManager) -> None:
+    """A person's name can also name a tool. Keep unrelated methods below the similarity cutoff."""
+    from note_recall import NoteQuery
+
+    archive._db.execute("UPDATE vectors SET author='Blender' WHERE id='50'")
+    archive._db.execute(
+        "UPDATE vectors SET metadata=?, content='Blender preview method ' || id WHERE id IN ('n0','n1')",
+        (json.dumps({"source": "tool_lesson"}),),
+    )
+    archive._db.execute("UPDATE vectors SET content='Blender introduced the club.' WHERE id='n2'")
+    hits = asyncio.run(
+        archive.rag_search(
+            "python", kinds=["ltm"], guild_id="20", top_k=3, min_similarity=0.8,
+            note_query=NoteQuery("Blender?", set(), set()),
+        )
+    )
+    assert hits[0]["id"] == "n2" and hits[0]["subject_match"]
+    assert len(hits) == 3 and all("Python" in hit["content"] for hit in hits[1:])
+
+
 @pytest.mark.parametrize("warm", [False, True])
 def test_a_relevant_lesson_survives_the_final_note_limit(
     archive: rag.RAGMemoryManager, warm: bool

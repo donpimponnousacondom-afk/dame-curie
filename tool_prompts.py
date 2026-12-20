@@ -5,11 +5,12 @@ from tool_schemas import TOOL_DISCOVERY_GROUPS, contract_groups, result_contract
 
 RECOVERY_CHECK = (
     "Recovery check. Was a failure costly or likely to recur? If so, search_notes now by one short term. "
-    "Skip routine mistakes and known fixes. Wait for a tool result that proves the fix worked. "
-    'Then use manage_note(action="learn") before final delivery, even unasked. Revise a matching lesson by ID. '
-    'One global method, under 100 tokens. "<Original task from first input type to final output type>. '
-    'Failed setup: <key flags and limits in original order>. Observed: <verbatim symptom of that step only>. '
-    'Worked: <tested steps>." Never infer the cause. Omit paths, private or test details and shell exit codes.'
+    "Skip routine mistakes and known fixes. Verify the exact result you will deliver, including file path and size. "
+    'Once a tool proves the fix, use manage_note(action="learn") before final delivery, even unasked. '
+    'Revise a matching lesson by ID. Keep verified details. One global method in about 40 words: '
+    '"<Original input type> to <output type>. Tried <flags in order>. Saw <exact symptom>. Worked <tested steps>." '
+    "Copy parameter names and order exactly or use prose. Omit guessed causes, blanket rules, exit codes, paths, "
+    "private and test details."
 )
 
 

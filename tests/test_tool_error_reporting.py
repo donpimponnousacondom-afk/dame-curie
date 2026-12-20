@@ -174,7 +174,7 @@ def test_shell_private_spool_retains_output_beyond_model_cap(incidents, monkeypa
     result = asyncio.run(run())
     assert isinstance(result, ToolFailure)
     assert "... (truncated)" in result
-    assert result.endswith("[exit code: 7]")
+    assert result.startswith("[exit code: 7]\n")
     assert "STDOUT-END" not in result
     incident = incidents.get(0)
     assert stdout_body.decode() in incident.details
@@ -417,7 +417,7 @@ def test_capture_io_failure_keeps_nonzero_shell_feedback(root_incidents, monkeyp
     tool = bot_tools.ShellTool(tool_bot())
     spool_state.fault = fault
     actual = asyncio.run(completed_shell(monkeypatch, tool, b"stdout tail", b"stderr tail", 7))
-    assert actual == "stdout tail\n[stderr] stderr tail\n[exit code: 7]"
+    assert actual == "[exit code: 7]\nstdout tail\n[stderr] stderr tail"
     assert isinstance(actual, ToolFailure)
     incident = root_incidents.get(0)
     assert "stdout tail" in incident.details and "stderr tail" in incident.details

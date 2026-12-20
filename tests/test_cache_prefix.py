@@ -113,6 +113,29 @@ def test_a_failure_notice_invites_review_only_while_visible(
     assert "Recovery check" not in json.dumps(clean["messages"])
 
 
+def test_an_edit_discards_the_previous_recovery_check(cache_bot: SimpleNamespace) -> None:
+    """An edit rebuilds the prompt. A failure from the discarded build must stay out of the request."""
+    from test_prompt_tiers import _Memory
+
+    cache_bot._is_admin = lambda uid: uid == 7
+    cache_bot._control["long_term_memory_enabled"] = True
+    cache_bot.memory = _Memory()
+    cache_bot.memory.compaction_status.side_effect = [RuntimeError("discarded query"), "No compaction receipts here."]
+    session = FakeSequenceSession([FakeResponse()])
+    cache_bot.ai_provider._session = session
+    request, edited = Message(), Message()
+    request.mentions = edited.mentions = []
+    edited.content = "Latest text"
+    cache_bot._begin_inflight_context = lambda *_: {"message_ids": set(), "latest_message": edited, "latest_media": [], "version": 1}
+    cache_bot._apply_inflight_refresh = DameCurieBot._apply_inflight_refresh.__get__(cache_bot)
+    asyncio.run(DameCurieBot._handle_message(cache_bot, request))
+    assert cache_bot.memory.compaction_status.call_count == 2
+    assert len(session.payloads) == 1
+    messages = json.dumps(session.payloads[0]["messages"])
+    assert "Latest text" in messages and "discarded query" not in messages
+    assert "Recovery check" not in messages
+
+
 def test_discovery_appends_native_schemas(cache_bot: SimpleNamespace) -> None:
     """Two discoveries preserve each earlier schema in its original position."""
     responses = []

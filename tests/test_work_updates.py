@@ -794,6 +794,61 @@ def test_recovery_is_a_choice_on_existing_requests_at_http(
     assert "Recovery check" not in str(bot.memory.add_to_channel_memory.await_args_list)
 
 
+def test_recovery_check_never_displaces_the_original_error(recovery_bot: SimpleNamespace) -> None:
+    """Keep the live input and failure across rounds even with no spare base tokens."""
+    from context_tokens import schema_tokens, token_count
+    from error_reporting import TURN_FAILURE_HEADER
+
+    bot, request = recovery_bot, Message()
+    cause = "The reply parent was unavailable."
+    bot._ensure_reply_chain_resolved.return_value = cause
+    notice = f"{TURN_FAILURE_HEADER}\n- {cause}"
+    del bot.tools["post_update"]  # Keep the measured catalog identical inside and outside the turn.
+    tools = bot._build_openai_tools(message=request)
+    bot._control["prompt_context_tokens"] = schema_tokens(tools) + token_count("hello") + token_count(notice)
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call("shell", command="inspect")]),
+        ProviderResult("Done."),
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    first, follow = bot._generate_response.await_args_list
+    assert first.args[0] == [{"role": "user", "content": "hello"}, {"role": "system", "content": notice}]
+    assert follow.args[0][:2] == first.args[0]
+    assert follow.args[0][-1]["content"].startswith("Recovery check")
+
+
+def test_shell_failure_survives_both_history_limits_at_http(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the exit code in both the newest result and its shortened replay after another tool call."""
+    bot = recovery_bot
+    shell = bot_tools.ShellTool(bot)
+    bot.tools["shell"] = shell
+    output = b"render step 1\n" * 10_000
+    shell._run_shell_command = AsyncMock(side_effect=[(output, b"", 7), (b"ok", b"", 0)])
+    monkeypatch.setattr(bot_tools, "capture_incident", Mock(return_value=None))
+    responses = []
+    for i, command in enumerate(("render", "inspect")):
+        call = tool_call("shell", command=command)
+        call["id"] = f"op-{i}"
+        assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+        response = FakeResponse()
+        response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
+        responses.append(response)
+    session = FakeSequenceSession([*responses, FakeResponse()])
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model")
+    provider.available = True
+    provider._session = session
+    bot._generate_response = provider.generate_response
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert len(session.payloads) == 3
+    for payload in session.payloads[1:]:
+        receipt = next(m["content"] for m in payload["messages"] if m.get("tool_call_id") == "op-0")
+        assert "[exit code: 7]" in receipt and "render step 1" in receipt
+        assert "tokens truncated" in receipt
+        assert payload["messages"][-1]["content"].startswith("Recovery check")
+
+
 @pytest.mark.parametrize("mode", ["no search", "no write", "no global", "success"])
 def test_no_recovery_prompt_without_authority_or_failure(
     recovery_bot: SimpleNamespace, mode: str

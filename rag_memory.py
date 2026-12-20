@@ -2508,7 +2508,7 @@ class RAGMemoryManager:
         self._spawn(self._embed_and_store(mid, content))
         return mid, True
 
-    def _active_global_note(self, text: str, record: dict, previous: str) -> tuple[str, bool]:
+    def _active_global_note(self, text: str, record: dict, previous: str, *, lesson: bool) -> tuple[str, bool]:
         """Reuse matching evidence without changing its date. Create a fresh ID for new wording."""
         key = self._fact_hash(text)
         existing = self._db.execute(
@@ -2521,11 +2521,11 @@ class RAGMemoryManager:
                 raise ValueError("the same note key exists outside the global archive")
             if existing["content"] != text:
                 raise ValueError("the note key conflicts with different global wording")
-            if record["action"] == "learn" and existing["origin"] != "tool_lesson":
+            if lesson != (existing["origin"] == "tool_lesson"):
                 raise ValueError("that wording already belongs to a different global note")
             return existing["id"], False
         mid = uuid.uuid4().hex
-        source = "tool_lesson" if record["action"] == "learn" else "manage_note"
+        source = "tool_lesson" if lesson else "manage_note"
         meta = {"source": source, "change": record}
         if previous:
             meta["supersedes"] = [previous]
@@ -2565,6 +2565,7 @@ class RAGMemoryManager:
         text = self._note_text(action, note_id, content)
         now = _utcnow_iso()
         record = {"actor_id": actor, "message_id": message_id, "action": action, "time": now}
+        lesson = action == "learn"
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             if note_id:
@@ -2577,9 +2578,11 @@ class RAGMemoryManager:
                     raise ValueError("this global note is no longer active or the ID is wrong. Search again")
                 if action == "learn" and previous["origin"] != "tool_lesson":
                     raise ValueError("learn can revise only your own global lesson")
+                if action == "replace":
+                    lesson = previous["origin"] == "tool_lesson"
                 if text and previous[0] == text:
                     return "Unchanged", note_id
-            new_id, created = self._active_global_note(text, record, note_id) if text else ("", False)
+            new_id, created = self._active_global_note(text, record, note_id, lesson=lesson) if text else ("", False)
             if not note_id and not created:
                 return "Already saved", new_id
             if note_id:
@@ -2590,7 +2593,7 @@ class RAGMemoryManager:
                 )
         if created:
             self._spawn(self._embed_and_store(new_id, text))
-        if action == "learn":
+        if lesson:
             return ("Revised lesson" if note_id else "Saved lesson"), new_id
         return {"save": "Saved", "replace": "Replaced", "retire": "Retired"}[action], new_id or note_id
 

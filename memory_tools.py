@@ -180,7 +180,7 @@ class ManageNoteTool(Tool):
             if isinstance(exc, sqlite3.Error):
                 capture_incident("tool.ManageNoteTool", detail, exception=exc)
             return f"Error changing a {kind} note: {detail}"
-        if action == "learn" and not JOB_TURN.get():
+        if (action == "learn" or result == "Revised lesson") and not JOB_TURN.get():
             turn = current_foreground_turn()
             if turn is not None:
                 turn.review_recovery = False

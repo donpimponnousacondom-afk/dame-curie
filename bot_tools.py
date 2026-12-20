@@ -5662,7 +5662,8 @@ class ShellTool(Tool):
         if max_out and len(combined) > max_out:
             combined = combined[:max_out] + "\n... (truncated)"
         if exit_code != 0:
-            combined += f"\n[exit code: {exit_code}]"
+            # The history budget can keep only the beginning of a long result.
+            combined = f"[exit code: {exit_code}]\n{combined}".rstrip()
 
         result = combined if combined else "(command produced no output)"
 
