@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from bot import DameCurieBot
-from bot_tools import MoreToolsTool
+from bot import DameCurieBot, ToolCircuitBreaker
+from bot_tools import MoreToolsTool, YouTubeTool
 from providers import OpenAICompatibleProvider
 from test_foreground_observability import Message, configure_dispatch, tool_call
 from test_foreground_observability import foreground_bot as foreground_bot
@@ -32,6 +32,7 @@ def cache_bot(foreground_bot: SimpleNamespace) -> SimpleNamespace:
         disabled_tools=["chess_move"],
     )
     bot.user.display_name = bot.bot_name
+    bot._tool_breaker = ToolCircuitBreaker()
     bot._drugged_until = {}
     bot._recent_users = {}
     bot.memory = FakeMemory()
@@ -111,6 +112,38 @@ def test_a_failure_notice_invites_review_only_while_visible(
     assert alerted["messages"][-1]["content"].startswith("Recovery check")
     assert "upstream refused a batch" not in json.dumps(clean["messages"])
     assert "Recovery check" not in json.dumps(clean["messages"])
+
+
+def test_automatic_catalog_failure_reaches_recovery(
+    cache_bot: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A returned playlist error needs the same recovery guidance as an exception."""
+    from test_prompt_tiers import _Memory
+
+    bot = cache_bot
+    bot._is_admin = lambda uid: uid == 7
+    bot._control["long_term_memory_enabled"] = True
+    bot.memory = _Memory()
+    youtube = YouTubeTool(bot)
+    youtube._dump_playlist = AsyncMock(return_value={"error": "playlist unavailable"})
+    bot.tools["youtube"] = youtube
+    session = FakeSequenceSession([FakeResponse(), FakeResponse()])
+    bot.ai_provider._session = session
+    request = Message()
+    request.mentions = []
+    request.content = "Check https://www.youtube.com/playlist?list=PLabc123"
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    for _ in range(bot._tool_breaker.threshold):
+        bot._tool_breaker.record_failure("search_notes")
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == 2
+    assert youtube._dump_playlist.await_count == 2
+    for index, payload in enumerate(session.payloads):
+        messages = payload["messages"]
+        assert json.dumps(messages).count("Error listing YouTube playlist: playlist unavailable") == 1
+        assert ("Recovery check" in json.dumps(messages)) is (index == 0)
+        assert payload["provider"] == ROUTE
+    assert "Error listing YouTube playlist: playlist unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("source", ["error", "extraction", "skipped"])

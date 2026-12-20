@@ -868,7 +868,58 @@ def test_shell_breaker_uses_command_status(
         bot, Message(), "shell", {"command": "render"}, disabled=set(), compatible={"shell"},
     ))
     assert "Error: invalid input" in result
+    assert not bot._tool_breaker.is_open("shell")
+    # Only a successful command clears the previous failure. A timeout still counts.
+    shell._run_shell_command.side_effect = TimeoutError()
+    timed_out = asyncio.run(DameCurieBot._execute_tool_by_name(
+        bot, Message(), "shell", {"command": "inspect"}, disabled=set(), compatible={"shell"},
+    ))
+    assert "Command timed out" in timed_out
     assert bot._tool_breaker.is_open("shell") is bool(exit_code)
+
+
+def test_nonzero_exits_leave_the_shell_available_for_recovery(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five probes can return no match. The model must still be able to run its fix."""
+    bot = recovery_bot
+    shell = bot_tools.ShellTool(bot)
+    bot.tools["shell"] = shell
+    probes = bot._tool_breaker.threshold
+    shell._run_shell_command = AsyncMock(side_effect=[(b"", b"", 1)] * probes + [(b"fixed", b"", 0)])
+    monkeypatch.setattr(bot_tools, "capture_incident", Mock(return_value=None))
+    bot._control["max_tool_iterations"] = probes + 2
+    commands = [f"test -f file{i}" for i in range(probes)] + ["render"]
+    responses = []
+    for i, command in enumerate(commands):
+        call = tool_call("shell", command=command)
+        call["id"] = f"op-{i}"
+        responses.append(ProviderResult("", tool_calls=[call]))
+    bot._generate_response = AsyncMock(side_effect=[*responses, ProviderResult("Done.")])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert shell._run_shell_command.await_count == len(commands)
+    requests = bot._generate_response.await_args_list
+    assert all(call.args[0][-1]["content"].startswith("Recovery check") for call in requests[1:])
+    assert "Tool shell: fixed" in json.dumps(requests[-1].args[0])
+
+
+@pytest.mark.parametrize("name", ["search_notes", "manage_note"])
+def test_recovery_pauses_when_a_note_tool_fails(recovery_bot: SimpleNamespace, name: str) -> None:
+    """The last failure must still reach the model. Do not request an unavailable tool."""
+    bot = recovery_bot
+    for _ in range(bot._tool_breaker.threshold - 1):
+        bot._tool_breaker.record_failure(name)
+    bot.tools[name].execute = AsyncMock(return_value="Error: note storage unavailable")
+    params = {"query": "export"} if name == "search_notes" else {"action": "learn", "content": "A method."}
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call(name, **params)]),
+        ProviderResult("Could not check the note."),
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._tool_breaker.is_open(name)
+    messages = bot._generate_response.await_args_list[1].args[0]
+    assert "Error: note storage unavailable" in json.dumps(messages)
+    assert "Recovery check" not in json.dumps(messages)
 
 
 def test_recovery_sees_the_tool_attachment_limit(recovery_bot: SimpleNamespace) -> None:

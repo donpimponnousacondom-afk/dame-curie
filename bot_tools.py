@@ -66,6 +66,10 @@ class ShellOutput(str):
     """A command succeeded. Its output can start with an error example."""
 
 
+class ShellCommandFailure(ToolFailure):
+    """The command exited with a nonzero status, but the shell itself worked."""
+
+
 class ShellDiagnosticCapture:
     def __init__(self, command: str):
         self.command = command
@@ -5682,7 +5686,7 @@ class ShellTool(Tool):
             if sent_files:
                 result += f"\nSent files: {', '.join(sent_files)}"
 
-        return ToolFailure(result, incident_id) if exit_code != 0 else ShellOutput(result)
+        return ShellCommandFailure(result, incident_id) if exit_code != 0 else ShellOutput(result)
 
     @staticmethod
     def _parse_file_list(files: str) -> list[str]:
@@ -6891,9 +6895,10 @@ class YouTubeTool(Tool):
             return cached
         data = await self._dump_playlist(url, limit)
         if data.get("error") and not data.get("entries"):
-            return (
+            return ToolFailure(
                 f"Error listing YouTube {kind}: {data['error']}\n"
-                "If this is a 429 / bot check, wait and retry; cookies may need a refresh."
+                "If this is a 429 / bot check, wait and retry; cookies may need a refresh.",
+                None,
             )
         text = self._format_catalog(kind, data, limit)
         self._cache_set(cache_key, text)

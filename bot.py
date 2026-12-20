@@ -301,6 +301,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     ServerSetupTool,
     SetActivityTool,
     SetNicknameTool,
+    ShellCommandFailure,
     ShellOutput,
     ShellTool,
     SleepTool,
@@ -1332,12 +1333,13 @@ def image_or_caption_delivered(result: str) -> bool:
     )
 
 
-def recovery_check(turn: ForegroundTurn, names: Collection[str], control: dict) -> list[dict[str, str]]:
+def recovery_check(turn: ForegroundTurn, names: Collection[str], bot: DameCurieBot) -> list[dict[str, str]]:
     """Keep the decision with the model on existing requests that can search and write global notes."""
-    if not turn.review_recovery or not control.get("tools_enabled", True):
+    if not turn.review_recovery or not bot._control.get("tools_enabled", True) or not note_limits(bot._control)[0]:
         return []
-    if "manage_note" not in names or "search_notes" not in names or not note_limits(control)[0]:
-        return []
+    for name in ("manage_note", "search_notes"):
+        if name not in names or bot._tool_breaker.is_open(name):
+            return []
     return [{"role": "system", "content": RECOVERY_CHECK}]
 
 
@@ -12127,15 +12129,17 @@ class DameCurieBot(commands.Bot):
                 async def _exec_yt(u):
                     try:
                         res = await self.tools["youtube"].execute(message, url=u)
-                        return (u, res)
+                        if not isinstance(res, ToolFailure):
+                            return (u, res)
+                        failure = f"Tool youtube (auto): {res}"
                     except Exception as e:
                         failure = (
                             f"Automatic YouTube lookup of {redact_sensitive_text(u)} failed "
                             f"({describe_failure(e)}). No result was retrieved for this link."
                         )
-                        logger.warning(failure)
-                        pre_failures.append(failure)
-                        return (u, None)
+                    logger.warning(redact_sensitive_text(failure))
+                    pre_failures.append(failure)
+                    return (u, None)
 
                 if yt_urls:
                     yt_tasks = [_exec_yt(u) for u in yt_urls[:3]]
@@ -12455,7 +12459,7 @@ class DameCurieBot(commands.Bot):
             turn.review_recovery = (
                 turn.review_recovery or bool(turn_failures or media_error) or any(item.get("error") for item in media)
             )
-            check = recovery_check(turn, visible_tool_names, self._control)
+            check = recovery_check(turn, visible_tool_names, self)
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
             )
@@ -12715,7 +12719,7 @@ class DameCurieBot(commands.Bot):
                 # whole rounds so an assistant turn is never separated from
                 # the role=tool messages holding its tool_call_ids.
                 # The check belongs only to this request. Leave the tool receipts unchanged.
-                check = recovery_check(turn, visible_tool_names, self._control)
+                check = recovery_check(turn, visible_tool_names, self)
                 conversation_tail = trim_tool_tail(
                     conversation_tail,
                     max_messages=TOOL_TAIL_MAX_MESSAGES - len(check),
@@ -13367,14 +13371,16 @@ class DameCurieBot(commands.Bot):
                 logger.info("Tool %s finished: %d chars", name, len(result_text))
                 if isinstance(raw, ImageGuide):
                     is_guide = True
-                elif (name == "shell" and failed) or (
-                    not isinstance(raw, ShellOutput) and result_text.startswith("Error")
-                ):
-                    if name != "shell":
-                        failed = True
-                    self._tool_breaker.record_failure(name)
-                else:
-                    self._tool_breaker.record_success(name)
+                elif not isinstance(raw, ShellCommandFailure):
+                    # An ordinary nonzero exit neither opens nor resets the shell breaker.
+                    if (name == "shell" and failed) or (
+                        not isinstance(raw, ShellOutput) and result_text.startswith("Error")
+                    ):
+                        if name != "shell":
+                            failed = True
+                        self._tool_breaker.record_failure(name)
+                    else:
+                        self._tool_breaker.record_success(name)
         except Exception as e:
             logger.error(
                 f"Tool execution error for {name}: {bounded_notice(describe_failure(e))}\n{traceback.format_exc()}"
