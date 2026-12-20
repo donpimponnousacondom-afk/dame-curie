@@ -33,7 +33,7 @@ import uuid
 import discord
 from discord import Activity, File, Message, Status
 from tool_policy import tool_authorized
-from tool_schemas import TOOL_DISCOVERY_GROUPS, image_features, image_model_choices
+from tool_schemas import TOOL_DISCOVERY_GROUPS, ImageGuide, image_features, image_model_catalog, image_model_choices
 from turn_budget import current_tool_groups
 from tools import Tool
 from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text, register_secrets
@@ -1244,31 +1244,14 @@ class ImageGeneratorTool(Tool):
     def get_description(self) -> str:
         """Describe image actions and live model choices for text catalogs."""
         cfg = getattr(getattr(self, "bot", None), "config", None)
-        models = image_model_choices(cfg)
-        if len(models) > 1:
-            catalog = [
-                f"Choose model by task unless the user specifies one. Use the full ID. Default is {cfg.IMAGE_GEN_MODEL}."
-            ]
-        elif models:
-            catalog = ["The operator selects the image model."]
-        else:
-            catalog = ["No image models are configured. Set IMAGE_GEN_MODELS and IMAGE_GEN_MODEL."]
-        for model, guidance in models.items():
-            features = image_features(cfg, model)
-            options = [f"output_format={fmt}" for fmt in sorted(features & {"svg", "gif"})]
-            if "markup" in features:
-                options.append("markup")
-            suffix = f" ({', '.join(options)})" if options else ""
-            catalog.append(f"{model}{suffix}: {guidance}")
         return (
-            "Describe the image or edit in prompt. The operator sets quality. "
-            + "\n".join(catalog) + "\n"
-            "For an edit, describe the changes to make; provide an image URL or a local path, "
-            "or up to four references. If image is None, attachments are used; image='' generates from scratch. "
-            "By default, generate/edit and save a local/public image WITHOUT posting it. "
-            "Present it using send_file(path=..., caption=...) or an image-preview link. Set auto_send=true "
-            "only to post immediately; __IMAGE_SENT__ means already sent, so do not resend its URL or add "
-            "commentary unless another task needs a response."
+            'Generate or edit directly. For help with special options use prompt="" alone. '
+            'Any prompt text starts generation. Omit image to use attachments. '
+            'Use image="" to start fresh or supply up to four URLs or paths for edits. '
+            'The operator sets quality.\n'
+            "By default save only. Share via send_file(path=..., caption=...) or a preview link. "
+            "auto_send=true posts immediately. Never resend after __IMAGE_SENT__.\n"
+            f"{image_model_catalog(cfg)}"
         )
 
     async def _load_one(self, ref: str) -> tuple[bytes | None, str]:
@@ -1473,13 +1456,17 @@ class ImageGeneratorTool(Tool):
         markup: str | None = None,
         **kwargs: object,
     ) -> str:
-        """Generate or edit one image through the configured native endpoint."""
-        if not prompt:
-            return "Error: prompt parameter is required"
+        """Return local help for an empty prompt, or generate or edit one image."""
         # Autonomy can pass the target post along with the tool arguments.
         unknown = kwargs.keys() - {"target_message_id", "message_id", "explanation"}
         if unknown:
             return "Error: unknown image_generator arguments: " + ", ".join(sorted(unknown))
+        if not isinstance(prompt, str) or (prompt and not prompt.strip()):
+            return 'Error: prompt parameter is required. For help pass prompt="" alone.'
+        if prompt == "":
+            options = (image, model, quality, output_format, frame_count, frame_duration_ms, markup)
+            if auto_send or any(value is not None for value in options):
+                return 'Error: prompt="" is for help only. Supply a prompt to use image options.'
         cfg = self.bot.config
         config_error = getattr(cfg, "IMAGE_GEN_CONFIG_ERROR", "")
         if config_error:
@@ -1498,6 +1485,8 @@ class ImageGeneratorTool(Tool):
             error = "Error: quality must match the operator-configured image profile"
         if not error and not base.strip().rstrip("/"):
             error = "Error: image generation is not configured (set IMAGE_GEN_BASE_URL explicitly)"
+        if not error and prompt == "":
+            return ImageGuide.for_profile(cfg)
         feature_fields: dict = {}
         if not error:
             feature_fields, error = self._feature_fields(

@@ -18,7 +18,7 @@ from bot_tools import close_shared_session
 from config import parse_ai_settings
 from provider_reload import apply_provider_reload, provider_round
 from test_autonomy_engine import _engine
-from test_image_features import OVERLAY_URI, PNG, SVG
+from test_image_features import GIF, OVERLAY_URI, PNG, SVG
 from test_warm_ai_settings import IMAGES, _edit
 from test_warm_ai_settings import image_http as image_http
 from test_warm_ai_settings import queen as queen
@@ -37,6 +37,10 @@ CHOICES = IMAGES | {
     "IMAGE_GEN_FEATURES": json.dumps({DETAIL: ["svg"], FAST: ["svg"]}),
     "IMAGE_GEN_SVG_MODEL": "synthetic-author",
 }
+ANIMATED = CHOICES | {
+    "IMAGE_GEN_FEATURES": json.dumps({model: ["svg", "gif"] for model in MODELS}),
+}
+OUTPUTS = {"png": PNG, "svg": SVG, "gif": GIF}
 
 
 def test_catalogs_show_choices_and_features_only_when_enabled(
@@ -133,7 +137,7 @@ async def _send_image_request(
     message: SimpleNamespace,
     model: str,
     edit: bool,
-    vector: bool,
+    extension: str,
 ) -> tuple[str, list[tuple[str, str, dict]]]:
     """Keep the loopback server and real HTTP session on the same event loop."""
     received: list[tuple[str, str, dict]] = []
@@ -147,25 +151,26 @@ async def _send_image_request(
             {
                 "model": model.split("/", 1)[1],
                 "quality": "high",
-                "data": [
-                    {"b64_json": base64.b64encode(SVG if vector else PNG).decode()}
-                ],
+                "data": [{"b64_json": base64.b64encode(OUTPUTS[extension]).decode()}],
             }
         )
 
     app = web.Application()
     app.router.add_post("/v1/images/{operation}", respond)
     async with TestServer(app) as server:
-        _edit(queen, **(CHOICES | {"IMAGE_GEN_BASE_URL": str(server.make_url("/v1"))}))
+        _edit(queen, **(ANIMATED | {"IMAGE_GEN_BASE_URL": str(server.make_url("/v1"))}))
         assert apply_provider_reload(queen)
+        options = {} if extension == "png" else {"output_format": extension}
+        if extension == "gif" and edit:
+            options.update(frame_count=12, frame_duration_ms=100)
         try:
             result = await queen.tools["image_generator"].execute(
                 message,
                 prompt="a lantern",
                 model=model,
                 image=OVERLAY_URI if edit else "",
-                output_format="svg" if vector else None,
                 auto_send=edit,
+                **options,
             )
         finally:
             await close_shared_session()
@@ -174,18 +179,18 @@ async def _send_image_request(
 
 @pytest.mark.parametrize("model", [DETAIL, FAST])
 @pytest.mark.parametrize("edit", [False, True])
-@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.parametrize("extension", OUTPUTS)
 def test_native_images_on_the_wire(
     queen: DameCurieBot,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     model: str,
     edit: bool,
-    vector: bool,
+    extension: str,
 ) -> None:
     """Exercise both real HTTP paths, the saved file, its sidecar and single delivery."""
     caplog.set_level(logging.INFO, logger="bot_tools")
-    raw = SVG if vector else PNG
+    raw = OUTPUTS[extension]
     reported = model.split("/", 1)[1]
     message = SimpleNamespace(
         attachments=[], channel=SimpleNamespace(id=42, send=AsyncMock())
@@ -196,7 +201,7 @@ def test_native_images_on_the_wire(
     queen.config.DAME_CURIE_IMAGE_PUBLIC_BASE_URL = "https://images.example.test"
     queen._current_progress_by_channel = {}
     result, received = asyncio.run(
-        _send_image_request(queen, message, model, edit, vector)
+        _send_image_request(queen, message, model, edit, extension)
     )
     payload = {
         "model": model,
@@ -204,8 +209,12 @@ def test_native_images_on_the_wire(
         "quality": "high",
         **json.loads(IMAGES["IMAGE_GEN_EXTRA_BODY"]),
     }
-    if vector:
+    if extension == "svg":
         payload.update(output_format="svg", svg={"model": "synthetic-author"})
+    elif extension == "gif":
+        payload["output_format"] = "gif"
+        if edit:
+            payload.update(frame_count=12, frame_duration_ms=100)
     if edit:
         payload["images"] = [{"image_url": OVERLAY_URI}]
     operation = "edits" if edit else "generations"
@@ -214,7 +223,6 @@ def test_native_images_on_the_wire(
     ]
     assert queen.config.IMAGE_GEN_MODEL == DETAIL
     assert not result.startswith("Error")
-    extension = "svg" if vector else "png"
     (saved,) = (tmp_path / "_images").glob(f"*.{extension}")
     assert saved.read_bytes() == raw
     assert saved.with_suffix(".txt").read_text() == "a lantern"

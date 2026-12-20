@@ -56,7 +56,7 @@ from typing import Any, ClassVar, cast
 import discord
 
 from context_tokens import memory_tokens, token_count, token_prefix, token_suffix
-from tool_schemas import DEFAULT_TOOL_DESCRIPTION_TOKENS, TOOL_AUDIO, TOOL_IMAGE
+from tool_schemas import DEFAULT_TOOL_DESCRIPTION_TOKENS, TOOL_AUDIO, TOOL_IMAGE, ImageGuide
 from error_reporting import capture_incident, describe_failure, redact_sensitive_text
 from control_defaults import (
     DEFAULT_CONTROL,
@@ -4226,9 +4226,10 @@ class AutonomyEngine:
                 result["result"] = "success"
                 if tool_name in AUTONOMY_POST_TOOLS:
                     self._note_autonomy_post(getattr(channel, "id", target_cid))
-                result["content_summary"] = (
-                    text[:300] if text else result["content_summary"]
-                )
+                if isinstance(tool_result, ImageGuide):
+                    result["content_summary"] = ImageGuide.SUMMARY
+                elif text:
+                    result["content_summary"] = text[:300]
                 # Full-ish output kept separately: content_summary is clipped
                 # to 300 for logs//next-tick feedback, which is too little for
                 # the model to actually act on a search/fetch result.

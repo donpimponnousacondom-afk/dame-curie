@@ -10,11 +10,14 @@ Root, 18 December 2026: she uses root's browser token and the identity of a Chro
 
 ## GPT Image 2.6
 
-Root, 20 December 2026: enable Sunburst and Flare selection and SVG output. See the [image configuration](docs/IMAGE_GENERATION.md).
+Root, 20 December 2026. Enable Sunburst and Flare selection, SVG and GIF output. See the [image configuration](docs/IMAGE_GENERATION.md).
 
 - Measured on 5 November 2026 through the local proxy: PNG and an edit returned 200. GIF returned 400 "GIF output is not enabled for this request". An SVG request returned a PNG, and the response said `output_format: png`.
 - [x] On 20 December 2026 both 2.6 models returned SVG through the direct OpenAI route on the proxy. The project requires `svg.model`.
-- [ ] Before enabling GIF or markup, test their availability, size limits and delivery on this route.
+- [x] On 20 December 2026 both models returned animated GIFs through the same route at high quality.
+  At 512 by 512, text requests returned 9 frames at 200 ms. Still images produced 12 frames at the requested 100 ms.
+  Isolated tests cover saving and Discord delivery. Maximum dimensions and live Discord upload limits were not measured.
+- [ ] Before enabling markup, test its availability, size limits and delivery on this route.
 
 ## Dirac retirement, left for root
 
