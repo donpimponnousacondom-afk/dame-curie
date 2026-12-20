@@ -30,6 +30,7 @@ A transcription key alone does not enable speech output.
 
 Removing a key restores the value inherited before the first file read or its default if absent.
 A blank value remains explicit. For example, a blank image API key sends no authorization header.
+Variable references use the same expansion order as startup, including references to a later line in the file.
 The bot includes a blank image quality as an empty string. Remove the setting to omit it.
 An explicit quality in `IMAGE_GEN_EXTRA_BODY` also applies.
 
@@ -39,7 +40,9 @@ This work can use paid requests. A change to the API key alone keeps the existin
 
 ## Direct audio in chat
 
-Use `bot_control.json` for a temporary change. Set `process_audio` to `false` to disable direct audio input for every model.
+The bot reads `ENABLE_AUDIO_INPUT` at startup and after each valid reload.
+An explicit `process_audio` in `bot_control.json` takes precedence. Remove it to use the current environment setting again.
+Set `process_audio` to `false` to disable direct audio input for every model.
 To disable it for selected models, add their exact model IDs to `audio_input_disabled_models`. For example, merge these fields into the existing object.
 
 ```json
@@ -80,6 +83,7 @@ Use the full configured model ID in `audio_input_disabled_models`.
 If the mapping or input types are unknown, leave the model unlisted.
 Unlisted models get audio when the global switch is on. A provider rejection stays visible and does not change future requests.
 Image input permits video frames. It does not imply support for raw video or soundtracks.
+The image switches also apply to cached images and tool results. Disabling video input excludes cached frames while ordinary images remain available.
 
 ## When it takes effect
 

@@ -41,7 +41,7 @@ from image_media import ImageMediaError, image_mime, normalize_image
 from discord_history import SearchMessagesTool as SearchMessagesTool
 from response_observability import clean_message_content, harness_block, prepare_delivery, record_delivery, strip_footer
 from context_tokens import token_count, token_prefix
-from control_defaults import audio_input_enabled, parse_bool
+from control_defaults import audio_input_enabled, image_input_enabled, parse_bool
 from docker_runtime import confined_path, container_mode
 from utils import (  # single source of truth, fd-safe
     AUDIO_EXTENSIONS,
@@ -5950,8 +5950,7 @@ class SeeImageTool(Tool):
     ) -> str:
         if not blob:
             return "Error: empty image"
-        control = getattr(self.bot, "_control", None) or {}
-        if not parse_bool(control.get("process_images"), True):
+        if not image_input_enabled(self.bot):
             return "Error: image processing is disabled"
         mime = image_mime(blob, mime or "application/octet-stream")
         ext = Path(urlparse(url).path).suffix.lower() or {
@@ -6027,8 +6026,7 @@ class SeeImageTool(Tool):
             return f"Error: no such file: {str(url)[:200]}"
         if own is None and not _is_safe_url(url):
             return "Error: URL must use HTTP(S) and include a hostname"
-        control = getattr(self.bot, "_control", None) or {}
-        if not parse_bool(control.get("process_images"), True):
+        if not image_input_enabled(self.bot):
             return "Error: image processing is disabled"
         if self.bot is None or not hasattr(self.bot, "_download_embed_media"):
             return "Error: see_image is unavailable"
@@ -6139,13 +6137,12 @@ class SeeVideoTool(Tool):
             return "Error: empty video"
         if self.bot is None or not hasattr(self.bot, "_extract_video_derivatives"):
             return "Error: see_video is unavailable"
-        control = getattr(self.bot, "_control", None) or {}
         if not parse_bool(
             getattr(getattr(self.bot, "config", None), "ENABLE_VIDEO_INPUT", True),
             True,
         ):
             return "Error: video input is disabled"
-        process_images = parse_bool(control.get("process_images"), True)
+        process_images = image_input_enabled(self.bot)
         if not process_images and not audio_input_enabled(self.bot):
             return "Error: image and audio processing are disabled"
         max_size = self._max_size()
@@ -6209,11 +6206,7 @@ class SeeVideoTool(Tool):
             # If the YouTube guard itself breaks, fall through to the generic
             # fetch rather than refusing the URL outright.
             logger.debug("YouTube URL guard failed: %s", e)
-        control = getattr(self.bot, "_control", None) or {}
-        if (
-            not parse_bool(control.get("process_images"), True)
-            and not audio_input_enabled(self.bot)
-        ):
+        if not image_input_enabled(self.bot) and not audio_input_enabled(self.bot):
             return "Error: image and audio processing are disabled"
         if self.bot is None or not hasattr(self.bot, "_download_embed_media"):
             return "Error: see_video is unavailable"

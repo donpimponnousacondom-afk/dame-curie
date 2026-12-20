@@ -187,6 +187,20 @@ def test_dispatch_native_runs_nonterminal_tool():
     assert (react.calls, broken.calls) == calls_before
 
 
+def test_disabled_image_input_rejects_an_embedded_tool_image() -> None:
+    """Keep disabled images out of follow-ups even when a plugin returns the attachment marker."""
+    tool = FakeTool("Screenshot __IMAGE_B64__QUJD__END_IMAGE_B64__")
+    bot = _native_bot({"web_search": tool}, process_images=True)
+    bot.config = SimpleNamespace(ENABLE_IMAGE_INPUT=False)
+    message = SimpleNamespace(guild=None, channel=SimpleNamespace(id=123))
+    _, results, images = asyncio.run(DameCurieBot._dispatch_tool_calls(
+        bot, message, "", native_tool_calls=[_native_call("web_search", {"query": "screen"})], include_images=True,
+    ))
+    assert not images
+    assert "image processing is disabled" in results[0] and "QUJD" not in results[0]
+    assert bot._last_native_followup_messages[-1]["content"] == results[0]
+
+
 def test_dispatch_native_records_tool_history_in_memory():
     shell = FakeTool("built-in shell ran")
     prefixed_bash = FakeTool("plugin bash ran")

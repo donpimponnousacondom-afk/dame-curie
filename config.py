@@ -90,10 +90,7 @@ def _optional_dimensions_env(name: str, expected: int, *, env: Mapping[str, str]
         return None
     if not (raw.isascii() and raw.isdigit()) or int(raw) != expected:
         field = f"{name}={raw!r}" if env is None else name
-        raise ValueError(
-            f"{field} must be blank or the same whole number as "
-            f"DAME_CURIE_EMBED_DIM ({expected})"
-        )
+        raise ValueError(f"{field} must be blank or the same whole number as DAME_CURIE_EMBED_DIM")
     return int(raw)
 
 

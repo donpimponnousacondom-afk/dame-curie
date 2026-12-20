@@ -1179,11 +1179,13 @@ def test_multichar_prefix_commands_and_help_fit_discord(command):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("image_enabled", [True, False])
 def test_a_failed_extraction_is_in_her_prompt_and_sends_no_file_to_see_image(
-    foreground_bot, measured_call
+    foreground_bot, measured_call, image_enabled
 ):
     """Root, 1 December 2026: she sees why the attachments are missing."""
     bot, message = foreground_bot, Message()
+    bot.config.ENABLE_IMAGE_INPUT = image_enabled
     file_url = "https://cdn.discordapp.com/attachments/1/2/report.pdf"
     image_url = "https://cdn.discordapp.com/attachments/1/3/cat.png"
     message.attachments = [
@@ -1205,7 +1207,10 @@ def test_a_failed_extraction_is_in_her_prompt_and_sends_no_file_to_see_image(
         "message (ValueError: synthetic parse failure). None of them is in your prompt."
     )
     assert file_url not in summary
-    assert summary.endswith(f"fetch it with see_image (one URL at a time): {image_url}")
+    if image_enabled:
+        assert summary.endswith(f"fetch it with see_image (one URL at a time): {image_url}")
+    else:
+        assert "see_image" not in summary
 
 
 def test_a_failed_download_does_not_stop_the_linked_media_retry(foreground_bot, measured_call):

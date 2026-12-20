@@ -391,6 +391,7 @@ from control_defaults import (  # noqa: E402
     SERVER_PROMPT_MAX_BYTES,
     AudioInputConfigError,
     audio_input_enabled,
+    image_input_enabled,
     parse_bool,
     validate_audio_models,
 )
@@ -4709,7 +4710,7 @@ class DameCurieBot(commands.Bot):
                 )
             )
             if media_refresh_ok and (
-                DameCurieBot._image_input_enabled(self) or old_cached
+                image_input_enabled(self) or old_cached
             ):
                 self._replace_media_context_for_message(channel_id, mid, media)
         latest_state = update_state.get(mid)
@@ -5226,7 +5227,7 @@ class DameCurieBot(commands.Bot):
             )
         )
         if (
-            DameCurieBot._image_input_enabled(self)
+            image_input_enabled(self)
             and not (reply_path_enabled and self._should_live_reply(message))
             and self._message_carries_media(message)
         ):
@@ -9786,7 +9787,7 @@ class DameCurieBot(commands.Bot):
             return await _read_response_limited(resp, max_bytes)
 
     async def _extract_media(self, message) -> tuple[list[str], list[dict]]:
-        proc_img = DameCurieBot._image_input_enabled(self)
+        proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
         images = []
         media = []
@@ -10138,7 +10139,7 @@ class DameCurieBot(commands.Bot):
         """Extract representative frames and audio track from video for reliable model coverage."""
         results = []
         if include_frames is None:
-            include_frames = DameCurieBot._image_input_enabled(self)
+            include_frames = image_input_enabled(self)
         suffix = Path(filename).suffix.lower() or ".mp4"
         try:
             with tempfile.TemporaryDirectory(prefix="dame-curie-vderiv-") as tmp:
@@ -10853,7 +10854,7 @@ class DameCurieBot(commands.Bot):
             item.get("message_id"),
             max_size,
             source_url=str(item.get("url") or ""),
-            include_frames=DameCurieBot._image_input_enabled(self),
+            include_frames=image_input_enabled(self),
             source_prefix=source_prefix,
         )
 
@@ -10863,7 +10864,7 @@ class DameCurieBot(commands.Bot):
             return []
         max_size = self._max_media_bytes()
         turn = current_foreground_turn()
-        proc_img = DameCurieBot._image_input_enabled(self)
+        proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
         video_input_enabled = parse_bool(
             getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
@@ -11066,7 +11067,7 @@ class DameCurieBot(commands.Bot):
         host network), the size cap, and a real content-type check - the
         extension only decides what is worth fetching, never what it is.
         """
-        proc_img = DameCurieBot._image_input_enabled(self)
+        proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
         if not proc_img and not proc_aud:
             return []
@@ -11161,6 +11162,15 @@ class DameCurieBot(commands.Bot):
                 else None
             )
             fname = item.get("filename", "attachment")
+            entry = {
+                "b64": item["b64"],
+                "mime_type": item["mime_type"],
+                "filename": fname,
+                "message_id": mid,
+                "url": item.get("url", ""),
+                "source": item.get("source"),
+                "uses_left": MEDIA_CONTEXT_USES,
+            }
             replaced = False
             if mid is not None:
                 for existing in cached:
@@ -11168,25 +11178,11 @@ class DameCurieBot(commands.Bot):
                         str(existing.get("message_id")) == mid
                         and existing.get("filename") == fname
                     ):
-                        existing["uses_left"] = MEDIA_CONTEXT_USES
-                        existing["b64"] = item["b64"]
-                        existing["mime_type"] = item["mime_type"]
-                        existing["url"] = item.get("url", "")
+                        existing.update(entry)
                         replaced = True
                         break
             if not replaced:
-                cached.append(
-                    {
-                        "b64": item["b64"],
-                        "mime_type": item["mime_type"],
-                        "filename": fname,
-                        "message_id": mid,
-                        "url": item.get("url", ""),
-                        # Decremented after each handled message. Do not "clean this up"
-                        # back to a big number unless you enjoy haunted image context.
-                        "uses_left": MEDIA_CONTEXT_USES,
-                    }
-                )
+                cached.append(entry)
         # Enforce cap: keep only the most recent MAX_VISUAL_MEMORY_IMAGES
         if len(cached) > MAX_VISUAL_MEMORY_IMAGES:
             cached = cached[-MAX_VISUAL_MEMORY_IMAGES:]
@@ -11196,8 +11192,13 @@ class DameCurieBot(commands.Bot):
         )
 
     def _get_media_context(self, channel_id: str, message_id=None) -> list[dict]:
+        if not image_input_enabled(self):
+            return []
+        video = getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True)
         active = []
         for item in self._media_context.get(channel_id, []):
+            if not video and (item.get("source") or "").endswith("_frame"):
+                continue
             if message_id is not None and str(item.get("message_id")) != str(
                 message_id
             ):
@@ -11395,22 +11396,6 @@ class DameCurieBot(commands.Bot):
     # (deduped per user) and the LLM dispatch is skipped. Never DM
     # the user about sleep. The wake is automatic when the monotonic
     # deadline passes.
-
-    def _image_input_enabled(self) -> bool:
-        """Both switches have to agree before an image reaches the model.
-
-        `ENABLE_IMAGE_INPUT` is the install-level switch (documented in the
-        README, reported by doctor.py); `process_images` is the
-        runtime toggle. Only the second one was ever read, so setting
-        `ENABLE_IMAGE_INPUT=false` in .env changed nothing and images kept
-        being forwarded - the exact opposite of what someone turning it off
-        for cost or privacy reasons expects.
-        """
-        config = getattr(self, "config", None)
-        if config is not None and not getattr(config, "ENABLE_IMAGE_INPUT", True):
-            return False
-        control = getattr(self, "_control", None) or {}
-        return parse_bool(control.get("process_images"), True)
 
     def _is_sleeping(self) -> tuple[bool, int]:
         """Return (sleeping, seconds_remaining) for manual sleep only.
@@ -11886,7 +11871,7 @@ class DameCurieBot(commands.Bot):
                     },
                 )
             )
-            if DameCurieBot._image_input_enabled(self):
+            if image_input_enabled(self):
                 grid = await self._maybe_emoji_grid(message, channel_id)
                 if grid is not None:
                     media.append(grid)
@@ -12035,9 +12020,7 @@ class DameCurieBot(commands.Bot):
                 + "None of them is in your prompt."
             ).strip()
         # Only an image can be recovered with see_image.
-        if not active_media and self._message_carries_media(message) and parse_bool(
-            self._control.get("process_images"), True
-        ):
+        if not active_media and self._message_carries_media(message) and image_input_enabled(self):
             raw_urls = [
                 str(getattr(a, "url", "") or "").strip()
                 for a in self._payload_attr_list(message, "attachments", 5)
@@ -14052,6 +14035,9 @@ class DameCurieBot(commands.Bot):
                 raw = re.sub(r"\s+", "", match.group(1))
                 key = hashlib.sha256(raw.encode("ascii")).hexdigest()
                 if key in local_media_keys:
+                    continue
+                if not image_input_enabled(self):
+                    dropped_media[key] = "image processing is disabled"
                     continue
                 if len(raw) >= 5_000_000:
                     dropped_media[key] = "the image is larger than 5,000,000 base64 characters"

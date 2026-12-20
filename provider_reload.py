@@ -26,18 +26,27 @@ logger = logging.getLogger(__name__)
 
 
 def provider_environment(text: str, inherited: Mapping[str, str]) -> dict[str, str]:
-    """Resolve dotenv against the pre-load environment, preserving bare and blank keys."""
-    parsed: dict[str, str | None] = {}
-    for binding in parse_stream(StringIO(text)):
-        if binding.error:
-            raise ValueError("Invalid environment file syntax")
-        if binding.key is not None:
+    """Reproduce the two startup passes without using credentials from the last file version."""
+    bindings = list(parse_stream(StringIO(text)))
+    if any(binding.error for binding in bindings):
+        raise ValueError("Invalid environment file syntax")
+    environment = dict(inherited)
+    # bot_tools loads missing values first. config then expands against that environment.
+    for override in (False, True):
+        parsed: dict[str, str | None] = {}
+        for binding in bindings:
+            if binding.key is None:
+                continue
             value = binding.value
             if value is not None:
-                scope = {**inherited, **parsed}
+                scope = environment | parsed if override else parsed | environment
                 value = "".join(atom.resolve(scope) for atom in parse_variables(value))
             parsed[binding.key] = value
-    return {**inherited, **{key: value for key, value in parsed.items() if value is not None}}
+        environment.update({
+            key: value for key, value in parsed.items()
+            if value is not None and (override or key not in environment)
+        })
+    return environment
 
 
 def _validate_profile_edit(settings: dict[str, object], changed: set[str]) -> None:

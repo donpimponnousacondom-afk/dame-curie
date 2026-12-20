@@ -18,7 +18,7 @@ from provider_reload import apply_provider_reload, provider_round
 from rag_memory import QUERY_VECTOR_OVERRIDE, RAGMemoryManager
 from test_hd_image_config import PNG
 from test_prompt_tiers import _Memory, _bot, _message, _prompt
-from test_provider_reload import _baseline_text, _make_bot, _settings
+from test_provider_reload import _attach_transport, _baseline_text, _make_bot, _settings
 from test_rag_backend import Reply, insert, install_transport, vector
 from tool_schemas import build_openai_tools
 
@@ -579,6 +579,48 @@ def test_media_input_and_tool_protocol_switches_keep_operator_controls(
     assert not provider.enable_audio_input and not queen.config.CUSTOM_TOOL_CALLS
 
 
+def test_audio_follows_environment_until_control_override(
+    queen: app.DameCurieBot, tmp_path: Path
+) -> None:
+    """Load real controls before each request. An absent override follows the current environment."""
+    queen.config.DATA_DIR = tmp_path
+    queen._ai_concurrency = 2
+    controls = tmp_path / "bot_control.json"
+    queen._load_control(force=True)
+    _edit(queen, ENABLE_AUDIO_INPUT="false")
+    assert apply_provider_reload(queen)
+    provider = _attach_transport(queen.ai_provider)
+    for control, expected in (
+        ({}, False),
+        ({"process_audio": True}, True),
+        (
+            {"process_audio": True, "audio_input_disabled_models": [provider.model]},
+            False,
+        ),
+        ({"process_audio": False}, False),
+        ({}, False),
+    ):
+        controls.write_text(json.dumps(control))
+        queen._load_control(force=True)
+        asyncio.run(
+            provider.generate_chat_completion(
+                [{"role": "user", "content": "voice memo"}],
+                media=[{"b64": "QUJD", "mime_type": "audio/wav"}],
+            )
+        )
+        parts = [
+            {"type": "text", "text": "voice memo"},
+            {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}},
+        ]
+        assert provider._session.payloads[-1]["messages"] == [
+            {"role": "user", "content": parts if expected else "voice memo"}
+        ]
+        assert app.audio_input_enabled(queen) is expected
+    _edit(queen, ENABLE_AUDIO_INPUT="true")
+    assert apply_provider_reload(queen)
+    assert queen.ai_provider is provider and provider.enable_audio_input
+
+
 def test_quality_only_edit_changes_the_next_image_edit(
     queen: app.DameCurieBot,
     image_http: MagicMock,
@@ -703,3 +745,120 @@ def test_engine_switch_uses_only_configured_local_options(
         "hello",
     )
     assert convert.args[0] == "ffmpeg"
+
+
+@pytest.mark.parametrize("disable", ["ENABLE_IMAGE_INPUT", "ENABLE_VIDEO_INPUT"])
+def test_cache_honors_visual_switch_on_next_http_request(
+    queen: app.DameCurieBot, disable: str
+) -> None:
+    """A DM follow-up with a new endpoint must not replay disabled media."""
+    queen._media_context = {}
+    queen._control["process_images"] = True
+    pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    image = {
+        "message_id": "80",
+        "filename": "still.png",
+        "b64": pixels,
+        "mime_type": "image/png",
+        "is_image": True,
+        "source": "attachment",
+    }
+    queen._cache_media_context("42", [image, image | {"filename": "clip.png"}])
+    frame = image | {"filename": "clip.png", "source": "video_frame"}
+    queen._cache_media_context(
+        "42", [frame, frame | {"filename": "tool.png", "source": "see_video_frame"}]
+    )
+    assert len(queen._get_media_context("42")) == 3
+    _edit(
+        queen,
+        OPENAI_BASE_URL="https://replacement.example.test/v1",
+        **{disable: "false"},
+    )
+    assert apply_provider_reload(queen)
+    media = queen._get_media_context("42")
+    assert media == queen._get_media_context("42", message_id=80)
+    expected = ["still.png"] if disable == "ENABLE_VIDEO_INPUT" else []
+    assert [item["filename"] for item in media] == expected
+    provider = _attach_transport(queen.ai_provider)
+    asyncio.run(
+        provider.generate_chat_completion(
+            [{"role": "user", "content": "follow-up"}], media=media
+        )
+    )
+    assert provider._session.urls == [
+        "https://replacement.example.test/v1/chat/completions"
+    ]
+    (payload,) = provider._session.payloads
+    assert json.dumps(payload).count("data:image/") == len(expected)
+    queen._control["process_images"] = False
+    assert not queen._get_media_context("42")
+
+
+def test_image_tools_use_active_switch(queen: app.DameCurieBot) -> None:
+    """The visual tools must not bypass the switch when a recording is still allowed."""
+    queen._control.update(process_images=True, process_audio=True)
+    _edit(queen, ENABLE_IMAGE_INPUT="false", ENABLE_VIDEO_INPUT="true")
+    assert apply_provider_reload(queen)
+    image = queen.tools["see_image"]
+    message = SimpleNamespace(id=1, channel=SimpleNamespace(id=2))
+    link = "https://cdn.example.test/image.png"
+    queen._download_embed_media = AsyncMock(return_value=None)
+    assert "disabled" in asyncio.run(image.execute(message, url=link))
+    assert "disabled" in asyncio.run(
+        image.result_from_blob(PNG, "image/png", link, message)
+    )
+    queen._download_embed_media.assert_not_awaited()
+    queen._extract_video_derivatives = AsyncMock(
+        return_value=[{"mime_type": "audio/wav", "b64": "QUJD"}]
+    )
+    result = asyncio.run(
+        queen.tools["see_video"].result_from_blob(b"clip", "video/mp4", link, message)
+    )
+    assert "__AUDIO_B64__" in result and "__IMAGE_B64__" not in result
+    assert queen._extract_video_derivatives.await_args.kwargs["include_frames"] is False
+
+
+def test_dimension_mismatch_does_not_report_values(
+    queen: app.DameCurieBot, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Name the inconsistent dimensions without including either operator value."""
+    _edit(
+        queen,
+        **(
+            EMBED
+            | {
+                "DAME_CURIE_EMBED_DIM": "7919",
+                "DAME_CURIE_EMBED_REQUEST_DIMENSIONS": "7907",
+            }
+        ),
+    )
+    assert not apply_provider_reload(queen)
+    error = queen._provider_reload.describe()
+    assert (
+        "DAME_CURIE_EMBED_REQUEST_DIMENSIONS" in error
+        and "DAME_CURIE_EMBED_DIM" in error
+    )
+    assert "7919" not in error + caplog.text and "7907" not in error + caplog.text
+
+
+def test_forward_reference_uses_only_the_current_file_at_http(
+    queen: app.DameCurieBot,
+) -> None:
+    """Rotate a referenced key and remove it without falling back to the last file."""
+    for expected in ("first-test-key", "second-test-key", ""):
+        source = {"OPENAI_API_KEY": "${OPENAI_COMPAT_API_KEY}"}
+        if expected:
+            source["OPENAI_COMPAT_API_KEY"] = expected
+        _edit(queen, **source)
+        assert apply_provider_reload(queen)
+        provider = _attach_transport(queen.ai_provider)
+        session = provider._session
+        session.post = Mock(wraps=session.post)
+        asyncio.run(
+            provider.generate_chat_completion([{"role": "user", "content": "hello"}])
+        )
+        headers = session.post.call_args.kwargs["headers"]
+        if expected:
+            assert headers["Authorization"] == f"Bearer {expected}"
+        else:
+            assert "Authorization" not in headers
