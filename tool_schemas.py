@@ -56,7 +56,7 @@ def _num(desc: str = "") -> dict[str, Any]:
 # parameter schemas only - descriptions are attached from tool.get_description()
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "search_transcript", "manage_note", "lookup_user", "web_search",
+        "send_message", "post_update", "react", "search_messages", "list_channels", "context_status", "search_notes", "search_transcript", "manage_note", "save_lesson", "lookup_user", "web_search",
         "parallel_search", "fetch_url", "shell", "image_generator", "see_image", "see_video",
         "youtube", "send_file", "wait", "no_response", "more_tools", "site_status",
     }
@@ -217,6 +217,17 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "content": _str(f"Current fact or reusable lesson, up to {MAX_FACT_TOKENS} tokens. Omit for retire."),
         },
         ["action"],
+        additional=False,
+    ),
+    "save_lesson": _obj(
+        {
+            "content": _str(
+                f"Up to {MAX_FACT_TOKENS} tokens. Start with the public hostname or local program and the task. "
+                "Give the exact working options you verified, then what failed."
+            ),
+            "lesson_id": _str("Only for a revision. Use the full lesson_id from search_notes."),
+        },
+        ["content"],
         additional=False,
     ),
     "search_transcript": _obj(
@@ -718,6 +729,7 @@ RESULT_TOOL_NAMES: frozenset[str] = frozenset(
         "search_notes",
         "search_transcript",
         "manage_note",
+        "save_lesson",
         "search_messages",
         "list_channels",
         "create_invite",

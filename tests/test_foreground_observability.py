@@ -1028,7 +1028,7 @@ def test_real_foreground_handler_preserves_producing_call(
             expanded_schema_tokens = schema_tokens(expanded_tools)
             assert {
                 tool["function"]["name"] for tool in core_tools
-            } == CORE_TOOL_NAMES.intersection(bot.tools)
+            } == CORE_TOOL_NAMES.intersection(bot.tools) - {"save_lesson"}
             assert prompt_tokens(bot._control) == 32000
             if mode == "expanded_catalog_overflow":
                 assert 33000 <= expanded_schema_tokens < 36000
@@ -1043,7 +1043,7 @@ def test_real_foreground_handler_preserves_producing_call(
             followup_messages = followup_call.args[0]
             followup_tools = followup_call.kwargs["tools"]
             assert followup_tools == expanded_tools
-            assert {tool["function"]["name"] for tool in followup_tools} == set(bot.tools)
+            assert {tool["function"]["name"] for tool in followup_tools} == set(bot.tools) - {"save_lesson"}
             followup_tokens = schema_tokens(followup_tools) + sum(map(message_tokens, followup_messages))
             assert followup_tokens <= prompt_tokens(bot._control) + TOOL_TAIL_NEWEST_GROUP_TOKENS
             assert followup_messages[0]["content"] == personality

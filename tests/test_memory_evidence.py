@@ -149,6 +149,7 @@ def test_tool_history_labels_snapshots_without_editing_current_results() -> None
         "search_messages",
         "search_transcript",
         "manage_note",
+        "save_lesson",
         "list_channels",
         "context_status",
     ):

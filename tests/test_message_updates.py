@@ -201,6 +201,34 @@ def test_raw_author_without_bot_flag_is_human():
     assert merged.author.display_name == "alice"
 
 
+def test_pending_raw_edit_keeps_the_speakers_lesson_permissions() -> None:
+    """A raw update can replace the queued message with a text ID before the turn starts."""
+    from memory_tools import ManageNoteTool, SaveLessonTool
+    from turn_budget import ForegroundTurn, set_foreground_turn
+
+    bot = _bot()
+    del bot._is_admin
+    bot._admins = set()
+    bot.tools = {"manage_note": ManageNoteTool(bot), "save_lesson": SaveLessonTool(bot)}
+    original = _message(202, "before")
+    bot._watch_debounce = {"22": {"latest_directed": original}}
+    payload = SimpleNamespace(
+        cached_message=original, message_id=202, channel_id=22,
+        data={"content": "after", "author": {"id": "11", "username": "alice"}},
+    )
+    edited = asyncio.run(bot._message_from_raw_update(payload))
+    assert asyncio.run(bot._refresh_edited_message(edited, before=original))
+    queued = bot._watch_debounce["22"]["latest_directed"]
+    assert queued.content == "after" and queued.author.id == "11"
+    with set_foreground_turn(ForegroundTurn.from_controls({})):
+        assert bot._turn_tool_names("discord", queued) == {"save_lesson"}
+        bot._admins.add("11")
+        assert bot._turn_tool_names("discord", queued) == {"manage_note"}
+        for invalid in ("", "0", "011", "-1", "１２", False):
+            queued.author.id = invalid
+            assert not bot._turn_tool_names("discord", queued)
+
+
 def test_repeated_raw_partial_updates_preserve_latest_data_and_reply():
     async def scenario():
         bot = _bot()

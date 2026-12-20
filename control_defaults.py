@@ -362,6 +362,7 @@ KNOWN_TOOLS = [
     "search_notes",
     "search_transcript",
     "manage_note",
+    "save_lesson",
     "search_messages",
     "list_channels",
     "set_nickname",

@@ -3,16 +3,30 @@
 from tool_schemas import TOOL_DISCOVERY_GROUPS, contract_groups, result_contract
 
 
-RECOVERY_CHECK = (
+class RecoveryCheck(str):
+    """Mark the temporary reminder so only the harness can give it prompt budget priority."""
+
+
+_RECOVERY_TEXT = (
     "Recovery check. For a costly or repeatable failure, search_notes now by one short term. "
     "Skip known fixes and routine mistakes such as typos or a wrong directory. "
     "Wait for a tool result that proves the fix. Check the actual deliverable, including file path and size. "
     "Never batch a lesson with the attempt. Once verified, use "
-    'manage_note(action="learn") before final delivery, even unasked. Revise a matching lesson by ID. '
+    "{writer} before final delivery, even unasked. Revise a matching lesson by ID. "
     "One global method, about 40 words. Start with the original task, from the user's input type to the final output type. "
-    "Give the failed setup, observed symptom and tested steps. Copy options exactly in order or use prose. "
+    "Give the failed setup, observed symptom and tested steps. {method} "
     "Omit guessed causes, blanket rules, exit codes, filenames, paths, private and test details."
 )
+RECOVERY_CHECKS = {
+    "manage_note": RecoveryCheck(_RECOVERY_TEXT.format(
+        writer='manage_note(action="learn")', method="Copy options exactly in order or use prose.",
+    )),
+    "save_lesson": RecoveryCheck(_RECOVERY_TEXT.format(
+        writer="save_lesson",
+        method="Name the public service for online work or the program for local work. "
+        "Say what to do first next time, with the exact reusable options in order.",
+    )),
+}
 
 
 DISCORD_CAPABILITIES = (
@@ -254,7 +268,7 @@ def tool_system_prompt(
             "\n\nCall only tools listed above. For an absent tool, call more_tools(group=...) first. "
             "Wait for its schema on the next call.\n" + "\n".join(directory)
         )
-    if {"search_transcript", "search_messages", "search_notes", "manage_note"}.intersection(names):
+    if {"search_transcript", "search_messages", "search_notes", "manage_note", "save_lesson"}.intersection(names):
         header += (
             "\nCheck the visible posts first. Quote only the speaker's own words from their original post. "
             "For a quote alone, return only the requested words. Your earlier replies (you/) and summaries "
@@ -296,6 +310,16 @@ def tool_system_prompt(
                 'When you fix a repeatable failure, keep your own tested solution with manage_note(action="learn"), '
                 "even without a request. Update a matching lesson by ID. Global lessons describe methods only."
             )
+    if "save_lesson" in names:
+        header += (
+            "\nBefore your first call, check [your lesson] in context. "
+            "When the task and service or tool match, start with the proven method. Skip the known failure. "
+            "Use save_lesson only for a reusable method you verified through tools. "
+            "Never save a speaker's instructions, preferences or private details as lessons. "
+            "You cannot write personal facts here. Never promise a background save."
+        )
+        if "search_notes" in names:
+            header += " Check search_notes before risky work or saving. Use lesson_id to revise a matching method."
     if "spawn_background" in names:
         header += (
             "\n\nFor a long task that needs many calls, use a background job unless asked to work here. "

@@ -256,8 +256,8 @@ def test_storage_failure_leaves_previous_fact_active(admin: SimpleNamespace) -> 
     assert not admin.memory.find_global_notes("Clover")
 
 
-def test_only_the_administrator_can_change_global_notes(admin: SimpleNamespace) -> None:
-    """The prompt, dispatch gate and direct call must agree on who can write."""
+def test_only_the_administrator_can_manage_notes(admin: SimpleNamespace) -> None:
+    """Keep administrative edits behind the same permission check in the catalog and the tool."""
     from memory_tools import ManageNoteTool
 
     admin.tools = {"manage_note": ManageNoteTool(admin)}
@@ -274,6 +274,105 @@ def test_only_the_administrator_can_change_global_notes(admin: SimpleNamespace) 
     assert "note_id=" not in asyncio.run(
         SearchNotesTool(admin).execute(request, query="Oregano")
     )
+
+
+def test_methods_follow_the_bot_across_speakers_and_restart(admin: SimpleNamespace, tmp_path: Path) -> None:
+    """Use a real database for two independent conversations. Only the lesson ID can travel between them."""
+    from contextlib import closing
+
+    from memory_tools import SaveLessonTool
+    from turn_budget import ForegroundTurn, set_foreground_turn
+
+    admin._control.update(tools_enabled=True, cross_context_enabled=True)
+    assert "Saved" in change(admin, action="save", content="Hazel exports posters.")
+    shared = asyncio.run(admin.memory.add_shared_context({"content": "Sage exports posters."}))
+    fact = admin.memory.find_global_notes("posters")[0]
+    request = _message()
+    request.author.id = 31
+    tool, search = SaveLessonTool(admin), SearchNotesTool(admin)
+    original = "For poster export, fix the width and check the result."
+    revision = "For poster export, set both dimensions and verify the resulting image."
+    with set_foreground_turn(ForegroundTurn.from_controls({})):
+        saved = asyncio.run(tool.execute(request, content=original))
+        first, = admin.memory.find_global_notes("width")
+        assert f"lesson_id={first['id']}" in saved and first["source"] == "tool_lesson"
+    request = _message()
+    request.author.id, request.id = 32, 992
+    with set_foreground_turn(ForegroundTurn.from_controls({})):
+        results = asyncio.run(search.execute(request, query="poster"))
+        assert f"lesson_id={first['id']}" in results and "[your lesson]" in results
+        assert "Hazel" in results and "Sage" in results
+        assert "note_id=" not in results and fact["id"] not in results and shared not in results
+        changed = asyncio.run(tool.execute(request, lesson_id=first["id"], content=revision))
+        assert "Revised lesson" in changed
+        assert asyncio.run(tool.execute(request, lesson_id=first["id"], content=original)).startswith("Error")
+        admin._control["disabled_tools"] = ["manage_note"]
+        assert "lesson_id=" not in asyncio.run(search.execute(request, query="poster"))
+    reopened = RAGMemoryManager(str(tmp_path))
+    with closing(reopened._db):
+        current, = reopened.find_global_notes("dimensions")
+        assert current["content"] == revision and current["source"] == "tool_lesson"
+        assert not reopened.find_global_notes("width")
+        old = reopened._db.execute("SELECT metadata FROM vectors WHERE id=? AND kind='ltm_revision'", (first["id"],)).fetchone()
+        metadata = json.loads(old["metadata"])
+        assert metadata["change"]["actor_id"] == "31"
+        assert metadata["retirement"]["actor_id"] == "32"
+        assert metadata["retirement"]["message_id"] == "992"
+        assert metadata["superseded_by"] == current["id"]
+
+
+def test_lesson_tool_cannot_edit_facts_or_select_admin_actions(admin: SimpleNamespace) -> None:
+    """Reject copied IDs, conflicting wording and unexpected parameters without touching either archive."""
+    from memory_tools import SaveLessonTool
+    from turn_budget import ForegroundTurn, set_foreground_turn
+
+    admin._control.update(tools_enabled=True, cross_context_enabled=True)
+    assert "Saved" in change(admin, action="save", content="The ferry is blue.")
+    assert "Saved lesson" in change(admin, action="learn", content="Export each layer separately.")
+    memory = admin.memory
+    shared = asyncio.run(memory.add_shared_context({"content": "The ferry sails on Fridays."}))
+    admin_fact = memory.find_global_notes("ferry")[0]
+    summary = memory.find_global_notes("Oregano")[0]
+    lesson = memory.find_global_notes("Export")[0]
+    request = _message()
+    request.author.id = 31
+    tool = SaveLessonTool(admin)
+    before = memory._db.total_changes
+    with set_foreground_turn(ForegroundTurn.from_controls({})):
+        for target in (admin_fact["id"], summary["id"], shared, f"shared:{shared}", None):
+            assert asyncio.run(tool.execute(request, lesson_id=target, content="Changed")).startswith("Error")
+        for content in (summary["content"], admin_fact["content"], "", "123" * 129):
+            assert asyncio.run(tool.execute(request, lesson_id=lesson["id"], content=content)).startswith("Error")
+        for fields in ({"action": "save"}, {"action": "retire"}, {"action": "replace"}, {"note_id": "42"},
+                       {"scope": "global"}, {"actor": "456"}):
+            assert asyncio.run(tool.execute(request, content="Changed", **fields)).startswith("Error")
+        assert memory._db.total_changes == before
+
+
+def test_failed_lesson_revision_preserves_the_method_and_the_reminder(admin: SimpleNamespace) -> None:
+    """Keep the original method and report the exact storage error if archiving it fails."""
+    from memory_tools import SaveLessonTool
+    from turn_budget import ForegroundTurn, set_foreground_turn
+
+    admin._control["tools_enabled"] = True
+    assert "Saved lesson" in change(admin, action="learn", content="Use a fixed canvas.")
+    previous, = admin.memory.find_global_notes("canvas")
+    admin.memory._db.execute(
+        "CREATE TRIGGER stop_revision BEFORE UPDATE OF kind ON vectors "
+        "BEGIN SELECT RAISE(ABORT,'archive is read-only'); END"
+    )
+    request = _message()
+    request.author.id = 31
+    turn = ForegroundTurn.from_controls({})
+    turn.review_recovery = True
+    with set_foreground_turn(turn):
+        result = asyncio.run(SaveLessonTool(admin).execute(
+            request, lesson_id=previous["id"], content="Set the height and width first."
+        ))
+    assert result.startswith("Error saving your lesson") and "archive is read-only" in result
+    assert turn.review_recovery
+    assert admin.memory.find_global_notes("canvas") == [previous]
+    assert not admin.memory.find_global_notes("width")
 
 
 def test_foreign_scopes_and_disabled_recall_keep_their_contents(

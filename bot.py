@@ -425,13 +425,17 @@ from jobs import BackgroundJobManager, JOB_TURN, SpawnBackgroundTool  # noqa: E4
 from rem import RemStore, load_rem_defaults, run_rem_once  # noqa: E402
 from discord_history import ListChannelsTool, _history_error, transcript_disabled_reason  # noqa: E402 - load after the voice patch
 from transcript_search import SearchTranscriptTool  # noqa: E402 - load after the voice patch
-from memory_tools import RECAP_LIMITS, ContextStatusTool, ManageNoteTool, SearchNotesTool, note_limits, watcher_status  # noqa: E402 - load after the voice patch
+from memory_tools import (  # noqa: E402 - load after the voice patch
+    RECAP_LIMITS, ContextStatusTool, ManageNoteTool, SaveLessonTool, SearchNotesTool,
+    lesson_disabled_reason, note_limits, watcher_status,
+)
 from note_recall import SHARED_SCOPE_LABELS, NoteQuery, note_line, topic_excerpt  # noqa: E402 - load after the voice patch
 from site_status import SiteStatusTool  # noqa: E402 - same block as the other tools
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
 from tool_prompts import (  # noqa: E402
     DISCORD_CAPABILITIES,
-    RECOVERY_CHECK,
+    RECOVERY_CHECKS,
+    RecoveryCheck,
     LEAN_TOOL_PROTOCOL as LEAN_TOOL_PROTOCOL,
     TOOL_PROTOCOL as TOOL_PROTOCOL,
     custom_tool_prompt,
@@ -1333,14 +1337,30 @@ def image_or_caption_delivered(result: str) -> bool:
     )
 
 
-def recovery_check(turn: ForegroundTurn, names: Collection[str], bot: DameCurieBot) -> list[dict[str, str]]:
+def recovery_check(
+    turn: ForegroundTurn, names: Collection[str], bot: DameCurieBot, *, native: bool
+) -> list[dict[str, str]]:
     """Keep the decision with the model on existing requests that can search and write global notes."""
     if not turn.review_recovery or not bot._control.get("tools_enabled", True) or not note_limits(bot._control)[0]:
         return []
-    for name in ("manage_note", "search_notes"):
-        if name not in names or bot._tool_breaker.is_open(name):
-            return []
-    return [{"role": "system", "content": RECOVERY_CHECK}]
+    if native:
+        # A forced call cannot do both the lookup and the write. Leave the provider options intact.
+        match getattr(bot.config, "OPENAI_EXTRA_BODY", {}).get("tool_choice"):
+            case "none" | {"type": "function" | "custom"}:
+                return []
+            case {"type": "allowed_tools", "allowed_tools": {"tools": list(options)}}:
+                allowed = set()
+                for option in options:
+                    match option:
+                        case {"type": "function", "function": {"name": str(tool)}}:
+                            allowed.add(tool)
+                names = allowed.intersection(names)
+    if "search_notes" not in names or bot._tool_breaker.is_open("search_notes"):
+        return []
+    for name, reminder in RECOVERY_CHECKS.items():
+        if name in names and not bot._tool_breaker.is_open(name):
+            return [{"role": "system", "content": reminder}]
+    return []
 
 
 def _tool_results_need_followup(tool_results: list[str]) -> bool:
@@ -2256,6 +2276,7 @@ class DameCurieBot(commands.Bot):
         self.tools["context_status"] = ContextStatusTool(self)
         self.tools["search_notes"] = SearchNotesTool(self)
         self.tools["manage_note"] = ManageNoteTool(self)
+        self.tools["save_lesson"] = SaveLessonTool(self)
         self.tools["search_transcript"] = SearchTranscriptTool(self)
         self.tools["search_messages"] = SearchMessagesTool(self)
         self.tools["list_channels"] = ListChannelsTool(self)
@@ -12459,12 +12480,17 @@ class DameCurieBot(commands.Bot):
             turn.review_recovery = (
                 turn.review_recovery or bool(turn_failures or media_error) or any(item.get("error") for item in media)
             )
-            check = recovery_check(turn, visible_tool_names, self)
+            # Dispatch reads the limit again after the first response in case the controls change.
+            default_rounds = 30
+            can_call_tools = (custom_tool_calls or bool(provider_tools)) and (
+                _safe_int(self._control.get("max_tool_iterations", default_rounds)) > 0
+            )
+            check = recovery_check(turn, visible_tool_names, self, native=bool(provider_tools)) if can_call_tools else []
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
             )
             # Keep the fitted base for later rounds. Each request gets at most one current check.
-            messages = initial_prompt[:-1] if check and initial_prompt[-1]["content"] is RECOVERY_CHECK else initial_prompt
+            messages = initial_prompt[:-1] if check and isinstance(initial_prompt[-1]["content"], RecoveryCheck) else initial_prompt
             if turn.status:
                 turn.status.stage = "Waiting for a response."
             await self._acquire_ai_slot(
@@ -12542,7 +12568,7 @@ class DameCurieBot(commands.Bot):
                 else max(
                     0,
                     min(
-                        _safe_int(self._control.get("max_tool_iterations", 30) or 0, 0),
+                        _safe_int(self._control.get("max_tool_iterations", default_rounds) or 0, 0),
                         100,
                     ),
                 )
@@ -12579,7 +12605,7 @@ class DameCurieBot(commands.Bot):
             # the same size, so one request can carry about 40 MiB.
             turn_tool_media: list[dict] = []
             turn_tool_keys: set[str] = set()
-            for _iteration in range(max_iters):
+            for iteration in range(max_iters):
                 if time.monotonic() > tool_deadline:
                     if pending_native:
                         loop_end = (
@@ -12719,7 +12745,11 @@ class DameCurieBot(commands.Bot):
                 # whole rounds so an assistant turn is never separated from
                 # the role=tool messages holding its tool_call_ids.
                 # The check belongs only to this request. Leave the tool receipts unchanged.
-                check = recovery_check(turn, visible_tool_names, self)
+                can_call_tools = (
+                    (custom_tool_calls or bool(provider_tools))
+                    and iteration + 1 < max_iters and time.monotonic() <= tool_deadline
+                )
+                check = recovery_check(turn, visible_tool_names, self, native=bool(provider_tools)) if can_call_tools else []
                 conversation_tail = trim_tool_tail(
                     conversation_tail,
                     max_messages=TOOL_TAIL_MAX_MESSAGES - len(check),
@@ -14352,6 +14382,8 @@ class DameCurieBot(commands.Bot):
             names.discard("post_update")
         if transcript_disabled_reason(self._control):
             names.discard("search_transcript")
+        if "save_lesson" in names and lesson_disabled_reason(self):
+            names.discard("save_lesson")
         names = {name for name in names if name not in disabled}
         return {name for name in names if tool_authorized(self, message, name)}
 
@@ -14886,7 +14918,7 @@ class DameCurieBot(commands.Bot):
 
         total = measure()
         # If the first request is full, keep the error and the user's input ahead of optional guidance.
-        if total > budget and not tail_tokens and out and out[-1].get("content") is RECOVERY_CHECK:
+        if total > budget and not tail_tokens and out and isinstance(out[-1].get("content"), RecoveryCheck):
             total -= message_tokens(out.pop())
             total = measure()
         if total <= budget and tail_tokens <= TOOL_TAIL_MAX_TOKENS:
@@ -14905,7 +14937,7 @@ class DameCurieBot(commands.Bot):
             item = out[index]
             text = item.get("content") or ""
             if item.get("role") == "system" and (
-                text is RECOVERY_CHECK or isinstance(text, AudioInputStatus) or str(text).startswith(
+                isinstance(text, (RecoveryCheck, AudioInputStatus)) or str(text).startswith(
                     (
                         "## Tool contract",
                         "## Tools",

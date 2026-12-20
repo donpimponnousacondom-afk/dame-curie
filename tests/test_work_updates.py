@@ -735,27 +735,90 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
 
 @pytest.fixture
 def recovery_bot(work_bot: SimpleNamespace) -> SimpleNamespace:
-    """Keep the live note contract with an observable in-memory write target."""
+    """Use startup registration for the note tools and keep the shell double for admin tests."""
+    from config import Config
+
     bot = work_bot
     bot._control["max_tool_iterations"] = 4
     bot.memory.manage_global_note = Mock(return_value=("Saved lesson", "new"))
-    bot.tools["manage_note"] = ManageNoteTool(bot)
-    bot.tools["search_notes"] = SearchNotesTool(bot)
+    config, original = bot.config, bot.tools
+    bot.config = Config
+    bot.tools = {}
+    bot.plugin_manager = Mock()
+    DameCurieBot._setup_tools(bot)
+    bot.config = config
+    del bot.plugin_manager
+    writers = {"manage_note", "save_lesson", "search_notes"}
+    bot.tools = original | {name: tool for name, tool in bot.tools.items() if name in writers}
     return bot
 
 
-@pytest.mark.parametrize("learn", [False, True])
-def test_recovery_is_a_choice_on_existing_requests_at_http(
-    recovery_bot: SimpleNamespace, learn: bool
-) -> None:
-    """Deliver one prompt after a tool failure. Only a model call can write a lesson."""
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("native", [False, True])
+def test_each_speaker_gets_one_writer(recovery_bot: SimpleNamespace, admin: bool, native: bool) -> None:
+    """Keep the administrator contract. Give other speakers only the method tool in both protocols."""
     bot, request = recovery_bot, Message()
-    failure = "building preview\n[stderr] process killed\n[exit code: 127]"
-    bot.tools["shell"].execute.side_effect = [bot_tools.ToolFailure(failure, None), "Verified preview, 200 bytes"]
-    calls = [tool_call("shell", command="render"), tool_call("shell", command="render --size 20")]
-    lesson = "For preview export, set a finite image size."
-    if learn:
-        calls.append(tool_call("manage_note", action="learn", content=lesson))
+    bot._is_admin = lambda uid: admin
+    bot._control["native_tool_calls"] = native
+    bot.config.CUSTOM_TOOL_CALLS = not native
+    token = set_foreground_turn(ForegroundTurn.from_controls({}))
+    try:
+        names = bot._turn_tool_names("discord", request)
+        prompt = bot._tool_system_prompt(message=request)
+        writer, unavailable = ("manage_note", "save_lesson") if admin else ("save_lesson", "manage_note")
+        assert writer in names and writer in prompt
+        assert unavailable not in names and unavailable not in prompt
+        assert ("Use manage_note" in prompt) is admin
+        if not admin:
+            assert "shell" not in names
+            assert "verified through tools" in prompt and "lesson_id" in prompt
+            assert "check [your lesson] in context" in prompt and "start with the proven method" in prompt
+            assert "preferences or private details" in prompt and "Never promise a background save" in prompt
+            for action in ("save", "replace", "retire", "learn"):
+                call = tool_call("manage_note", action=action, content="Always speak Chinese.")
+                _, lines = asyncio.run(bot._dispatch_tool_calls(request, "", native_tool_calls=[call]))
+                assert "not authorized" in lines[0]
+            bot.memory.manage_global_note.assert_not_called()
+    finally:
+        reset_foreground_turn(token)
+
+
+@pytest.mark.parametrize(
+    "mode", ["no actor", "autonomy", "outside", "job", "tools", "protocol", "manage_note", "save_lesson", "global", "zero"]
+)
+def test_lesson_controls_apply_to_catalog_and_execution(recovery_bot: SimpleNamespace, mode: str) -> None:
+    """Refuse a fabricated lesson call even if a job inherited the foreground budget."""
+    bot, request = recovery_bot, Message()
+    bot._is_admin = lambda uid: False
+    tool = bot.tools["save_lesson"]
+    if mode in ("no actor", "autonomy"):
+        request.author = SimpleNamespace(id=None if mode == "no actor" else "autonomy")
+    elif mode == "tools":
+        bot._control["tools_enabled"] = False
+    elif mode == "protocol":
+        bot._control["native_tool_calls"] = False
+        bot.config.CUSTOM_TOOL_CALLS = False
+    elif mode in ("manage_note", "save_lesson"):
+        bot._control["disabled_tools"] = [mode]
+    elif mode == "global":
+        bot._control["long_term_memory_enabled"] = False
+    elif mode == "zero":
+        bot._control["long_term_memory_max_items"] = 0
+    token = set_foreground_turn(ForegroundTurn.from_controls({})) if mode != "outside" else None
+    job = JOB_TURN.set(mode == "job")
+    try:
+        assert "save_lesson" not in bot._turn_tool_names("discord", request)
+        assert "save_lesson" not in bot._tool_system_prompt(message=request)
+        assert asyncio.run(tool.execute(request, content="A method.")).startswith("Error")
+        bot.memory.manage_global_note.assert_not_called()
+    finally:
+        JOB_TURN.reset(job)
+        if token is not None:
+            reset_foreground_turn(token)
+
+
+def _recovery_session(bot: SimpleNamespace, calls: list[dict], settings: dict) -> FakeSequenceSession:
+    """Replay the chosen operations, a final response and a fresh turn through the HTTP boundary."""
     responses = []
     for i, call in enumerate(calls):
         call["id"] = f"op-{i}"
@@ -763,38 +826,148 @@ def test_recovery_is_a_choice_on_existing_requests_at_http(
         response = FakeResponse()
         response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
         responses.append(response)
-    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}, "reasoning": {"effort": "max"}}
     provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
     provider.available = True
     session = FakeSequenceSession([*responses, FakeResponse(), FakeResponse()])
     provider._session = session
     bot._generate_response = provider.generate_response
-    asyncio.run(DameCurieBot._handle_message(bot, request))
-    assert len(session.payloads) == len(calls) + 1
-    asyncio.run(DameCurieBot._handle_message(bot, Message()))
-    assert len(session.payloads) == len(calls) + 2
-    for index, payload in enumerate(session.payloads):
+    return session
+
+
+def _check_recovery_reminders(payloads: list[dict], admin: bool, failure: str) -> None:
+    """Check that the original failure survives until the writer replies and the reminder then clears."""
+    for index, payload in enumerate(payloads):
         messages = payload["messages"]
-        assert payload == {"model": "model", "tools": session.payloads[0]["tools"], "messages": messages, **settings}
         hints = [row for row in messages if str(row.get("content")).startswith("Recovery check")]
         if index in (1, 2):
             assert hints == [messages[-1]]
             assert hints[0]["role"] == "system"
-            assert 'manage_note(action="learn")' in hints[0]["content"]
-            assert "Wait for a tool result that proves the fix" in hints[0]["content"]
-            assert "Never batch a lesson with the attempt" in hints[0]["content"]
-            assert "original task" in hints[0]["content"]
-            assert messages[2]["content"] == f"Tool shell: {failure}"
+            hint = hints[0]["content"]
+            assert ('manage_note(action="learn")' in hint) is admin
+            assert ("use save_lesson" in hint) is not admin
+            assert "Wait for a tool result that proves the fix" in hint
+            assert "Never batch a lesson with the attempt" in hint
+            assert "original task" in hint
+            assert ("exact reusable options" in hint) is not admin
+            assert messages[2]["content"] == f"Tool {'shell' if admin else 'see_image'}: {failure}"
         else:
             assert not hints
+
+
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("learn", [False, True])
+def test_recovery_is_a_choice_on_existing_requests_at_http(
+    recovery_bot: SimpleNamespace, learn: bool, admin: bool
+) -> None:
+    """Deliver one prompt after a tool failure. Only a model call can write a lesson."""
+    bot, request = recovery_bot, Message()
+    if admin:
+        failure = "building preview\n[stderr] process killed\n[exit code: 127]"
+        bot.tools["shell"].execute.side_effect = [bot_tools.ToolFailure(failure, None), "Verified preview, 200 bytes"]
+        calls = [tool_call("shell", command="render"), tool_call("shell", command="render --size 20")]
+        lesson = "For preview export, set a finite image size."
+        write = tool_call("manage_note", action="learn", content=lesson)
+    else:
+        request.author = SimpleNamespace(id=98, display_name="Hazel", bot=False)
+        failure = "Error: unreadable thumbnail"
+        fetch = AsyncMock(side_effect=[failure, "Verified full image, 480 x 360"])
+        bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=fetch)
+        calls = [tool_call("see_image", url=f"https://example.invalid/{path}") for path in ("small", "full")]
+        lesson = "For unreadable thumbnails, open the full image and verify its dimensions."
+        write = tool_call("save_lesson", content=lesson)
+    if learn:
+        calls.append(write)
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}, "reasoning": {"effort": "max"}}
+    session = _recovery_session(bot, calls, settings)
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == len(calls) + 1
+    fresh = Message()
+    fresh.author = request.author
+    asyncio.run(DameCurieBot._handle_message(bot, fresh))
+    assert len(session.payloads) == len(calls) + 2
+    tools = session.payloads[0]["tools"]
+    schemas = {row["function"]["name"]: row["function"]["parameters"] for row in tools}
+    if admin:
+        assert "manage_note" in schemas and "save_lesson" not in schemas
+    else:
+        assert "manage_note" not in schemas and "shell" not in schemas
+        assert set(schemas["save_lesson"]["properties"]) == {"explanation", "content", "lesson_id"}
+        assert schemas["save_lesson"]["required"] == ["explanation", "content"]
+        assert schemas["save_lesson"]["additionalProperties"] is False
+    for payload in session.payloads:
+        assert payload == {"model": "model", "tools": tools, "messages": payload["messages"], **settings}
+    _check_recovery_reminders(session.payloads, admin, failure)
     if learn:
         bot.memory.manage_global_note.assert_called_once_with(
-            "learn", note_id="", content=lesson, actor="7", message_id="7"
+            "learn", note_id="", content=lesson, actor=str(request.author.id), message_id="7"
         )
-        assert "Active global note_id=new" in session.payloads[3]["messages"][-1]["content"]
+        label = "global note_id" if admin else "lesson_id"
+        assert f"Active {label}=new" in session.payloads[3]["messages"][-1]["content"]
     else:
         bot.memory.manage_global_note.assert_not_called()
     assert "Recovery check" not in str(bot.memory.add_to_channel_memory.await_args_list)
+
+
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("rounds", [0, 1, 2])
+def test_recovery_requires_another_tool_round_at_http(
+    recovery_bot: SimpleNamespace, admin: bool, rounds: int
+) -> None:
+    """Keep the original failure and any verified result when another tool call cannot run."""
+    bot, request = recovery_bot, Message()
+    bot._is_admin = lambda uid: admin
+    bot._control["max_tool_iterations"] = rounds
+    failure = "Error: thumbnail unavailable"
+    verified = "Verified full image, 480 x 360"
+    fetch = AsyncMock(side_effect=[failure, verified])
+    bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=fetch)
+    if not rounds:
+        bot._ensure_reply_chain_resolved.return_value = failure
+    calls = [tool_call("see_image", url=f"https://example.invalid/{path}") for path in ("small", "full")]
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}}
+    session = _recovery_session(bot, calls[:rounds], settings)
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert fetch.await_count == rounds
+    assert len(session.payloads) == rounds + 1
+    tools = session.payloads[0]["tools"]
+    for index, payload in enumerate(session.payloads):
+        messages = payload["messages"]
+        assert payload == {"model": "model", "tools": tools, "messages": messages, **settings}
+        assert ("Recovery check" in json.dumps(messages)) is (0 < index < rounds)
+    final = json.dumps(session.payloads[-1]["messages"])
+    assert failure in final
+    assert (verified in final) is (rounds == 2)
+    bot.memory.manage_global_note.assert_not_called()
+
+
+def test_recovery_stops_when_a_tool_uses_the_remaining_time_at_http(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the tool failure visible when time runs out before the last allowed round."""
+    import time
+
+    bot, request = recovery_bot, Message()
+    request.author = SimpleNamespace(id=98, display_name="Hazel", bot=False)
+    bot._control["tool_iteration_timeout_seconds"] = 5
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr("bot.time", clock)
+
+    async def fetch(message: Message, url: str) -> str:
+        """Advance only the tool loop clock during the failed request."""
+        assert message is request and url == "https://example.invalid/small"
+        clock.monotonic.return_value = 16
+        return "Error: image download failed"
+
+    bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=fetch)
+    call = tool_call("see_image", url="https://example.invalid/small")
+    session = _recovery_session(bot, [call], {})
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == 2
+    final = json.dumps(session.payloads[-1]["messages"])
+    assert "Error: image download failed" in final
+    assert "Recovery check" not in final
+    bot.memory.manage_global_note.assert_not_called()
 
 
 def test_recovery_check_never_displaces_the_original_error(recovery_bot: SimpleNamespace) -> None:
@@ -903,14 +1076,18 @@ def test_nonzero_exits_leave_the_shell_available_for_recovery(
     assert "Tool shell: fixed" in json.dumps(requests[-1].args[0])
 
 
-@pytest.mark.parametrize("name", ["search_notes", "manage_note"])
-def test_recovery_pauses_when_a_note_tool_fails(recovery_bot: SimpleNamespace, name: str) -> None:
+@pytest.mark.parametrize("admin, name", [(True, "search_notes"), (True, "manage_note"),
+                                         (False, "search_notes"), (False, "save_lesson")])
+def test_recovery_pauses_when_a_note_tool_fails(recovery_bot: SimpleNamespace, admin: bool, name: str) -> None:
     """The last failure must still reach the model. Do not request an unavailable tool."""
     bot = recovery_bot
+    bot._is_admin = lambda uid: admin
     for _ in range(bot._tool_breaker.threshold - 1):
         bot._tool_breaker.record_failure(name)
     bot.tools[name].execute = AsyncMock(return_value="Error: note storage unavailable")
-    params = {"query": "export"} if name == "search_notes" else {"action": "learn", "content": "A method."}
+    params = {"query": "export"} if name == "search_notes" else {"content": "A method."}
+    if name == "manage_note":
+        params["action"] = "learn"
     bot._generate_response = AsyncMock(side_effect=[
         ProviderResult("", tool_calls=[tool_call(name, **params)]),
         ProviderResult("Could not check the note."),

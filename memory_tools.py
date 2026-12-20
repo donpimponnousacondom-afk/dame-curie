@@ -2,7 +2,7 @@
 
 import sqlite3
 from datetime import date, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from discord import DMChannel, Message
 
@@ -24,6 +24,9 @@ from tool_schemas import TOOL_TAIL_MAX_TOKENS
 from tools import Tool
 from turn_budget import current_foreground_turn
 from utils import _safe_int
+
+if TYPE_CHECKING:
+    from bot import DameCurieBot
 
 NOTE_PREVIEW_TOKENS = 256
 RECAP_LIMITS = f"Recap limits are {MAX_RECAP_POINTS} points and {MAX_RECAP_TOKENS} prompt tokens."
@@ -133,6 +136,58 @@ def note_limits(control: dict) -> tuple[int, int]:
     )
 
 
+def lesson_disabled_reason(bot: DameCurieBot) -> str:
+    """Keep the conversation tool under the same operator switches as global note writes."""
+    if JOB_TURN.get() or current_foreground_turn() is None:
+        return "save_lesson requires an active chat turn"
+    control = bot._control
+    if not control.get("tools_enabled", True):
+        return "tools are disabled"
+    if not control.get("native_tool_calls", True) and not getattr(bot.config, "CUSTOM_TOOL_CALLS", False):
+        return "native and custom tool calls are both off"
+    disabled = control.get("disabled_tools") or ()
+    for name in ("manage_note", "save_lesson"):
+        if name in disabled:
+            return f"{name} is disabled"
+    if not note_limits(control)[0]:
+        return "long-term note recall is off"
+    return ""
+
+
+class SaveLessonTool(Tool):
+    """Let the model keep its own methods without granting the speaker administrative edits."""
+
+    def get_description(self) -> str:
+        """Explain the only allowed write in a conversation with a non-admin."""
+        return (
+            "Save your own tested method globally in content. Supply lesson_id only to revise your own lesson. "
+            "Leave out user requests, preferences and private details."
+        )
+
+    async def execute(
+        self, message: Message, content: str = "", lesson_id: str = "", **kwargs: Any
+    ) -> str:
+        """Only the method and an optional lesson ID can reach the global learning operation."""
+        if not tool_authorized(self.bot, message, "save_lesson"):
+            return "Error: save_lesson requires a non-admin chat speaker"
+        if reason := lesson_disabled_reason(self.bot):
+            return f"Error: {reason}"
+        if kwargs:
+            return f"Error: unknown lesson arguments {', '.join(sorted(kwargs))}. No lesson changed."
+        try:
+            result, current = self.bot.memory.manage_global_note(
+                "learn", note_id=lesson_id, content=content, actor=str(message.author.id),
+                message_id=str(message.id or ""),
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            detail = describe_failure(exc)
+            if isinstance(exc, sqlite3.Error):
+                capture_incident("tool.SaveLessonTool", detail, exception=exc)
+            return f"Error saving your lesson: {detail}"
+        current_foreground_turn().review_recovery = False
+        return f"{result}. Active lesson_id={current}: {' '.join(content.split())}"
+
+
 class ManageNoteTool(Tool):
     """Apply a deliberate note change using the existing administrator role."""
 
@@ -233,9 +288,12 @@ class SearchNotesTool(Tool):
         if shared_limit:
             hits.extend(self.bot.memory.find_shared_notes(query.strip(), _note_scope(message, admin), before=before))
             hits.sort(key=note_order)
-        return self._page(hits, offset, global_limit, shared_limit, admin)
+        lessons = tool_authorized(self.bot, message, "save_lesson") and not lesson_disabled_reason(self.bot)
+        return self._page(hits, offset, global_limit, shared_limit, admin, lessons)
 
-    def _page(self, hits: list[dict], offset: int, global_limit: int, shared_limit: int, admin: bool) -> str:
+    def _page(
+        self, hits: list[dict], offset: int, global_limit: int, shared_limit: int, admin: bool, lessons: bool,
+    ) -> str:
         """Keep both stores in one date order and label their scopes without exposing raw source IDs."""
         cap = min(limit for limit in (DEFAULT_PASSIVE_FACTS, global_limit, shared_limit) if limit)
         shared_count = sum("scope" in hit for hit in hits)
@@ -261,6 +319,8 @@ class SearchNotesTool(Tool):
                 text = "[downvoted] " + text
             text = token_prefix(text, NOTE_PREVIEW_TOKENS, " [shortened]")
             label = f"note_id={hit['id']} " if editable else ""
+            if lessons and hit.get("source") == "tool_lesson" and "scope" not in hit:
+                label = f"lesson_id={hit['id']} "
             lines.append("- " + label + text)
         if offset + cap < len(hits):
             lines.append(f"More matches with the same query and offset={offset + cap}.")
