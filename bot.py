@@ -1337,10 +1337,24 @@ def image_or_caption_delivered(result: str) -> bool:
     )
 
 
-def recovery_check(turn: ForegroundTurn, names: Collection[str], bot: DameCurieBot) -> list[dict[str, str]]:
+def recovery_check(
+    turn: ForegroundTurn, names: Collection[str], bot: DameCurieBot, *, native: bool
+) -> list[dict[str, str]]:
     """Keep the decision with the model on existing requests that can search and write global notes."""
     if not turn.review_recovery or not bot._control.get("tools_enabled", True) or not note_limits(bot._control)[0]:
         return []
+    if native:
+        # A forced call cannot do both the lookup and the write. Leave the provider options intact.
+        match getattr(bot.config, "OPENAI_EXTRA_BODY", {}).get("tool_choice"):
+            case "none" | {"type": "function" | "custom"}:
+                return []
+            case {"type": "allowed_tools", "allowed_tools": {"tools": list(options)}}:
+                allowed = set()
+                for option in options:
+                    match option:
+                        case {"type": "function", "function": {"name": str(tool)}}:
+                            allowed.add(tool)
+                names = allowed.intersection(names)
     if "search_notes" not in names or bot._tool_breaker.is_open("search_notes"):
         return []
     for name, reminder in RECOVERY_CHECKS.items():
@@ -12471,7 +12485,7 @@ class DameCurieBot(commands.Bot):
             can_call_tools = (custom_tool_calls or bool(provider_tools)) and (
                 _safe_int(self._control.get("max_tool_iterations", default_rounds)) > 0
             )
-            check = recovery_check(turn, visible_tool_names, self) if can_call_tools else []
+            check = recovery_check(turn, visible_tool_names, self, native=bool(provider_tools)) if can_call_tools else []
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
             )
@@ -12735,7 +12749,7 @@ class DameCurieBot(commands.Bot):
                     (custom_tool_calls or bool(provider_tools))
                     and iteration + 1 < max_iters and time.monotonic() <= tool_deadline
                 )
-                check = recovery_check(turn, visible_tool_names, self) if can_call_tools else []
+                check = recovery_check(turn, visible_tool_names, self, native=bool(provider_tools)) if can_call_tools else []
                 conversation_tail = trim_tool_tail(
                     conversation_tail,
                     max_messages=TOOL_TAIL_MAX_MESSAGES - len(check),

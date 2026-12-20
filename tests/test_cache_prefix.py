@@ -147,17 +147,41 @@ def test_automatic_catalog_failure_reaches_recovery(
 
 
 @pytest.mark.parametrize("admin", [False, True])
-@pytest.mark.parametrize("protocol", ["native", "custom", "off"])
+@pytest.mark.parametrize(("protocol", "choice", "remind"), [
+    ("native", None, True),
+    ("custom", None, True),
+    ("off", None, False),
+    ("custom", "none", True),
+    ("native", "none", False),
+    ("native", "auto", True),
+    ("native", "required", True),
+    ("native", {"type": "function", "function": {"name": "search_notes"}}, False),
+    ("native", {"type": "custom", "custom": {"name": "other"}}, False),
+    ("native", ("search_notes",), False),
+    ("native", ("writer",), False),
+    ("native", ("search_notes", "writer"), True),
+])
 def test_recovery_requires_an_active_protocol_at_http(
-    cache_bot: SimpleNamespace, admin: bool, protocol: str
+    cache_bot: SimpleNamespace, admin: bool, protocol: str, choice: str | dict | tuple[str, ...] | None, remind: bool
 ) -> None:
-    """Keep the attachment error even if the request has no way to call a lesson writer."""
+    """Keep the error and provider options even when the request cannot call both note tools."""
     from test_prompt_tiers import _Memory
 
     bot = cache_bot
     bot._is_admin = lambda uid: admin
     bot._control.update(long_term_memory_enabled=True, native_tool_calls=protocol == "native")
     bot.config.CUSTOM_TOOL_CALLS = protocol == "custom"
+    writer = "manage_note" if admin else "save_lesson"
+    if isinstance(choice, tuple):
+        tools = [{"type": "function", "function": {"name": writer if name == "writer" else name}} for name in choice]
+        choice = {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": tools}}
+    if choice is not None:
+        bot.config.OPENAI_EXTRA_BODY = {"provider": ROUTE, "tool_choice": choice}
+        bot.ai_provider = OpenAICompatibleProvider(
+            "https://provider.invalid/v1", "model", extra_body=bot.config.OPENAI_EXTRA_BODY
+        )
+        bot.ai_provider.available = True
+        bot._generate_response = bot.ai_provider.generate_response
     bot.memory = _Memory()
     bot._format_media_summary = DameCurieBot._format_media_summary
     cause = "Image download failed"
@@ -170,10 +194,16 @@ def test_recovery_requires_an_active_protocol_at_http(
     (payload,) = session.payloads
     messages = json.dumps(payload["messages"])
     assert cause in messages
-    assert payload["provider"] == ROUTE
+    options = {k: v for k, v in payload.items() if k not in {"messages", "tools"}}
+    expected = {"model": "model", "provider": ROUTE}
+    if choice is not None:
+        expected["tool_choice"] = choice
+    assert options == expected
     assert ("tools" in payload) is (protocol == "native")
+    if protocol == "native":
+        assert {"search_notes", writer} <= {tool["function"]["name"] for tool in payload["tools"]}
     assert ("Custom tool protocol:" in messages) is (protocol == "custom")
-    assert ("Recovery check" in messages) is (protocol != "off")
+    assert ("Recovery check" in messages) is remind
     assert ("save_lesson" in messages) is (not admin and protocol != "off")
 
 
