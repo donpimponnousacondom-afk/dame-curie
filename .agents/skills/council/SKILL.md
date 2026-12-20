@@ -1,6 +1,6 @@
 ---
 name: council
-description: Independent review of a dame-curie pull request by three models from three providers, through T3 Code. Use before any merge, when a PR head changes, or when root says 'council'.
+description: Independent review of a local dame-curie commit by three models through T3 Code. Use before the first push, before publishing fixes, or when root says 'council'.
 ---
 
 # Council
@@ -13,7 +13,12 @@ If you were started as a council member, do the review yourself. Do not start a 
 
 ## Before a round
 
-Address open PR comments, fix known issues and run `scripts/lint.sh` and `scripts/qa.sh`. Give the council the updated head. Do not defer a known fix until the reviews return.
+Commit the candidate locally. Address known issues and any existing PR feedback first.
+Run `scripts/lint.sh` and `scripts/qa.sh`. Give each reviewer the branch name and the full local base and head SHAs.
+Keep every round local until all three members say READY on the same commit.
+Only then push that commit, open the PR and start its babysitter.
+For an existing PR, push the approved update once and keep the same watch.
+Before a PR exists, show the branch name in the progress table. Leave out CI until a check exists.
 
 ## Members
 
@@ -61,11 +66,11 @@ Root follows the council in the chat and compares the scores between sessions. S
 
 Give each member the same text (one exception: the strict text for a member that drifts, below). Do not give it your verdict or another member's report.
 
-> Independently review the pinned Dame Curie pull request. You are read-only: no edits, commits, checkouts, pushes, merges, runtime actions, provider calls, private-state reads or GitHub comments. No `pkill`, `killall` or other kill by pattern. Do the review yourself; start no agents.
+> Independently review the pinned local Dame Curie commit. You are read-only: no edits, commits, checkouts, pushes, merges, runtime actions, provider calls, private-state reads or GitHub comments. No `pkill`, `killall` or other kill by pattern. Do the review yourself; start no agents.
 >
-> Repository: `/home/codexy/deepseek/dame-curie`. PR [URL], base [full SHA], head [full SHA]. Read `AGENTS.md`, `docs/REVIEW.md`, the full diff (`git diff <base> <head>`, `git show <head>:<path>`), the relevant contracts in `docs/` and the callers of changed code.
+> Repository: `/home/codexy/deepseek/dame-curie`. Branch [name], base [full SHA], local head [full SHA]. Read `AGENTS.md`, `docs/REVIEW.md`, the full diff (`git diff <base> <head>`, `git show <head>:<path>`), the relevant contracts in `docs/` and the callers of changed code.
 >
-> Intent and acceptance: [requirements]. Non-goals: [scope]. Evidence: [commands, counts, CI links, limits]. New tests are allowed and wanted; do not flag them.
+> Intent and acceptance: [requirements]. Non-goals: [scope]. Evidence: [commands, counts, limits, CI links if available]. New tests are allowed and wanted; do not flag them.
 >
 > Trace changed behaviour and its failure paths: permissions and state isolation, ordering, configuration parameters on the wire, data correctness. Check the hard rules in `AGENTS.md`: configuration is sacred, failures stay visible, no word triggers, container time zone. A green check and this summary do not prove correctness.
 >
@@ -110,7 +115,8 @@ A member can leave the scope: it reports new edge cases in each round that it di
 
 ## Results
 
-Put the results in the PR description, before the attribution line. Edit the description. Do not post a comment for this.
+Keep all round scores locally. Include them in the opening PR description before the attribution line.
+For an existing PR, update its description after the approved push. Do not post a comment for this.
 
 ```markdown
 ## Council review

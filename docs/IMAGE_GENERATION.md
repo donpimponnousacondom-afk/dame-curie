@@ -1,6 +1,10 @@
 # Image generation and editing
 
-One canonical model-facing tool: `image_generator`; the retired `hd_image` name is a compatibility **alias to that same tool**, not a separate HD provider/profile. Generation and editing share one operator-configured native Images endpoint and credential. Image configuration is restart-only; chat-provider reload does not apply it.
+The model uses `image_generator`. The old `hd_image` name is an alias.
+Generation and editing use the same native Images endpoint and credential.
+[Image settings reload at idle](PROVIDER_RELOAD.md) after an atomic save of `bot.env`.
+For a model change, update its exact ID, model map, feature map and required request options together.
+An invalid edit leaves the previous configuration active. Check `!debug` for the cause.
 
 ## Configuration
 
@@ -57,7 +61,10 @@ Submitted prompts, existing image sidecars, request-log correlation and media co
 
 Root, 5 November 2026: she picks the format, and GIF and SVG have the same publication policy as PNG and JPEG. The features apply when `bot.env` has an entry for the model. The activation steps are in [TODO.md](../TODO.md).
 
-`IMAGE_GEN_FEATURES` is a JSON object. It maps an exact model ID in `IMAGE_GEN_MODELS` to a list of features: `gif`, `svg` and `markup`. Only the entry of `IMAGE_GEN_MODEL` is used. Without an entry, the tool schema and the request body do not change. An invalid value disables image generation, and `IMAGE_GEN_CONFIG_ERROR` names the setting.
+`IMAGE_GEN_FEATURES` is a JSON object. It maps each exact model ID to a list of features such as `gif`, `svg` and `markup`.
+Each ID must exist in `IMAGE_GEN_MODELS`. Only the entry for `IMAGE_GEN_MODEL` applies.
+Without an entry, the tool schema and the request body do not change.
+An invalid value disables image generation at startup. An invalid edit to an active profile leaves the previous settings in use.
 
 ```dotenv
 IMAGE_GEN_FEATURES='{"provider/gpt-image-2.6-sunburst":["gif","svg","markup"]}'

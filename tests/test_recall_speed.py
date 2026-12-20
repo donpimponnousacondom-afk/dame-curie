@@ -18,7 +18,7 @@ def store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[rag.RAGMemoryManager]:
     """Use a tiny offline store with independent facts and messages on the same connection."""
-    monkeypatch.setattr(rag, "EMBED_DIM", 8)
+    monkeypatch.setattr("config.Config.EMBED_DIM", 8)
     memory = rag.RAGMemoryManager(str(tmp_path))
     axes = np.eye(8, dtype=np.float32)
     memory._embed_for_query = AsyncMock(return_value=axes[0])
@@ -288,7 +288,7 @@ def test_full_room_and_global_facts_stay_cached_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A full room and a separate fact scan should both reuse their vectors on the next turn."""
-    monkeypatch.setattr(rag, "EMBED_DIM", 1536)
+    monkeypatch.setattr("config.Config.EMBED_DIM", 1536)
     memory = rag.RAGMemoryManager(str(tmp_path))
     vector = np.zeros(1536, dtype=np.float32)
     vector[0] = 1

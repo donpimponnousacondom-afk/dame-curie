@@ -14,7 +14,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 
 from bot import DameCurieBot
-from config import Config
+from config import Config, parse_ai_settings
 from jobs import BackgroundJobManager
 from message_pipeline import ReplyQueue
 from provider_reload import (
@@ -24,7 +24,6 @@ from provider_reload import (
     provider_round,
     providers_idle,
 )
-from provider_settings import parse_provider_settings
 from providers import OpenAICompatibleProvider, ProviderRequestError
 from test_providers import FakeErrorResponse, FakeResponse, FakeSequenceSession, FakeSession
 
@@ -41,7 +40,7 @@ _SECRET_MARKER = "synthetic-secret-marker"
 
 def _settings(**overrides):
     """Baseline provider settings exactly as the parser produces them."""
-    return parse_provider_settings({**_BASE_ENV, **overrides})
+    return parse_ai_settings({**_BASE_ENV, **overrides})
 
 
 def _env_text(**pairs):

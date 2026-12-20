@@ -18,6 +18,7 @@ from test_self_identity import _bot
 def voice_bot() -> SimpleNamespace:
     """Use the voice prompt builder with the same synthetic identity as text chat."""
     bot = _bot()
+    bot.config = bot_module.Config()
     bot._vc_build_system_prompt = DameCurieBot._vc_build_system_prompt.__get__(bot)
     bot._vc_build_prompt_messages = DameCurieBot._vc_build_prompt_messages.__get__(bot)
     bot.memory.get_channel_memory = AsyncMock(return_value=[])
@@ -115,10 +116,19 @@ def test_voice_prompt_reports_disabled_history(voice_bot: SimpleNamespace) -> No
     assert "prior text failure" in bot._failure_notices.pending("300")[1]
 
 
-@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize(
+    ("shared", "asr_error", "cause"),
+    [
+        (False, None, "OperationalError: locked"),
+        (True, None, "ValueError: bad expiry"),
+        (False, RuntimeError("bad Riva key"), "RuntimeError: bad Riva key"),
+    ],
+)
 def test_voice_read_failure_stops_the_request(
     voice_bot: SimpleNamespace,
     shared: bool,
+    asr_error: RuntimeError | None,
+    cause: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -138,9 +148,8 @@ def test_voice_read_failure_stops_the_request(
         side_effect=ValueError("bad expiry")
     )
     bot.memory.get_channel_memory.side_effect = sqlite3.OperationalError("locked")
-    monkeypatch.setattr(
-        bot_module, "_transcribe_vc_wav", AsyncMock(return_value="hello")
-    )
+    transcription = AsyncMock(return_value="hello", side_effect=asr_error)
+    monkeypatch.setattr(bot_module, "_transcribe_vc_wav", transcription)
     wav = tmp_path / "voice.wav"
     wav.touch()
     asyncio.run(
@@ -149,7 +158,6 @@ def test_voice_read_failure_stops_the_request(
         )
     )
     bot._vc_generate_ai_response.assert_not_awaited()
-    cause = "ValueError: bad expiry" if shared else "OperationalError: locked"
     notice = bot._failure_notices.pending("300")[1]
     assert cause in notice and cause in caplog.text
     assert "No voice request was sent." in notice

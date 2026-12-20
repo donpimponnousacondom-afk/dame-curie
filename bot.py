@@ -24,6 +24,7 @@ import traceback
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -221,6 +222,9 @@ def _patch_voice_recv_decoder():
 
 _patch_voice_recv_decoder()
 
+# bot_tools preloads the file for owner IDs. Deleted provider keys must use the environment from before that read.
+INHERITED_ENVIRONMENT = dict(os.environ)
+
 from autonomy import AutonomyEngine, _reply_relation_bit  # noqa: E402
 import watch_policy  # noqa: E402
 import channel_watch  # noqa: E402
@@ -323,11 +327,10 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     close_shared_session,
 )
 from captcha_solver import CaptchaSolveError, build_solver  # noqa: E402
-from config import CHROME_PLATFORMS, ENV_FILE, INHERITED_ENVIRONMENT, Config, chrome_tls_target  # noqa: E402
+from config import AI_SETTINGS, CHROME_PLATFORMS, ENV_FILE, Config, chrome_tls_target  # noqa: E402 - capture the environment first
 from provider_reload import (
     ProviderReload, apply_provider_reload, close_retired_providers, provider_round, retire_provider,
 )
-from provider_settings import PROVIDER_FIELDS
 from conversation_memory import (
     BATCH_POSTS, MAX_RECAP_TOKENS, SUMMARY_IDLE_SECONDS, SUMMARY_POLL_SECONDS, SUMMARY_SCAN_RETRY_SECONDS,
     SummaryError, summary_prompt,
@@ -388,8 +391,10 @@ from control_defaults import (  # noqa: E402
     SERVER_PROMPT_MAX_BYTES,
     AudioInputConfigError,
     audio_input_enabled,
+    image_input_enabled,
     parse_bool,
     validate_audio_models,
+    video_input_enabled,
 )
 import guild_onboarding  # noqa: E402
 from inbox import (  # noqa: E402
@@ -697,14 +702,15 @@ TOOL_LINE_RE = re.compile(r"(?im)^\s*(?:TOOL|CALL)\s+([A-Za-z_]\w*)\s*[:\-]?\s*"
 TEXT_ATTACHMENT_MAX_BYTES = 512 * 1024
 
 
-async def _synthesize_local_tts_wav(text: str, output_path: str) -> str | None:
+async def _synthesize_local_tts_wav(text: str, output_path: str, config: Config) -> str | None:
+    """Use the local settings selected for this voice request."""
     espeak = shutil.which("espeak-ng") or shutil.which("espeak")
     if not espeak:
         return None
     raw_path = output_path + ".local.wav"
-    voice = Config.TTS_LOCAL_VOICE
-    speed = Config.TTS_LOCAL_SPEED
-    pitch = Config.TTS_LOCAL_PITCH
+    voice = config.TTS_LOCAL_VOICE
+    speed = config.TTS_LOCAL_SPEED
+    pitch = config.TTS_LOCAL_PITCH
     options = []
     for flag, value in (("-v", voice), ("-s", speed), ("-p", pitch)):
         if value is not None:
@@ -770,10 +776,11 @@ async def _synthesize_local_tts_wav(text: str, output_path: str) -> str | None:
     return output_path
 
 
-async def _synthesize_tts_wav(text: str, output_path: str) -> str:
-    engine = Config.TTS_ENGINE
+async def _synthesize_tts_wav(text: str, output_path: str, config: Config) -> str:
+    """Keep the speech engine and voice together through playback preparation."""
+    engine = config.TTS_ENGINE
     if engine == "local":
-        local = await _synthesize_local_tts_wav(text, output_path)
+        local = await _synthesize_local_tts_wav(text, output_path, config)
         if not local:
             raise RuntimeError("Configured local TTS failed")
         return local
@@ -783,14 +790,14 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
         import riva.client
         from riva.client.proto import riva_audio_pb2
 
-        if not all((Config.NVIDIA_API_KEY, Config.TTS_RIVA_FUNCTION_ID, Config.TTS_RIVA_VOICE, Config.TTS_RIVA_LANGUAGE)):
+        if not all((config.NVIDIA_API_KEY, config.TTS_RIVA_FUNCTION_ID, config.TTS_RIVA_VOICE, config.TTS_RIVA_LANGUAGE)):
             raise ValueError("Riva TTS requires NVIDIA_API_KEY, TTS_RIVA_FUNCTION_ID, TTS_RIVA_VOICE and TTS_RIVA_LANGUAGE")
         auth = riva.client.Auth(
             uri="grpc.nvcf.nvidia.com:443",
             use_ssl=True,
             metadata_args=[
-                ["function-id", Config.TTS_RIVA_FUNCTION_ID],
-                ["authorization", f"Bearer {Config.NVIDIA_API_KEY}"],
+                ["function-id", config.TTS_RIVA_FUNCTION_ID],
+                ["authorization", f"Bearer {config.NVIDIA_API_KEY}"],
             ],
             options=[
                 ("grpc.max_receive_message_length", 64 * 1024 * 1024),
@@ -802,8 +809,8 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
             None,
             lambda: service.synthesize(
                 text=text,
-                voice_name=Config.TTS_RIVA_VOICE,
-                language_code=Config.TTS_RIVA_LANGUAGE,
+                voice_name=config.TTS_RIVA_VOICE,
+                language_code=config.TTS_RIVA_LANGUAGE,
                 sample_rate_hz=48000,
                 encoding=riva_audio_pb2.AudioEncoding.LINEAR_PCM,
             ),
@@ -825,10 +832,10 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
         await _synthesize_fish_tts(
             text,
             mp3_path,
-            api_key=Config.FISH_API_KEY,
-            model=Config.TTS_FISH_MODEL,
-            reference_id=Config.TTS_FISH_REFERENCE_ID,
-            fmt=Config.TTS_FISH_FORMAT,
+            api_key=config.FISH_API_KEY,
+            model=config.TTS_FISH_MODEL,
+            reference_id=config.TTS_FISH_REFERENCE_ID,
+            fmt=config.TTS_FISH_FORMAT,
         )
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg",
@@ -862,15 +869,9 @@ async def _synthesize_tts_wav(text: str, output_path: str) -> str:
             os.unlink(mp3_path)
 
 
-_riva_asr_service = None
-_riva_asr_auth_key = ""
-
-
-def _riva_asr_service_cached(api_key: str, function_id: str):
-    global _riva_asr_service, _riva_asr_auth_key
-    cache_key = f"{api_key}:{function_id}"
-    if _riva_asr_service is not None and _riva_asr_auth_key == cache_key:
-        return _riva_asr_service
+@lru_cache(maxsize=1)
+def _riva_asr_service_cached(api_key: str, function_id: str) -> Any:
+    """Reuse only a client with the same credential and Riva function, including after a cancelled call."""
     import riva.client
 
     auth = riva.client.Auth(
@@ -888,25 +889,24 @@ def _riva_asr_service_cached(api_key: str, function_id: str):
             ],
         ),
     )
-    _riva_asr_service = riva.client.ASRService(auth)
-    _riva_asr_auth_key = cache_key
-    return _riva_asr_service
+    return riva.client.ASRService(auth)
 
 
-def _transcribe_riva_wav_sync(wav_path: str) -> str:
+def _transcribe_riva_wav_sync(wav_path: str, config: Config) -> str:
     """Offline NVIDIA Riva ASR. Returns stripped transcript or empty string."""
     import wave
 
     import riva.client
+    from grpc import RpcError
     from riva.client.proto import riva_audio_pb2
 
-    api_key = Config.NVIDIA_API_KEY
+    api_key = config.NVIDIA_API_KEY
     if not api_key:
         raise RuntimeError("NVIDIA_API_KEY is not configured")
-    function_id = Config.ASR_RIVA_FUNCTION_ID
+    function_id = config.ASR_RIVA_FUNCTION_ID
     if not function_id:
         raise RuntimeError("ASR_RIVA_FUNCTION_ID is not configured")
-    language_code = Config.ASR_RIVA_LANGUAGE
+    language_code = config.ASR_RIVA_LANGUAGE
     if not language_code:
         raise RuntimeError("ASR_RIVA_LANGUAGE is not configured")
     with wave.open(wav_path, "rb") as wav_f:
@@ -915,14 +915,17 @@ def _transcribe_riva_wav_sync(wav_path: str) -> str:
         audio_bytes = wav_f.readframes(wav_f.getnframes())
     if not audio_bytes:
         return ""
-    config = riva.client.RecognitionConfig(
+    recognition = riva.client.RecognitionConfig(
         encoding=riva_audio_pb2.AudioEncoding.LINEAR_PCM,
         sample_rate_hertz=sample_rate,
         language_code=language_code,
         audio_channel_count=channels,
     )
-    service = _riva_asr_service_cached(api_key, function_id)
-    response = service.offline_recognize(audio_bytes, config)
+    try:
+        service = _riva_asr_service_cached(api_key, function_id)
+        response = service.offline_recognize(audio_bytes, recognition)
+    except RpcError as exc:
+        raise RuntimeError(describe_failure(exc)) from exc
     parts = []
     for result in getattr(response, "results", []) or []:
         alts = getattr(result, "alternatives", None) or []
@@ -933,16 +936,10 @@ def _transcribe_riva_wav_sync(wav_path: str) -> str:
     return " ".join(parts).strip()
 
 
-async def _transcribe_vc_wav(wav_path: str) -> str:
-    """Transcribe a VC utterance WAV via NVIDIA Riva ASR (not Whisper)."""
-    try:
-        text = await asyncio.get_running_loop().run_in_executor(
-            None, _transcribe_riva_wav_sync, wav_path
-        )
-        return (text or "").strip()
-    except Exception as e:
-        logger.warning("Riva ASR failed for %s: %s", Path(wav_path).name, e)
-        return ""
+async def _transcribe_vc_wav(wav_path: str, config: Config) -> str:
+    """Pass the selected profile into the worker. A failed request must remain distinct from silence."""
+    text = await asyncio.to_thread(_transcribe_riva_wav_sync, wav_path, config)
+    return text.strip()
 
 
 _ARCHIVE_MEDIA_EXTS = {
@@ -1611,12 +1608,9 @@ class DameCurieBot(commands.Bot):
             "OPENAI_API_KEY", "OPENAI_COMPAT_API_KEY", "OPENAI_FALLBACK_API_KEY",
             "OPENAI_VISION_API_KEY", "EMBED_API_KEY", "AUTONOMY_API_KEY", "AUX_API_KEY",
             "CAPTCHA_SOLVER_API_KEY", "IMAGE_GEN_API_KEY", "NVIDIA_API_KEY",
-            "PARALLEL_API_KEY",
+            "PARALLEL_API_KEY", "FISH_API_KEY",
         )
         credentials = [getattr(self.config, name, "") or "" for name in credential_names]
-        credentials.extend(os.getenv(name, "") for name in (
-            "FISH_API_KEY",
-        ))
         configure_incident_store(Path(self.config.DATA_DIR) / "error_history.json", secrets=credentials)
         root_logger = logging.getLogger()
         if not any(isinstance(handler, IncidentLoggingHandler) for handler in root_logger.handlers):
@@ -1879,8 +1873,7 @@ class DameCurieBot(commands.Bot):
         self._retired_providers: list[OpenAICompatibleProvider] = []
         self._provider_rounds_active = 0
         self._provider_reload = ProviderReload(
-            ENV_FILE, INHERITED_ENVIRONMENT,
-            {name: getattr(self.config, name) for name in PROVIDER_FIELDS},
+            ENV_FILE, INHERITED_ENVIRONMENT, AI_SETTINGS,
         )
         self._setup_memory()
         self._setup_tools()
@@ -2180,7 +2173,7 @@ class DameCurieBot(commands.Bot):
 
     def _setup_memory(self):
         self.memory = RAGMemoryManager(
-            data_dir=self.config.DATA_DIR, max_messages=self.config.MEMORY_MESSAGE_LIMIT
+            data_dir=self.config.DATA_DIR, max_messages=self.config.MEMORY_MESSAGE_LIMIT, config=self.config,
         )
 
         async def _ltm_summarizer_fn(transcript: str, max_facts: int = 20) -> str:
@@ -2206,6 +2199,19 @@ class DameCurieBot(commands.Bot):
         )
         self.inbox = InboxStore(self.config.DATA_DIR)
         # Notice ids the last prompt carried, marked read once he speaks.
+
+    def _provider_tools(self, config: Config) -> dict[str, Any]:
+        """Stage tool switches in startup order without rebuilding other tools or reloading plugins."""
+        tools = {}
+        if config.ENABLE_IMAGE_GEN:
+            tools["image_generator"] = ImageGeneratorTool(self)
+        for name, tool in self.tools.items():
+            if name in {"image_generator", "tts"}:
+                continue
+            tools[name] = tool
+            if name == "typing" and config.ENABLE_TTS:
+                tools["tts"] = TtsTool(self)
+        return tools
 
     def _setup_tools(self):
         # Every tool is gated by an ENABLE_* env var so a fresh install
@@ -4684,7 +4690,9 @@ class DameCurieBot(commands.Bot):
         media_refresh_ok = True
         if media_changed:
             try:
-                media = await self._extract_context_media(message)
+                # An edit can deliver frames directly to a reply that starts during extraction.
+                async with provider_round(self):
+                    media = await self._extract_context_media(message)
             except Exception:
                 media_refresh_ok = False
                 logger.warning(
@@ -4705,7 +4713,7 @@ class DameCurieBot(commands.Bot):
                 )
             )
             if media_refresh_ok and (
-                DameCurieBot._image_input_enabled(self) or old_cached
+                image_input_enabled(self) or old_cached
             ):
                 self._replace_media_context_for_message(channel_id, mid, media)
         latest_state = update_state.get(mid)
@@ -5222,7 +5230,7 @@ class DameCurieBot(commands.Bot):
             )
         )
         if (
-            DameCurieBot._image_input_enabled(self)
+            image_input_enabled(self)
             and not (reply_path_enabled and self._should_live_reply(message))
             and self._message_carries_media(message)
         ):
@@ -6658,10 +6666,8 @@ class DameCurieBot(commands.Bot):
             try:
                 with tempfile.TemporaryDirectory(prefix="dame-curie-vc-") as tmp:
                     wav_path = str(Path(tmp) / "tts.wav")
-                    await _synthesize_tts_wav(
-                        rest[:400],
-                        wav_path,
-                    )
+                    async with provider_round(self):
+                        await _synthesize_tts_wav(rest[:400], wav_path, self.config)
                     key = self._vc_context_key(
                         message.guild,
                         getattr(vc, "channel", target_channel),
@@ -7106,7 +7112,13 @@ class DameCurieBot(commands.Bot):
             self._vc_gen_counter[key] = my_gen
             wav_bytes = Path(wav_path).stat().st_size
             t_asr = time.perf_counter()
-            transcript = await _transcribe_vc_wav(wav_path)
+            try:
+                transcript = await _transcribe_vc_wav(wav_path, self.config)
+            except (RuntimeError, ValueError, OSError, ImportError) as exc:
+                failure = f"Riva voice transcription failed ({describe_failure(exc)}). No voice request was sent."
+                logger.error("%s", failure)
+                self._failure_notices.record(str(getattr(text_channel, "id", "")), failure)
+                return
             t_media = time.perf_counter()
             if not transcript:
                 logger.info(
@@ -7260,10 +7272,7 @@ class DameCurieBot(commands.Bot):
                 t_tts = time.perf_counter()
                 if re.match(r"^\s*\[voice=", response):
                     raise ValueError("Voice selection must be set in the TTS configuration")
-                await _synthesize_tts_wav(
-                    response,
-                    wav_path,
-                )
+                await _synthesize_tts_wav(response, wav_path, self.config)
                 t_tts_done = time.perf_counter()
                 if sink:
                     sink.set_ignore_until(loop.time() + 90.0)
@@ -9781,7 +9790,7 @@ class DameCurieBot(commands.Bot):
             return await _read_response_limited(resp, max_bytes)
 
     async def _extract_media(self, message) -> tuple[list[str], list[dict]]:
-        proc_img = DameCurieBot._image_input_enabled(self)
+        proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
         images = []
         media = []
@@ -9855,8 +9864,11 @@ class DameCurieBot(commands.Bot):
                     attachment, "Direct audio input was off at download. You cannot hear this recording.", disabled=True
                 )
                 continue
-            if kind == "video" and not parse_bool(getattr(self.config, "ENABLE_VIDEO_INPUT", True), True):
+            if kind == "video" and not video_input_enabled(self):
                 unavailable(attachment, "Video input is off. No frames or audio were supplied.", disabled=True)
+                continue
+            if kind == "image" and not proc_img:
+                unavailable(attachment, "Image input is off.", disabled=True)
                 continue
             if not proc_img and not proc_aud:
                 unavailable(attachment, "Image and audio input are off.", disabled=True)
@@ -9915,6 +9927,7 @@ class DameCurieBot(commands.Bot):
                     mime = image_mime(blob, mime)
                 filename = attachment.filename
                 if mime.startswith("image/") and not proc_img:
+                    unavailable(attachment, "The file contained an image. Image input is off.", disabled=True)
                     continue
                 if mime == "image/gif":
                     normalized = await self._normalize_gif(
@@ -10133,7 +10146,7 @@ class DameCurieBot(commands.Bot):
         """Extract representative frames and audio track from video for reliable model coverage."""
         results = []
         if include_frames is None:
-            include_frames = DameCurieBot._image_input_enabled(self)
+            include_frames = image_input_enabled(self)
         suffix = Path(filename).suffix.lower() or ".mp4"
         try:
             with tempfile.TemporaryDirectory(prefix="dame-curie-vderiv-") as tmp:
@@ -10767,12 +10780,20 @@ class DameCurieBot(commands.Bot):
         mime = image_mime(blob, mime)
         if ext in _ARCHIVE_MEDIA_EXTS and mime.startswith("image/"):
             return None
+        video = mime.startswith("video/")
+        disabled = ""
         if mime.startswith("audio/") and not audio_input_enabled(self):
+            disabled = "Direct audio"
+        elif mime.startswith("image/") and not image_input_enabled(self):
+            disabled = "Image"
+        elif video and not video_input_enabled(self):
+            disabled = "Video"
+        if disabled:
             # A visual tool needs the actual response type to explain the mismatch.
             item = self._media_item(
                 b64="", mime_type=mime, filename=filename, is_image=False, message_id=message_id, url=url
             )
-            item["skipped"] = f"URL returned {mime}. Direct audio input was off at download."
+            item["skipped"] = f"URL returned {mime}. {disabled} input was off at download."
             return item
         if not mime.startswith(("image/", "video/", "audio/")):
             logger.warning(
@@ -10784,7 +10805,7 @@ class DameCurieBot(commands.Bot):
             normalized = await self._normalize_gif(blob, anim_name, max_size)
             if normalized:
                 blob, mime, filename = normalized
-        elif mime.startswith("video/") and gif_host:
+        elif video and gif_host and image_input_enabled(self):
             normalized = await self._normalize_gif(
                 blob,
                 filename if Path(filename).suffix else f"{filename}.mp4",
@@ -10796,7 +10817,7 @@ class DameCurieBot(commands.Bot):
         logger.info(
             f"Extracted embed media {filename} ({len(blob)} bytes, mime={mime})"
         )
-        return self._media_item(
+        item = self._media_item(
             b64=base64.b64encode(blob).decode("utf-8"),
             mime_type=mime,
             filename=filename,
@@ -10807,6 +10828,10 @@ class DameCurieBot(commands.Bot):
             # original instead of only having a base64 copy.
             url=url,
         )
+        if video and is_image:
+            # A contact sheet keeps its origin even when a caller relabels the link.
+            item["from_video"] = True
+        return item
 
     async def _extract_video_item_derivatives(
         self,
@@ -10827,10 +10852,7 @@ class DameCurieBot(commands.Bot):
         encoded = str(item.get("b64") or "")
         if not encoded:
             return []
-        if not parse_bool(
-            getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        ):
+        if not video_input_enabled(self):
             return []
         try:
             blob = base64.b64decode(encoded, validate=True)
@@ -10848,7 +10870,7 @@ class DameCurieBot(commands.Bot):
             item.get("message_id"),
             max_size,
             source_url=str(item.get("url") or ""),
-            include_frames=DameCurieBot._image_input_enabled(self),
+            include_frames=image_input_enabled(self),
             source_prefix=source_prefix,
         )
 
@@ -10858,12 +10880,9 @@ class DameCurieBot(commands.Bot):
             return []
         max_size = self._max_media_bytes()
         turn = current_foreground_turn()
-        proc_img = DameCurieBot._image_input_enabled(self)
+        proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
-        video_input_enabled = parse_bool(
-            getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        )
+        proc_video = video_input_enabled(self)
         media = []
         text_blocks = []
         message_id = getattr(message, "id", None)
@@ -10894,10 +10913,10 @@ class DameCurieBot(commands.Bot):
                     break
                 if _YouTubeTool._is_youtube_url(url):
                     continue
-                if label in {"image", "thumbnail"} and not proc_img:
+                if label != "video" and not proc_img:
                     continue
                 if label == "video" and (
-                    not video_input_enabled or not (proc_img or proc_aud)
+                    not proc_video or not (proc_img or proc_aud)
                 ):
                     continue
                 ext = Path(urlparse(url).path).suffix.lower()
@@ -10914,7 +10933,7 @@ class DameCurieBot(commands.Bot):
                 if not item:
                     continue
                 if item.get("skipped"):
-                    # Explain the missing audio without spending a visual slot.
+                    # Preserve the reason without spending a visual slot.
                     media.append(item)
                     continue
                 raw = str(item.get("b64") or "")
@@ -10931,7 +10950,7 @@ class DameCurieBot(commands.Bot):
                     pending_video.append(item)
                     continue
                 if mime.startswith("video/"):
-                    if not video_input_enabled:
+                    if not proc_video:
                         continue
                     pending_video.append(item)
                     continue
@@ -11061,16 +11080,13 @@ class DameCurieBot(commands.Bot):
         host network), the size cap, and a real content-type check - the
         extension only decides what is worth fetching, never what it is.
         """
-        proc_img = DameCurieBot._image_input_enabled(self)
+        proc_img = image_input_enabled(self)
         proc_aud = audio_input_enabled(self)
         if not proc_img and not proc_aud:
             return []
         skip = skip_urls or set()
         video_exts = getattr(self, "_LINK_VIDEO_EXTS", DameCurieBot._LINK_VIDEO_EXTS)
-        video_input_enabled = parse_bool(
-            getattr(getattr(self, "config", None), "ENABLE_VIDEO_INPUT", True),
-            True,
-        )
+        proc_video = video_input_enabled(self)
         wanted = [
             (url, ext)
             for url, ext in self._media_link_refs(
@@ -11082,7 +11098,7 @@ class DameCurieBot(commands.Bot):
                 (ext in self._LINK_IMAGE_EXTS and proc_img)
                 or (ext in self._LINK_AUDIO_EXTS and proc_aud)
                 or (
-                    ext in video_exts and video_input_enabled and (proc_img or proc_aud)
+                    ext in video_exts and proc_video and (proc_img or proc_aud)
                 )
             )
         ]
@@ -11156,6 +11172,15 @@ class DameCurieBot(commands.Bot):
                 else None
             )
             fname = item.get("filename", "attachment")
+            entry = {
+                "b64": item["b64"],
+                "mime_type": item["mime_type"],
+                "filename": fname,
+                "message_id": mid,
+                "url": item.get("url", ""),
+                "from_video": item.get("from_video") or (item.get("source") or "").endswith("_frame"),
+                "uses_left": MEDIA_CONTEXT_USES,
+            }
             replaced = False
             if mid is not None:
                 for existing in cached:
@@ -11163,25 +11188,11 @@ class DameCurieBot(commands.Bot):
                         str(existing.get("message_id")) == mid
                         and existing.get("filename") == fname
                     ):
-                        existing["uses_left"] = MEDIA_CONTEXT_USES
-                        existing["b64"] = item["b64"]
-                        existing["mime_type"] = item["mime_type"]
-                        existing["url"] = item.get("url", "")
+                        existing.update(entry)
                         replaced = True
                         break
             if not replaced:
-                cached.append(
-                    {
-                        "b64": item["b64"],
-                        "mime_type": item["mime_type"],
-                        "filename": fname,
-                        "message_id": mid,
-                        "url": item.get("url", ""),
-                        # Decremented after each handled message. Do not "clean this up"
-                        # back to a big number unless you enjoy haunted image context.
-                        "uses_left": MEDIA_CONTEXT_USES,
-                    }
-                )
+                cached.append(entry)
         # Enforce cap: keep only the most recent MAX_VISUAL_MEMORY_IMAGES
         if len(cached) > MAX_VISUAL_MEMORY_IMAGES:
             cached = cached[-MAX_VISUAL_MEMORY_IMAGES:]
@@ -11191,8 +11202,13 @@ class DameCurieBot(commands.Bot):
         )
 
     def _get_media_context(self, channel_id: str, message_id=None) -> list[dict]:
+        if not image_input_enabled(self):
+            return []
+        video = video_input_enabled(self)
         active = []
         for item in self._media_context.get(channel_id, []):
+            if not video and item["from_video"]:
+                continue
             if message_id is not None and str(item.get("message_id")) != str(
                 message_id
             ):
@@ -11390,22 +11406,6 @@ class DameCurieBot(commands.Bot):
     # (deduped per user) and the LLM dispatch is skipped. Never DM
     # the user about sleep. The wake is automatic when the monotonic
     # deadline passes.
-
-    def _image_input_enabled(self) -> bool:
-        """Both switches have to agree before an image reaches the model.
-
-        `ENABLE_IMAGE_INPUT` is the install-level switch (documented in the
-        README, reported by doctor.py); `process_images` is the
-        runtime toggle. Only the second one was ever read, so setting
-        `ENABLE_IMAGE_INPUT=false` in .env changed nothing and images kept
-        being forwarded - the exact opposite of what someone turning it off
-        for cost or privacy reasons expects.
-        """
-        config = getattr(self, "config", None)
-        if config is not None and not getattr(config, "ENABLE_IMAGE_INPUT", True):
-            return False
-        control = getattr(self, "_control", None) or {}
-        return parse_bool(control.get("process_images"), True)
 
     def _is_sleeping(self) -> tuple[bool, int]:
         """Return (sleeping, seconds_remaining) for manual sleep only.
@@ -11881,7 +11881,7 @@ class DameCurieBot(commands.Bot):
                     },
                 )
             )
-            if DameCurieBot._image_input_enabled(self):
+            if image_input_enabled(self):
                 grid = await self._maybe_emoji_grid(message, channel_id)
                 if grid is not None:
                     media.append(grid)
@@ -12030,9 +12030,7 @@ class DameCurieBot(commands.Bot):
                 + "None of them is in your prompt."
             ).strip()
         # Only an image can be recovered with see_image.
-        if not active_media and self._message_carries_media(message) and parse_bool(
-            self._control.get("process_images"), True
-        ):
+        if not active_media and self._message_carries_media(message) and image_input_enabled(self):
             raw_urls = [
                 str(getattr(a, "url", "") or "").strip()
                 for a in self._payload_attr_list(message, "attachments", 5)
@@ -12131,11 +12129,11 @@ class DameCurieBot(commands.Bot):
                     yt_done = await asyncio.gather(*yt_tasks)
                     for _, yt_result in yt_done:
                         if yt_result:
-                            pre_results.append(f"Tool youtube (auto): {yt_result}")
-                            _IMG_RE = re.compile(
-                                r"__IMAGE_B64__([A-Za-z0-9+/=\s]+)__END_IMAGE_B64__"
-                            )
-                            for match in _IMG_RE.finditer(yt_result):
+                            text = TOOL_IMAGE.sub("", yt_result).strip()
+                            pre_results.append(f"Tool youtube (auto): {text}")
+                            if not image_input_enabled(self):
+                                continue
+                            for match in TOOL_IMAGE.finditer(yt_result):
                                 raw = re.sub(r"\s+", "", match.group(1))
                                 if len(raw) >= 5_000_000:
                                     continue
@@ -14048,6 +14046,9 @@ class DameCurieBot(commands.Bot):
                 key = hashlib.sha256(raw.encode("ascii")).hexdigest()
                 if key in local_media_keys:
                     continue
+                if not image_input_enabled(self):
+                    dropped_media[key] = "image processing is disabled"
+                    continue
                 if len(raw) >= 5_000_000:
                     dropped_media[key] = "the image is larger than 5,000,000 base64 characters"
                     continue
@@ -14657,7 +14658,7 @@ class DameCurieBot(commands.Bot):
                         f"({failed}); memory recall is ranked for a message {age:.0f}s ago"
                     )
                 _spawn_background(refresh())
-                token = QUERY_VECTOR_OVERRIDE.set((text, warm[0]))
+                token = QUERY_VECTOR_OVERRIDE.set((text, warm[0], memory.embedding_backend))
                 logger.info(
                     "Memory recall: warm, searching with the query vector from %.0fs ago; "
                     "the vector of this message is computed in the background",
@@ -15008,6 +15009,8 @@ class DameCurieBot(commands.Bot):
         # model sees each one with its cause, so it does not guess why
         # something is missing and can tell root.
         memory_gaps: list[str] = []
+        if (reload := getattr(self, "_provider_reload", None)) and reload.error:
+            memory_gaps.append(f"the provider reload failed ({reload.error}). Previous settings still apply")
         if audio_error := getattr(self, "_audio_control_error", None):
             memory_gaps.append(f"the control reload failed ({audio_error}). Previous settings still apply")
         settings_error = _short_turn_settings_error(self._control)
@@ -15471,6 +15474,10 @@ class DameCurieBot(commands.Bot):
                             )
                     _mark("channel_recap")
                 ctx_spare = ctx_plan.spare_after("entity", "recap")
+                recall_config = getattr(self, "config", Config)
+                fact_min = getattr(recall_config, "RAG_FACT_MIN_SIMILARITY", Config.RAG_FACT_MIN_SIMILARITY)
+                message_min = getattr(recall_config, "RAG_MESSAGE_MIN_SIMILARITY", Config.RAG_MESSAGE_MIN_SIMILARITY)
+                web_min = getattr(recall_config, "RAG_WEB_MIN_SIMILARITY", Config.RAG_WEB_MIN_SIMILARITY)
                 semantic = hasattr(self.memory, "rag_search") and (
                     not hasattr(self.memory, "embeddings_enabled") or self.memory.embeddings_enabled()
                 )
@@ -15492,7 +15499,7 @@ class DameCurieBot(commands.Bot):
                         kinds=["ltm"],
                         guild_id=str(getattr(message.guild, "id", "") or ""),
                         channel_id=str(getattr(message.channel, "id", "") or ""),
-                        min_similarity=Config.RAG_FACT_MIN_SIMILARITY,
+                        min_similarity=fact_min,
                         apply_recency=False,
                         top_k=max(candidates, ltm_cap + len(shown_facts)),
                         note_query=live_query if ltm_cap else None,
@@ -15501,7 +15508,7 @@ class DameCurieBot(commands.Bot):
                     rag_context = [
                         r
                         for r in rag_results
-                        if (r.get("subject_match") or r.get("similarity", 0) >= Config.RAG_FACT_MIN_SIMILARITY)
+                        if (r.get("subject_match") or r.get("similarity", 0) >= fact_min)
                         and str(r["content"]).strip() not in shown_facts
                     ]
                     if warm_recall:
@@ -15523,7 +15530,7 @@ class DameCurieBot(commands.Bot):
                         guild_id=recall_guild,
                         channel_id=str(getattr(message.channel, "id", "") or ""),
                         exact_guild=bool(recall_guild),
-                        min_similarity=Config.RAG_MESSAGE_MIN_SIMILARITY,
+                        min_similarity=message_min,
                         apply_recency=True,
                         recency_tau_days=3.0,  # tight tau - recent chat
                         top_k=max(candidates, RECALLED_POSTS),
@@ -15533,7 +15540,7 @@ class DameCurieBot(commands.Bot):
                     rag_recent = [
                         r
                         for r in recent_results
-                        if r.get("topic_anchor") or r.get("similarity", 0) >= Config.RAG_MESSAGE_MIN_SIMILARITY
+                        if r.get("topic_anchor") or r.get("similarity", 0) >= message_min
                     ]
                     if warm_recall:
                         direct = [row for row in rag_recent if row.get("topic_anchor")]
@@ -15575,14 +15582,14 @@ class DameCurieBot(commands.Bot):
                             query,
                             guild_id=str(getattr(message.guild, "id", "") or ""),
                             top_k=4,
-                            min_similarity=Config.RAG_WEB_MIN_SIMILARITY,
+                            min_similarity=web_min,
                             max_age_days=7,
                         )
                         _mark("web_results")
                         rag_web = [
                             r
                             for r in web_rows
-                            if r.get("similarity", 0) >= Config.RAG_WEB_MIN_SIMILARITY
+                            if r.get("similarity", 0) >= web_min
                         ]
                     except Exception as e:
                         cause = f"{type(e).__name__}: {e}"

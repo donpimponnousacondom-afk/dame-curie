@@ -20,7 +20,7 @@ def memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[rag.RAGMemoryManager]:
     """Use a fresh store and perform no background embedding requests."""
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     manager = rag.RAGMemoryManager(str(tmp_path))
     with closing(manager._db):
         yield manager

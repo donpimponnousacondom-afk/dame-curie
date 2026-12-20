@@ -224,10 +224,9 @@ def test_change_updates_literal_and_semantic_results(
 ) -> None:
     """The embedded old version disappears before the new background vector arrives."""
     import numpy as np
-    import rag_memory
 
     memory = admin.memory
-    monkeypatch.setattr(rag_memory, "EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
     unit = np.ones(memory.embed_dim, dtype=np.float32)
     memory._embed_for_query = AsyncMock(return_value=unit)
     memory._embed = AsyncMock(return_value=unit)

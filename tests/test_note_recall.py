@@ -25,8 +25,8 @@ def archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[rag.RAGMemoryManager]:
     """The warm vector points to Python. Older conversations have orthogonal vectors."""
-    monkeypatch.setattr(rag, "EMBED_DIM", 8)
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.EMBED_DIM", 8)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
     manager = rag.RAGMemoryManager(str(tmp_path))
     axes = np.eye(8, dtype=np.float32)
     blob = axes[0].tobytes()

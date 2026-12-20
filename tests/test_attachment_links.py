@@ -298,6 +298,19 @@ def test_model_without_audio_gets_the_link_and_reason_only(
     assert "Download a file" not in summary
 
 
+def test_image_switch_keeps_the_link_without_downloading_when_audio_is_on() -> None:
+    """Audio input alone must not trigger an image download or remove the attachment link."""
+    bot = _bot(process_audio=True)
+    bot.config.ENABLE_IMAGE_INPUT = False
+    bot._read_attachment_bytes = AsyncMock(return_value=b"unused")
+    picture = _File("view.png", "image/png", 100)
+    images, media = _extract(bot, picture)
+    bot._read_attachment_bytes.assert_not_awaited()
+    assert not images and not media[0]["b64"] and "error" not in media[0]
+    summary = DameCurieBot._format_media_summary(media, [])
+    assert picture.url in summary and "Image input is off" in summary
+
+
 def test_global_audio_switch_keeps_the_voice_note_notice_without_images() -> None:
     """An attachment-only turn needs a useful description even with both switches off."""
     bot = _bot(process_images=False, process_audio=False)

@@ -23,7 +23,7 @@ from test_watch_adaptation import FakeDM
 @pytest.fixture
 def bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     """Give the test speaker access to both archives without background requests."""
-    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     memory = RAGMemoryManager(str(tmp_path))
     control = {
         "cross_context_enabled": True,

@@ -54,11 +54,11 @@ def transport(monkeypatch):
 
 @pytest.fixture
 def memory(tmp_path, monkeypatch, transport):
-    monkeypatch.setattr(rag, "EMBED_DIM", len(VECTOR))
-    monkeypatch.setattr(rag, "EMBED_MODEL", "synthetic-embedding-model")
-    monkeypatch.setattr(rag, "EMBED_URL", "http://embedding.invalid/api/embed")
-    monkeypatch.setattr(rag, "EMBED_HEADERS", {})
-    monkeypatch.setattr(rag, "EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.EMBED_DIM", len(VECTOR))
+    monkeypatch.setattr("config.Config.EMBED_MODEL", "synthetic-embedding-model")
+    monkeypatch.setattr("config.Config.EMBED_BASE_URL", "http://embedding.invalid/api/embed")
+    monkeypatch.setattr("config.Config.EMBED_API_KEY", "")
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
     manager = rag.RAGMemoryManager(str(tmp_path))
     yield manager
     manager._db.close()

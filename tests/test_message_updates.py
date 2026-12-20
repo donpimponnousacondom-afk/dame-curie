@@ -78,6 +78,7 @@ def _bot():
     bot._message_snapshots = {}
     bot._message_update_state = {}
     bot._inflight_context = {}
+    bot._provider_rounds_active = 0
     bot._media_context = {}
     bot._recent_users = {}
     bot.memory = _Memory()

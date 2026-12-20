@@ -11,7 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from rag_memory import EMBEDDINGS_ENABLED, RAGMemoryManager, embedding_status
+from config import Config
+from rag_memory import RAGMemoryManager, embedding_status
 
 
 def read_status(db_path: Path) -> dict:
@@ -152,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         counts = read_status(args.db)
         if args.action == "status":
             result = counts
-        elif not EMBEDDINGS_ENABLED:
+        elif not Config.ENABLE_RAG:
             result = {"stopped": "disabled", "attempted": 0, "counts": counts}
         else:
             result = asyncio.run(

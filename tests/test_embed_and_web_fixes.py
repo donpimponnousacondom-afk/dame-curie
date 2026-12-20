@@ -24,8 +24,8 @@ import pytest
 
 import rag_memory
 from bot import _web_result_snippet
+from config import Config
 from rag_memory import (
-    EMBED_DIM,
     EMBED_MAX_CHARS,
     RAGMemoryManager,
     WEB_RESULT_KIND,
@@ -44,7 +44,7 @@ def _run(coro):
 
 def _unit_vec(seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
-    v = rng.standard_normal(EMBED_DIM).astype(np.float32)
+    v = rng.standard_normal(Config.EMBED_DIM).astype(np.float32)
     return v / (np.linalg.norm(v) + 1e-8)
 
 
@@ -57,8 +57,8 @@ def test_unknown_vector_cannot_produce_a_cache_hit(tmp_path, monkeypatch):
     vec = _unit_vec(7)
     # The isolated QA image has no embedding endpoint or model configured; _embed
     # refuses to call out without both, so give the manager synthetic ones.
-    monkeypatch.setattr(rag_memory, "EMBED_URL", "http://embed.invalid/api/embed")
-    monkeypatch.setattr(rag_memory, "EMBED_MODEL", "synthetic-embed-model")
+    monkeypatch.setattr("config.Config.EMBED_BASE_URL", "http://embed.invalid/api/embed")
+    monkeypatch.setattr("config.Config.EMBED_MODEL", "synthetic-embed-model")
     mgr = RAGMemoryManager(str(tmp_path))
     mgr._db.execute(
         "INSERT INTO vectors (id, kind, content, embedding, created_at, "
@@ -79,7 +79,7 @@ def test_unknown_vector_cannot_produce_a_cache_hit(tmp_path, monkeypatch):
         raise OSError("offline test endpoint")
 
     monkeypatch.setattr(rag_memory.aiohttp, "ClientSession", _offline)
-    monkeypatch.setattr(rag_memory, "EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
 
     got = _run(mgr2._embed(content))
     assert got is None
@@ -105,7 +105,7 @@ def _stub_simple_embed(monkeypatch):
         return _unit_vec(abs(hash(str(text))) % 10_000)
 
     monkeypatch.setattr(RAGMemoryManager, "_embed", _embed_stub)
-    monkeypatch.setattr(rag_memory, "EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
 
 
 def test_store_web_results_does_not_store_doubled_title(tmp_path, monkeypatch):
@@ -162,9 +162,9 @@ def test_rag_query_timeout_opens_short_circuit(tmp_path, monkeypatch):
         return _unit_vec(42)
 
     monkeypatch.setattr(mgr, "_embed", slow_embed)
-    monkeypatch.setattr(rag_memory, "EMBEDDINGS_ENABLED", True)
-    monkeypatch.setattr(rag_memory, "RAG_QUERY_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr(rag_memory, "RAG_QUERY_FAILURE_COOLDOWN_SECONDS", 5.0)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
+    monkeypatch.setattr("config.Config.RAG_QUERY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr("config.Config.RAG_QUERY_FAILURE_COOLDOWN_SECONDS", 5.0)
 
     first = _run(mgr.rag_search("slow query", kinds=["ltm"]))
     second = _run(mgr.rag_search("slow query", kinds=["message"]))

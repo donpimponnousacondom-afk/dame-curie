@@ -1,6 +1,6 @@
 ---
 name: babysit-pr
-description: Monitor a dame-curie pull request through CI and comments. Use when a PR is open, when its head changes, or when root asks to monitor, watch or babysit a PR.
+description: Monitor a published dame-curie pull request through CI and comments. Start once after council approval or when root asks to monitor a PR.
 ---
 
 # Babysit PR
@@ -11,14 +11,21 @@ Root's assignment: a Claude Haiku agent babysits each PR. The babysitter watches
 
 ## Start it
 
-The director starts one babysitter per PR, after each push:
+The director starts one babysitter when the PR opens after local council approval. Local council rounds need no babysitter.
+Keep that assignment across pushes. Send any follow-up to the existing babysitter.
 
 - In Claude Code: the `Agent` tool with `model: "haiku"` and `run_in_background: false`.
 - In another harness: `delegate_task` with provider `claudeAgent` and model `claude-haiku-5-5`.
 
 ## Waiting
 
-Never write your own watcher, polling loop or `sleep` loop. There is one watcher per PR, and in this project it is `pr-wait`. T3 Code does not let a delegated child call `watch_pull_request`, so the director does not call it for this PR either. All watchers on a GitHub account share one rate limit.
+Use one watch for the life of the PR. Never write your own watcher, polling loop or `sleep` loop.
+
+In T3 Code the director owns `watch_pull_request`. It stays active across pushes.
+The babysitter reads the head, checks and comments with `pull_request_read` and reports them. It starts no watcher.
+The director checks the latest head after each approved update. A new push does not require a new babysitter.
+
+Outside T3 Code, the babysitter runs `pr-wait`. Resume it in the same assignment if a later push needs a new check.
 
 From the repository root:
 
@@ -53,4 +60,5 @@ Only report checks and comments that are newer than the latest push.
 
 - A green report is news, not a merge decision. Check the gate in `docs/REVIEW.md` yourself.
 - Verify each finding from a bot or a person against the source. Fix real findings. Reply with a written reason to the others.
-- Right before a merge, run `git fetch` and read the PR again. Do not merge when it is BEHIND or DIRTY. Rebase, push, and start the babysitter again.
+- Right before a merge, run `git fetch` and read the PR again. Do not merge when it is BEHIND or DIRTY.
+- Resolve base changes locally. Run checks and the council on the resulting commit before pushing it to the same PR.

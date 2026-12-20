@@ -524,11 +524,13 @@ def test_model_can_request_one_web_search(
         assert "Official reference" in result["content"]
 
 
+@pytest.mark.parametrize("images", [True, False])
 def test_youtube_frames_and_transcript_survive_without_a_web_lookup(
-    foreground_bot: SimpleNamespace, measured_call: CallMetrics
+    foreground_bot: SimpleNamespace, measured_call: CallMetrics, images: bool,
 ) -> None:
-    """A video link supplies transcript and frame data even when web search is available."""
+    """Keep the text, and send permitted images only as media, even with an inline tool result."""
     bot = foreground_bot
+    bot.config.ENABLE_IMAGE_INPUT = images
     video = "A transcript. __IMAGE_B64__YWJj__END_IMAGE_B64__"
     bot.tools = {
         "youtube": SimpleNamespace(execute=AsyncMock(return_value=video)),
@@ -548,10 +550,11 @@ def test_youtube_frames_and_transcript_survive_without_a_web_lookup(
         "content": (
             "YouTube tool was auto-invoked for the link(s) above. "
             "Use this data (transcript, timestamps, frames) to answer; "
-            "do not just describe a thumbnail.\n\nTool youtube (auto): " + video
+            "do not just describe a thumbnail.\n\nTool youtube (auto): A transcript."
         ),
     } in _sent_messages(bot)
-    assert [(item["source"], item["b64"]) for item in turn.request_media] == [("youtube_tool", "YWJj")]
+    expected = [("youtube_tool", "YWJj")] if images else []
+    assert [(item["source"], item["b64"]) for item in turn.request_media] == expected
     assert bot._generate_response.await_args.kwargs["media"] == turn.request_media
 
 

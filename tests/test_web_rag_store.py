@@ -21,8 +21,8 @@ import time
 
 import numpy as np
 
+from config import Config
 from rag_memory import (
-    EMBED_DIM,
     RAGMemoryManager,
     WEB_RESULT_DEFAULT_TTL_DAYS,
     WEB_RESULT_KIND,
@@ -85,10 +85,10 @@ def _stub_embed(monkeypatch):
         for tok in toks:
             seed = int(hashlib.sha256(tok.encode()).hexdigest()[:8], 16)
             rng = np.random.default_rng(seed)
-            basis[tok] = rng.standard_normal(EMBED_DIM).astype(np.float32)
+            basis[tok] = rng.standard_normal(Config.EMBED_DIM).astype(np.float32)
             # L2-normalize basis vectors so token counts don't dominate.
             basis[tok] /= np.linalg.norm(basis[tok]) + 1e-8
-        vec = np.zeros(EMBED_DIM, dtype=np.float32)
+        vec = np.zeros(Config.EMBED_DIM, dtype=np.float32)
         for b in basis.values():
             vec += b
         n = np.linalg.norm(vec)
@@ -97,7 +97,7 @@ def _stub_embed(monkeypatch):
         return vec
 
     monkeypatch.setattr(RAGMemoryManager, "_embed", _embed_stub)
-    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
 
 
 def test_recall_web_results_finds_relevant(tmp_path, monkeypatch):
@@ -216,7 +216,7 @@ def test_embed_chunks_long_content(tmp_path, monkeypatch):
             text = (json or {}).get("input", "")
             seed = len(text)
             rng = np.random.default_rng(seed)
-            vec = rng.standard_normal(EMBED_DIM).astype(np.float32)
+            vec = rng.standard_normal(Config.EMBED_DIM).astype(np.float32)
             self.call_count += 1
             return _FakePostCtx(vec)
 
@@ -228,11 +228,11 @@ def test_embed_chunks_long_content(tmp_path, monkeypatch):
 
     fake = _FakeSession()
     monkeypatch.setattr("aiohttp.ClientSession", lambda: fake)
-    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", True)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", True)
     # The isolated QA image has no embedding endpoint or model configured; _embed
     # refuses to call out without both, so give the manager synthetic ones.
-    monkeypatch.setattr("rag_memory.EMBED_URL", "http://embed.invalid/api/embed")
-    monkeypatch.setattr("rag_memory.EMBED_MODEL", "synthetic-embed-model")
+    monkeypatch.setattr("config.Config.EMBED_BASE_URL", "http://embed.invalid/api/embed")
+    monkeypatch.setattr("config.Config.EMBED_MODEL", "synthetic-embed-model")
 
     async def run():
         mgr = RAGMemoryManager(str(tmp_path))
@@ -242,7 +242,7 @@ def test_embed_chunks_long_content(tmp_path, monkeypatch):
         short = "hello world this is short"
         v_short = await mgr._embed(short)
         assert v_short is not None, "short embed returned None"
-        assert len(v_short) == EMBED_DIM
+        assert len(v_short) == Config.EMBED_DIM
         # Long content - multi-chunk. ~34000 chars with sentence boundaries.
         long_text = (
             "This is sentence one about asyncio. "
@@ -253,7 +253,7 @@ def test_embed_chunks_long_content(tmp_path, monkeypatch):
         assert v_long is not None, (
             f"long embed returned None after {fake.call_count} calls"
         )
-        assert len(v_long) == EMBED_DIM
+        assert len(v_long) == Config.EMBED_DIM
         # Multi-chunk should have called the API more than once.
         assert fake.call_count >= 2
 

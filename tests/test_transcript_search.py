@@ -23,7 +23,7 @@ type Archive = tuple[SearchTranscriptTool, SimpleNamespace]
 @pytest.fixture
 def archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Archive]:
     """Use the same fake Discord rooms as live history without a gateway or provider."""
-    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     live, request = setup(room(48), room(49))
     guild = request.guild
     guild.threads = [room(51)]

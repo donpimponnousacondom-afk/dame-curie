@@ -1,23 +1,48 @@
-# Provider settings: idle-boundary reload
+# Change AI settings without a restart
 
-The bot reloads provider settings from its `bot.env` without a restart. The running process keeps the `bot.env` path it started with (`/srv/dame-curie/config/bot.env` on the host, `/config/bot.env` in the container). Editing another file does nothing.
+Edit the same `bot.env` file the bot read at startup. Save related changes together with an atomic file replacement.
+On V2, edit `/srv/dame-curie/config/bot.env` on the host. The container reads it at `/config/bot.env`.
 
-## What to edit
+For example, change only `IMAGE_GEN_QUALITY` to change the quality of the next image after the reload.
+Check the generation and state with `!debug`. Use the configured command prefix.
+The bot sends no test request. A gateway can still reject or reinterpret a request.
 
-Edit `bot.env` with an atomic save. The reload allowlist covers:
+## Settings that reload
 
-- Main `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY` and shared `OPENAI_COMPAT_API_KEY`.
-- `OPENAI_FALLBACK_*` and `OPENAI_VISION_*` endpoint, model, key and reasoning profiles.
-- `AUTONOMY_*` and `AUX_*` endpoint, model, key and reasoning profiles, plus `OPENAI_REM_MODEL`.
-- `OPENAI_MAX_TOKENS`, `OPENAI_TEMPERATURE`, `OPENAI_TOP_P`, `OPENAI_TOP_K`, `OPENAI_DISABLE_REASONING`.
-- JSON objects `OPENAI_EXTRA_HEADERS` and `OPENAI_EXTRA_BODY`.
-- `OPENAI_RETRY_ATTEMPTS`, `OPENAI_EMPTY_RESPONSE_RETRIES`, `OPENAI_ENDPOINT_COOLDOWN_SECONDS`.
+| Profile | Fields in `bot.env` |
+| --- | --- |
+| Chat | `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`, `OPENAI_COMPAT_API_KEY`, `OPENAI_MAX_TOKENS`, `OPENAI_TEMPERATURE`, `OPENAI_TOP_P`, `OPENAI_TOP_K`, `OPENAI_EXTRA_HEADERS`, `OPENAI_EXTRA_BODY`, `OPENAI_RETRY_ATTEMPTS`, `OPENAI_EMPTY_RESPONSE_RETRIES` |
+| Auxiliary and autonomy models | `AUX_BASE_URL`, `AUX_MODEL`, `AUX_API_KEY`, `AUTONOMY_BASE_URL`, `AUTONOMY_MODEL`, `AUTONOMY_API_KEY` |
+| Chat input and tool calls | `ENABLE_AUDIO_INPUT`, `ENABLE_IMAGE_INPUT`, `ENABLE_VIDEO_INPUT`, `DAME_CURIE_CUSTOM_TOOL_CALLS` |
+| [Images](IMAGE_GENERATION.md) | `ENABLE_IMAGE_GEN`, `IMAGE_GEN_PROTOCOL`, `IMAGE_GEN_BASE_URL`, `IMAGE_GEN_API_KEY`, `IMAGE_GEN_MODELS`, `IMAGE_GEN_MODEL`, `IMAGE_GEN_FEATURES`, `IMAGE_GEN_QUALITY`, `IMAGE_GEN_EXTRA_BODY`, `IMAGE_GEN_TIMEOUT` |
+| [Vector memory](OPERATIONS.md#embedding-model-and-recall-cut-offs) | `ENABLE_RAG`, `RAG_WEB_STORE_ENABLED`, `DAME_CURIE_EMBED_BASE_URL`, `DAME_CURIE_EMBED_API_KEY`, `DAME_CURIE_EMBED_MODEL`, `DAME_CURIE_EMBED_DIM`, `DAME_CURIE_EMBED_REQUEST_DIMENSIONS` |
+| Memory thresholds | `DAME_CURIE_RAG_FACT_MIN_SIMILARITY`, `DAME_CURIE_RAG_MESSAGE_MIN_SIMILARITY`, `DAME_CURIE_RAG_WEB_MIN_SIMILARITY`, `DAME_CURIE_RAG_NEGATIVE_SIMILARITY` |
+| Embedding limits | `DAME_CURIE_RAG_QUERY_TIMEOUT_SECONDS`, `DAME_CURIE_RAG_QUERY_FAILURE_COOLDOWN_SECONDS`, `DAME_CURIE_EMBED_ENDPOINT_COOLDOWN_SECONDS`, `DAME_CURIE_EMBED_HTTP_TIMEOUT_SECONDS`, `DAME_CURIE_MAX_BACKGROUND_EMBED_TASKS` |
+| Speech output | `ENABLE_TTS`, `ENABLE_TTS_VC`, `TTS_ENGINE`, `FISH_API_KEY`, `TTS_FISH_MODEL`, `TTS_FISH_REFERENCE_ID`, `TTS_FISH_FORMAT`, `TTS_LOCAL_VOICE`, `TTS_LOCAL_SPEED`, `TTS_LOCAL_PITCH` |
+| Riva speech and transcription | `NVIDIA_API_KEY`, `TTS_RIVA_FUNCTION_ID`, `TTS_RIVA_VOICE`, `TTS_RIVA_LANGUAGE`, `ASR_RIVA_FUNCTION_ID`, `ASR_RIVA_LANGUAGE` |
 
-The exact 31 resolved fields are in `provider_settings.PROVIDER_FIELDS`. Role and reasoning overrides in `bot_control.json` still take precedence. Removing a key resolves it from the original inherited environment and defaults, not from the previously loaded file. An explicitly blank credential keeps its startup semantics.
+The auxiliary and autonomy models use the same endpoint, credentials and request options as chat.
+Each profile keeps its existing validation rules. Use the same model map, feature map and quality rules for image generation and editing.
+The model sees the tool schema for the active image profile. Existing per-user and operator tool restrictions still apply.
+
+With `ENABLE_TTS=auto`, the selected engine needs its own key or executable.
+A transcription key alone does not enable speech output.
+
+Removing a key restores the value inherited before the first file read or its default if absent.
+A blank value remains explicit. For example, a blank image API key sends no authorization header.
+Variable references use the same expansion order as startup, including references to a later line in the file.
+The bot includes a blank image quality as an empty string. Remove the setting to omit it.
+An explicit quality in `IMAGE_GEN_EXTRA_BODY` also applies.
+
+A change to the embedding endpoint, model or vector length selects a different vector space.
+Stored text stays available. Semantic recall can miss older material until the background worker computes the new vectors.
+This work can use paid requests. A change to the API key alone keeps the existing vectors.
 
 ## Direct audio in chat
 
-Use `bot_control.json` for a temporary change. Set `process_audio` to `false` to disable direct audio input for every model.
+The bot reads `ENABLE_AUDIO_INPUT` at startup and after each valid reload.
+An explicit `process_audio` in `bot_control.json` takes precedence. Remove it to use the current environment setting again.
+Set `process_audio` to `false` to disable direct audio input for every model.
 To disable it for selected models, add their exact model IDs to `audio_input_disabled_models`. For example, merge these fields into the existing object.
 
 ```json
@@ -58,27 +83,34 @@ Use the full configured model ID in `audio_input_disabled_models`.
 If the mapping or input types are unknown, leave the model unlisted.
 Unlisted models get audio when the global switch is on. A provider rejection stays visible and does not change future requests.
 Image input permits video frames. It does not imply support for raw video or soundtracks.
+The image switches also apply to cached images, embed icons and tool results.
+Disabling video input excludes cached frames and video contact sheets. Ordinary images remain available.
+YouTube captions stay available when images are off. When images are on, the bot sends each thumbnail once as media.
 
 ## When it takes effect
 
-The bot checks at message entry and on its five-second control tick. A valid edit stays pending until foreground replies, queued work, jobs (including cancellation cleanup and final delivery), REM, autonomy, context and voice work, maintenance summaries and outstanding provider operations are idle. Gaps between tools are not idle boundaries, so continuous work delays an edit.
+The bot checks at message entry and every five seconds.
+A new file replaces any pending edit. The bot applies a valid edit in one step after active work ends.
+This includes replies, media extraction for Discord edits, tool rounds, jobs, voice requests, autonomy, summaries and other provider calls.
+An embedding edit also waits for queued writes, lookups and backfill.
+A change to image quality alone can proceed during a background embedding request.
+Continuous work can delay the reload. An edit does not cancel requests in progress.
 
-At idle, a complete replacement is built and swapped. No active request is cancelled to apply an edit.
+The `!debug` command reports the provider generation and one of these states.
 
-`!debug` reports the provider generation and reload state:
+| State | Meaning |
+| --- | --- |
+| `pending idle` | A validated edit is waiting for work to finish. |
+| `applied` | The new settings are active. The generation increased by one. |
+| `unchanged` | The file resolves to the current settings. |
+| `editing` | The file changed during the read. The bot will read it again. |
+| `rejected` | The previous settings remain active. Correct the file and save it again. |
 
-- `pending idle`: a validated edit waits for the boundary.
-- `applied`: the new generation is installed.
-- `unchanged`: the file matches the active generation.
-- `editing`: the file changed while it was read; it is retried.
-- `rejected`: an invalid edit was discarded; active providers stay in place.
+Rejection applies to the whole edit. The log, `!debug` and the chat prompt show the cause without configuration values.
+A valid file can still specify an unavailable model or an invalid credential. The first request will report the provider error.
 
-Malformed dotenv or JSON, wrong header types, non-finite numbers, invalid HTTP URL hosts or ports and a missing main endpoint or model are rejected. A rejection logs the exception type, not file values. A valid file with a wrong credential, model or server fails later in the ordinary provider path.
+## Startup settings
 
-## What does not reload
-
-This is not a process-wide dotenv reload. It does not rewrite `os.environ`, restart the bot or reload code. The Discord token, command prefix, storage paths, embedding backend, feature switches, image generation and TTS need a restart.
-
-`!version` is separate: it reports the frozen `/app/build_provenance.json` of the running image. Environment edits cannot change it.
-
-The reload was implemented in `d43e4bf`; `dfc6141` fixed foreground final-delivery ownership. Its acceptance evidence is in the September audit records; see [HISTORY.md](HISTORY.md).
+The running process retains its original environment. The reload changes only the AI settings listed above.
+Restart for changes to Discord identity, command prefix, storage paths, retention, voice connection support or other startup services.
+Code changes still require a deployment. The `!version` command identifies the running image.

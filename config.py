@@ -25,6 +25,8 @@ import math
 import os
 import shutil
 import sys
+from collections.abc import Callable, Mapping
+from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 from typing import ClassVar
@@ -32,21 +34,24 @@ from typing import ClassVar
 from curl_cffi.requests.impersonate import BrowserType
 from dotenv.main import load_dotenv
 
-from provider_settings import parse_provider_settings
+from provider_settings import json_field, parse_provider_settings, url_field
 
 APP_ROOT = Path(__file__).resolve().parent
 ENV_FILE = Path(os.getenv("DAME_CURIE_ENV_FILE", APP_ROOT / ".env"))
-INHERITED_ENVIRONMENT = dict(os.environ)
 # Runtime configuration overrides the inherited process environment.
 load_dotenv(ENV_FILE, override=True)
 
 
 def _int_env(
-    name: str, default: int, min_value: int | None = None, max_value: int | None = None
+    name: str, default: int, min_value: int | None = None, max_value: int | None = None,
+    *, env: Mapping[str, str] = os.environ, strict: bool = False,
 ) -> int:
+    """Read a bounded integer. Refuse an invalid edit before it can replace the active value."""
     try:
-        value = int(os.getenv(name, str(default)))
+        value = int(env.get(name, str(default)))
     except (TypeError, ValueError):
+        if strict:
+            raise ValueError(f"{name} must be an integer") from None
         value = default
     if min_value is not None:
         value = max(min_value, value)
@@ -60,12 +65,16 @@ def _float_env(
     default: float,
     min_value: float | None = None,
     max_value: float | None = None,
+    *, env: Mapping[str, str], strict: bool,
 ) -> float:
+    """Resolve the same timeout bounds for startup and reload."""
     try:
-        value = float(os.getenv(name, str(default)))
+        value = float(env.get(name, str(default)))
     except (TypeError, ValueError):
-        value = default
+        value = math.nan
     if not math.isfinite(value):
+        if strict:
+            raise ValueError(f"{name} must be a finite number")
         value = default
     if min_value is not None:
         value = max(min_value, value)
@@ -74,22 +83,20 @@ def _float_env(
     return value
 
 
-def _optional_dimensions_env(name: str, expected: int) -> int | None:
+def _optional_dimensions_env(name: str, expected: int, *, env: Mapping[str, str] | None = None) -> int | None:
     """Read an optional request dimension; a value that is not EMBED_DIM stops startup."""
-    raw = os.getenv(name, "").strip()
+    raw = (os.environ if env is None else env).get(name, "").strip()
     if not raw:
         return None
     if not (raw.isascii() and raw.isdigit()) or int(raw) != expected:
-        raise ValueError(
-            f"{name}={raw!r} must be blank or the same whole number as "
-            f"DAME_CURIE_EMBED_DIM ({expected})"
-        )
+        field = f"{name}={raw!r}" if env is None else name
+        raise ValueError(f"{field} must be blank or the same whole number as DAME_CURIE_EMBED_DIM")
     return int(raw)
 
 
-def _similarity_env(name: str, default: float) -> float:
+def _similarity_env(name: str, default: float, *, env: Mapping[str, str] | None = None) -> float:
     """Read a cosine cut-off; a value outside 0 to 1 stops startup."""
-    raw = os.getenv(name, "").strip()
+    raw = (os.environ if env is None else env).get(name, "").strip()
     if not raw:
         return default
     try:
@@ -97,34 +104,22 @@ def _similarity_env(name: str, default: float) -> float:
     except ValueError:
         value = math.nan
     if not 0.0 <= value <= 1.0:
-        raise ValueError(f"{name}={raw!r} must be a number from 0 to 1")
+        field = f"{name}={raw!r}" if env is None else name
+        raise ValueError(f"{field} must be a number from 0 to 1")
     return value
 
 
-def _bool_env(name: str, default: bool) -> bool:
-    value = os.getenv(name)
+def _bool_env(
+    name: str, default: bool, *, env: Mapping[str, str] = os.environ, strict: bool = False,
+) -> bool:
+    """Preserve explicit blanks. An invalid edit must not switch a feature off."""
+    value = env.get(name)
     if value is None:
         return default
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _json_env(name: str, *, strict: bool = False) -> dict:
-    """Read a JSON object; strict request options fail closed on malformed input."""
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return {}
-    try:
-        import json
-
-        value = json.loads(raw)
-    except (TypeError, ValueError):
-        if strict:
-            raise ValueError(f"{name} must be a valid JSON object") from None
-        print(f"warning: {name} is not valid JSON - ignoring it", file=sys.stderr)
-        return {}
-    if strict and not isinstance(value, dict):
-        raise ValueError(f"{name} must be a JSON object")
-    return value if isinstance(value, dict) else {}
+    value = value.strip().lower()
+    if strict and value and value not in _TRUE | _FALSE:
+        raise ValueError(f"{name} must be true or false")
+    return value in _TRUE
 
 
 def _first_env(*names: str, default: str = "") -> str:
@@ -200,9 +195,8 @@ def _image_config_error(
 
 
 # --- optional-feature detection -------------------------------------------
-# Every check below is cheap and runs once, at import: find_spec() does NOT
-# execute the module, and shutil.which() is a PATH scan. Restart to re-detect
-# after installing something.
+# Provider switches use the same local checks at startup and when the file changes.
+# Other features are detected once at startup.
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -237,12 +231,15 @@ FEATURE_REASONS: dict[str, str] = {}
 
 def _feature_env(
     name: str,
-    detect=None,
+    detect: Callable[[], bool] | None = None,
     *,
     needs: str = "",
     default: bool = True,
     on_text: str = "",
     off_text: str = "",
+    env: Mapping[str, str] = os.environ,
+    reasons: dict[str, str] | None = None,
+    strict: bool = False,
 ) -> bool:
     """Resolve a tri-state ENABLE_* switch (true / false / auto).
 
@@ -251,26 +248,150 @@ def _feature_env(
     dependency and ``auto`` means ``default``. Accepts the legacy plain
     booleans, so an existing .env keeps behaving exactly as before.
     """
-    raw = (os.getenv(name) or "").strip().lower()
+    if reasons is None:
+        reasons = FEATURE_REASONS
+    raw = env.get(name, "").strip().lower()
+    if strict and raw not in _TRUE | _FALSE | {"", "auto"}:
+        raise ValueError(f"{name} must be true, false or auto")
     if raw in _TRUE:
-        FEATURE_REASONS[name] = f"forced on ({name}=true)"
+        reasons[name] = f"forced on ({name}=true)"
         return True
     if raw in _FALSE:
-        FEATURE_REASONS[name] = f"disabled ({name}=false)"
+        reasons[name] = f"disabled ({name}=false)"
         return False
     # auto / unset / garbage
     if detect is None:
-        FEATURE_REASONS[name] = "on by default" if default else "off by default"
+        reasons[name] = "on by default" if default else "off by default"
         return default
     if detect():
-        FEATURE_REASONS[name] = (
+        reasons[name] = (
             on_text or (f"auto: {needs} found" if needs else "auto: available")
         )
         return True
-    FEATURE_REASONS[name] = off_text or (
+    reasons[name] = off_text or (
         f"auto: off, {needs} not installed" if needs else "auto: off, dependency missing"
     )
     return False
+
+
+def _image_settings(
+    env: Mapping[str, str], feature: Callable[..., bool], *, startup: bool,
+) -> dict[str, object]:
+    """Resolve the model, tool features and request fields from the same file version."""
+    protocol = env.get("IMAGE_GEN_PROTOCOL", "images").strip().lower()
+    base = env.get("IMAGE_GEN_BASE_URL", "")
+    model = env.get("IMAGE_GEN_MODEL", "")
+    quality = env.get("IMAGE_GEN_QUALITY")
+    models, extra, features = {}, {}, {}
+    try:
+        models = json_field(env, "IMAGE_GEN_MODELS")
+        extra = json_field(env, "IMAGE_GEN_EXTRA_BODY")
+        features = json_field(env, "IMAGE_GEN_FEATURES")
+        url_field(env, "IMAGE_GEN_BASE_URL")
+        error = _image_config_error(protocol, base, models, model, features)
+        if "model" in extra and extra["model"] != model:
+            error = "IMAGE_GEN_EXTRA_BODY conflicts with IMAGE_GEN_MODEL"
+        if quality is not None and "quality" in extra and extra["quality"] != quality:
+            error = "IMAGE_GEN_EXTRA_BODY conflicts with IMAGE_GEN_QUALITY"
+    except ValueError as exc:
+        if not startup:
+            raise
+        error = str(exc)
+    enabled = feature(
+        "ENABLE_IMAGE_GEN", lambda: not error, off_text="auto: off, image profile is not configured",
+    )
+    if error and startup:
+        FEATURE_REASONS["ENABLE_IMAGE_GEN"] = f"disabled: {error}"
+    configured = base or model or models or features or protocol != "images"
+    disabled = env.get("ENABLE_IMAGE_GEN", "").strip().lower() in _FALSE
+    if error and not startup and (enabled or (configured and not disabled)):
+        raise ValueError(error)
+    return {
+        "IMAGE_GEN_PROTOCOL": protocol, "IMAGE_GEN_BASE_URL": base,
+        "IMAGE_GEN_API_KEY": env.get("IMAGE_GEN_API_KEY", ""),
+        "IMAGE_GEN_MODELS": models, "IMAGE_GEN_MODEL": model, "IMAGE_GEN_QUALITY": quality,
+        "IMAGE_GEN_EXTRA_BODY": extra, "IMAGE_GEN_FEATURES": features,
+        "IMAGE_GEN_TIMEOUT": _int_env("IMAGE_GEN_TIMEOUT", 300, 30, 900, env=env, strict=not startup),
+        "IMAGE_GEN_CONFIG_ERROR": error, "ENABLE_IMAGE_GEN": enabled and not error,
+    }
+
+
+def _embedding_settings(
+    env: Mapping[str, str], feature: Callable[..., bool], *, strict: bool,
+) -> dict[str, object]:
+    """Keep vector dimensions, similarity cut-offs and traffic limits with the endpoint."""
+    settings = {
+        f"EMBED_{key}": env.get(f"DAME_CURIE_EMBED_{key}", env.get(f"EMBED_{key}", ""))
+        for key in ("BASE_URL", "MODEL", "API_KEY")
+    }
+    if strict:
+        name = "DAME_CURIE_EMBED_BASE_URL"
+        url_field({name: settings["EMBED_BASE_URL"]}, name)
+    dimension = _int_env("DAME_CURIE_EMBED_DIM", 1024, 8, 16384, env=env, strict=strict)
+    bounded = partial(_float_env, env=env, strict=strict)
+    return {
+        **settings, "ENABLE_RAG": feature("ENABLE_RAG"),
+        "RAG_WEB_STORE_ENABLED": _bool_env("RAG_WEB_STORE_ENABLED", True, env=env, strict=strict),
+        "EMBED_DIM": dimension,
+        "EMBED_REQUEST_DIMENSIONS": _optional_dimensions_env("DAME_CURIE_EMBED_REQUEST_DIMENSIONS", dimension, env=env),
+        "RAG_FACT_MIN_SIMILARITY": _similarity_env("DAME_CURIE_RAG_FACT_MIN_SIMILARITY", 0.35, env=env),
+        "RAG_MESSAGE_MIN_SIMILARITY": _similarity_env("DAME_CURIE_RAG_MESSAGE_MIN_SIMILARITY", 0.40, env=env),
+        "RAG_WEB_MIN_SIMILARITY": _similarity_env("DAME_CURIE_RAG_WEB_MIN_SIMILARITY", 0.40, env=env),
+        "RAG_NEGATIVE_SIMILARITY": _similarity_env("DAME_CURIE_RAG_NEGATIVE_SIMILARITY", 0.85, env=env),
+        "RAG_QUERY_TIMEOUT_SECONDS": bounded("DAME_CURIE_RAG_QUERY_TIMEOUT_SECONDS", 30, 0.25, 180),
+        "RAG_QUERY_FAILURE_COOLDOWN_SECONDS": bounded("DAME_CURIE_RAG_QUERY_FAILURE_COOLDOWN_SECONDS", 15, 1, 120),
+        "EMBED_ENDPOINT_COOLDOWN_SECONDS": bounded("DAME_CURIE_EMBED_ENDPOINT_COOLDOWN_SECONDS", 30, 5, 600),
+        "EMBED_HTTP_TIMEOUT_SECONDS": bounded("DAME_CURIE_EMBED_HTTP_TIMEOUT_SECONDS", 30, 2, 180),
+        "MAX_BACKGROUND_EMBED_TASKS": int(bounded("DAME_CURIE_MAX_BACKGROUND_EMBED_TASKS", 8, 1, 64)),
+    }
+
+
+def _speech_settings(env: Mapping[str, str], feature: Callable[..., bool]) -> dict[str, object]:
+    """Resolve the speech tools and the shared Riva credential together."""
+    fish = env.get("FISH_API_KEY", "")
+    nvidia = env.get("NVIDIA_API_KEY", "")
+    engine = env.get("TTS_ENGINE", "").strip().lower()
+    # An ASR credential alone must not enable an unconfigured speech synthesizer.
+    tts = feature(
+        "ENABLE_TTS",
+        lambda: bool(
+            (engine == "fish" and fish.strip())
+            or (engine == "riva" and nvidia.strip())
+            or (engine == "local" and (_has_binary("espeak-ng") or _has_binary("espeak")))
+        ),
+        needs="the selected TTS engine and its key or executable",
+    )
+    return {
+        "ENABLE_TTS": tts,
+        "ENABLE_TTS_VC": feature("ENABLE_TTS_VC", lambda: tts and _has_binary("ffmpeg"), needs="ffmpeg + a TTS engine"),
+        "TTS_ENGINE": engine,
+        "FISH_API_KEY": fish, "NVIDIA_API_KEY": nvidia,
+        **{key: env.get(key, "") for key in (
+            "TTS_FISH_MODEL", "TTS_FISH_REFERENCE_ID", "TTS_RIVA_FUNCTION_ID",
+            "TTS_RIVA_VOICE", "TTS_RIVA_LANGUAGE", "ASR_RIVA_FUNCTION_ID", "ASR_RIVA_LANGUAGE",
+        )},
+        **{key: env.get(key) for key in (
+            "TTS_FISH_FORMAT", "TTS_LOCAL_VOICE", "TTS_LOCAL_SPEED", "TTS_LOCAL_PITCH",
+        )},
+    }
+
+
+def parse_ai_settings(env: Mapping[str, str], *, startup: bool = False) -> dict[str, object]:
+    """Use one parser for startup and idle edits. Staging cannot change the startup feature report."""
+    feature = partial(_feature_env, env=env, reasons=FEATURE_REASONS if startup else {}, strict=not startup)
+    return {
+        **parse_provider_settings(env, require_primary=not startup),
+        **_image_settings(env, feature, startup=startup),
+        **_speech_settings(env, feature),
+        **_embedding_settings(env, feature, strict=not startup),
+        "ENABLE_AUDIO_INPUT": feature("ENABLE_AUDIO_INPUT"),
+        "ENABLE_IMAGE_INPUT": feature("ENABLE_IMAGE_INPUT"),
+        "ENABLE_VIDEO_INPUT": feature("ENABLE_VIDEO_INPUT", lambda: _has_binary("ffmpeg"), needs="ffmpeg"),
+        "CUSTOM_TOOL_CALLS": _bool_env("DAME_CURIE_CUSTOM_TOOL_CALLS", False, env=env, strict=not startup),
+    }
+
+
+AI_SETTINGS = parse_ai_settings(os.environ, startup=True)
 
 
 class Config:
@@ -279,61 +400,11 @@ class Config:
     DISCORD_CLIENT_PLATFORM = os.getenv("DISCORD_CLIENT_PLATFORM", "").strip()
     DISCORD_CLIENT_CHROME_VERSION = os.getenv("DISCORD_CLIENT_CHROME_VERSION", "").strip()
 
-    locals().update(parse_provider_settings(os.environ, require_primary=False))
+    locals().update(AI_SETTINGS)
 
-    # The process_audio control takes precedence. Model exceptions can disable audio.
-    ENABLE_AUDIO_INPUT = _feature_env("ENABLE_AUDIO_INPUT", default=True)
-
-    # -------------------------------------------------------------------------
-    # Optional features (true / false / auto - see the module docstring).
-    #
-    # Unset means "auto": the feature turns itself on only when whatever it
-    # needs is actually installed. A bare clone with nothing but ffmpeg
-    # missing loses video frames, not the whole bot. Read once at import
-    # time; restart to re-detect.
-    # -------------------------------------------------------------------------
-
-    IMAGE_GEN_PROTOCOL = os.getenv("IMAGE_GEN_PROTOCOL", "images").strip().lower()
-    IMAGE_GEN_BASE_URL = os.getenv("IMAGE_GEN_BASE_URL", "")
-    IMAGE_GEN_API_KEY = os.getenv("IMAGE_GEN_API_KEY", "")
-    IMAGE_GEN_CONFIG_ERROR = ""
-    IMAGE_GEN_EXTRA_BODY: ClassVar[dict] = {}
-    IMAGE_GEN_FEATURES: ClassVar[dict] = {}
-    try:
-        IMAGE_GEN_MODELS = _json_env("IMAGE_GEN_MODELS", strict=True)
-        IMAGE_GEN_EXTRA_BODY = _json_env("IMAGE_GEN_EXTRA_BODY", strict=True)
-        IMAGE_GEN_FEATURES = _json_env("IMAGE_GEN_FEATURES", strict=True)
-    except ValueError as error:
-        IMAGE_GEN_MODELS = {}
-        IMAGE_GEN_CONFIG_ERROR = str(error)
-    IMAGE_GEN_MODEL = os.getenv("IMAGE_GEN_MODEL", "")
-    IMAGE_GEN_QUALITY = os.getenv("IMAGE_GEN_QUALITY")
-    IMAGE_GEN_TIMEOUT = _int_env(
-        "IMAGE_GEN_TIMEOUT", 300, min_value=30, max_value=900
-    )
-    IMAGE_GEN_CONFIG_ERROR = IMAGE_GEN_CONFIG_ERROR or _image_config_error(
-        IMAGE_GEN_PROTOCOL, IMAGE_GEN_BASE_URL, IMAGE_GEN_MODELS, IMAGE_GEN_MODEL,
-        IMAGE_GEN_FEATURES,
-    )
-
-    # No external dependency - pure code paths, on by default.
-    ENABLE_IMAGE_INPUT = _feature_env("ENABLE_IMAGE_INPUT")
     ENABLE_FETCH_URL = _feature_env("ENABLE_FETCH_URL")
     ENABLE_AVATAR = _feature_env("ENABLE_AVATAR")
     ENABLE_AUTONOMY = _feature_env("ENABLE_AUTONOMY")
-    # One usable configured native Images endpoint handles generation and edits.
-    ENABLE_IMAGE_GEN = _feature_env(
-        "ENABLE_IMAGE_GEN", lambda error=IMAGE_GEN_CONFIG_ERROR: not error,
-        off_text="auto: off, image profile is not configured",
-    )
-    if IMAGE_GEN_CONFIG_ERROR:
-        ENABLE_IMAGE_GEN = False
-        FEATURE_REASONS["ENABLE_IMAGE_GEN"] = f"disabled: {IMAGE_GEN_CONFIG_ERROR}"
-
-    # Needs a system binary or Python package.
-    ENABLE_VIDEO_INPUT = _feature_env(
-        "ENABLE_VIDEO_INPUT", lambda: _has_binary("ffmpeg"), needs="ffmpeg"
-    )
     # The tool shells out to the yt-dlp binary, so the binary is what counts.
     ENABLE_YOUTUBE = _feature_env(
         "ENABLE_YOUTUBE", lambda: _has_binary("yt-dlp"), needs="the yt-dlp binary"
@@ -346,23 +417,6 @@ class Config:
         lambda: _has_module("discord.ext.voice_recv") and _has_module("nacl"),
         needs="discord-ext-voice-recv + PyNaCl",
     )
-    # TTS requires Fish/Riva credentials or a local espeak binary.
-    ENABLE_TTS = _feature_env(
-        "ENABLE_TTS",
-        lambda: bool(
-            os.getenv("FISH_API_KEY", "").strip()
-            or os.getenv("NVIDIA_API_KEY", "").strip()
-            or _has_binary("espeak-ng")
-            or _has_binary("espeak")
-        ),
-        needs="a supported TTS engine (espeak-ng or a Fish/NVIDIA key)",
-    )
-    # Playing TTS into a voice channel additionally needs ffmpeg.
-    ENABLE_TTS_VC = _feature_env(
-        "ENABLE_TTS_VC",
-        lambda _tts=ENABLE_TTS: _tts and _has_binary("ffmpeg"),
-        needs="ffmpeg + a TTS engine",
-    )
     DAME_CURIE_USER_ID = os.getenv("DAME_CURIE_USER_ID", "1545541390392369165").strip()
     CREATOR_NAME = os.getenv("CREATOR_NAME", ".normal.man").strip() or ".normal.man"
     CREATOR_ID = os.getenv("CREATOR_ID", "1482143139828596916").strip() or "1482143139828596916"
@@ -373,65 +427,11 @@ class Config:
     # validate() warns at startup about that access.
     ENABLE_SHELL = _feature_env("ENABLE_SHELL")
 
-    # RAG vector memory. Needs a reachable embedding endpoint (see
-    # EMBED_* below); without one the bot still works, it just loses
-    # semantic recall and falls back to recent-history context.
-    ENABLE_RAG = _feature_env("ENABLE_RAG")
-    RAG_WEB_STORE_ENABLED = _bool_env("RAG_WEB_STORE_ENABLED", True)
-
-    # -------------------------------------------------------------------------
-    # Embeddings for RAG memory. Configure local Ollama or an
-    # OpenAI-compatible /v1/embeddings endpoint - set EMBED_BASE_URL
-    # to e.g. https://api.openai.com/v1 with EMBED_MODEL/EMBED_DIM to match.
-    # -------------------------------------------------------------------------
-    EMBED_BASE_URL = os.getenv("DAME_CURIE_EMBED_BASE_URL", os.getenv("EMBED_BASE_URL", ""))
-    EMBED_MODEL = os.getenv("DAME_CURIE_EMBED_MODEL", os.getenv("EMBED_MODEL", ""))
-    EMBED_API_KEY = os.getenv("DAME_CURIE_EMBED_API_KEY", os.getenv("EMBED_API_KEY", ""))
-    EMBED_DIM = _int_env("DAME_CURIE_EMBED_DIM", 1024, min_value=8, max_value=16384)
-    # The "dimensions" field of the embedding request. Blank or absent: the
-    # request has no such field. OpenAI text-embedding-3 models shorten their
-    # vectors to this size. It must equal EMBED_DIM.
-    EMBED_REQUEST_DIMENSIONS = _optional_dimensions_env(
-        "DAME_CURIE_EMBED_REQUEST_DIMENSIONS", EMBED_DIM
-    )
-    # Cosine cut-offs for memory recall. Each embedding model has its own
-    # score range, so change these together with EMBED_MODEL. The defaults
-    # are the values for qwen3-embedding:0.6b.
-    RAG_FACT_MIN_SIMILARITY = _similarity_env("DAME_CURIE_RAG_FACT_MIN_SIMILARITY", 0.35)
-    RAG_MESSAGE_MIN_SIMILARITY = _similarity_env("DAME_CURIE_RAG_MESSAGE_MIN_SIMILARITY", 0.40)
-    RAG_WEB_MIN_SIMILARITY = _similarity_env("DAME_CURIE_RAG_WEB_MIN_SIMILARITY", 0.40)
-    # A recall candidate this similar to a downvoted ("negative") row is left out.
-    RAG_NEGATIVE_SIMILARITY = _similarity_env("DAME_CURIE_RAG_NEGATIVE_SIMILARITY", 0.85)
-
-    TTS_ENGINE = os.getenv("TTS_ENGINE", "").strip().lower()
-    FISH_API_KEY = os.getenv("FISH_API_KEY", "")
-    TTS_FISH_MODEL = os.getenv("TTS_FISH_MODEL", "")
-    TTS_FISH_REFERENCE_ID = os.getenv("TTS_FISH_REFERENCE_ID", "")
-    TTS_FISH_FORMAT = os.getenv("TTS_FISH_FORMAT")
-    TTS_RIVA_FUNCTION_ID = os.getenv("TTS_RIVA_FUNCTION_ID", "")
-    TTS_RIVA_VOICE = os.getenv("TTS_RIVA_VOICE", "")
-    TTS_RIVA_LANGUAGE = os.getenv("TTS_RIVA_LANGUAGE", "")
-    TTS_LOCAL_VOICE = os.getenv("TTS_LOCAL_VOICE")
-    TTS_LOCAL_SPEED = os.getenv("TTS_LOCAL_SPEED")
-    TTS_LOCAL_PITCH = os.getenv("TTS_LOCAL_PITCH")
-
     # Live tool progress messages. OFF by default: a per-server `!progress on`
     # opts a server in, and DAME_CURIE_PROGRESS_MESSAGES=true enables it for every
     # server as a baseline. `!progress off` silences a noisy server even under
     # the env baseline; DMs never get them. See tool_progress.py.
     PROGRESS_MESSAGES = _bool_env("DAME_CURIE_PROGRESS_MESSAGES", False)
-
-    # Custom streaming tool-call protocol. Native OpenAI-style tools= doesn't
-    # stream incrementally on some providers (notably Ollama cloud's
-    # minimax-m3): the entire {name, arguments} block arrives in one final
-    # delta at ~88% of stream time, so the bot's progress message stays
-    # silent for the full 10-30s of generation. When this flag is on, the
-    # bot asks the model to emit the tool call as a bare JSON object on its
-    # own line ({"name": "...", "arguments": {...}}) and parses it from the
-    # text stream AS IT STREAMS. Tool name lands in the progress UI at
-    # ~12% of stream time vs ~88% for native. OFF by default to keep native
-    # behavior; turn on with DAME_CURIE_CUSTOM_TOOL_CALLS=true in .env.
-    CUSTOM_TOOL_CALLS = _bool_env("DAME_CURIE_CUSTOM_TOOL_CALLS", False)
 
     # Discord join-captcha handling. Discord sometimes challenges an invite
     # accept (or other API action) with an hCaptcha - surfaced by the library
@@ -448,12 +448,6 @@ class Config:
 
     # The parallel_search tool exists only when this key is set.
     PARALLEL_API_KEY = os.getenv("DAME_CURIE_PARALLEL_API_KEY", "").strip()
-
-    NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
-    # NVIDIA Riva ASR (Parakeet) for live VC transcription. Whisper is too
-    # slow for this path; VC utterances go through Riva then the text model.
-    ASR_RIVA_FUNCTION_ID = os.getenv("ASR_RIVA_FUNCTION_ID", "")
-    ASR_RIVA_LANGUAGE = os.getenv("ASR_RIVA_LANGUAGE", "")
 
     MEMORY_MESSAGE_LIMIT = _int_env(
         "MEMORY_MESSAGE_LIMIT", 2000, min_value=1, max_value=10000

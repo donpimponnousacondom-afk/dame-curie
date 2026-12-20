@@ -35,14 +35,27 @@ def validate_audio_models(control: dict) -> None:
         raise AudioInputConfigError("audio_input_disabled_models must be a list of exact model IDs")
 
 
+def image_input_enabled(owner: object) -> bool:
+    """Apply the same two image switches to fresh uploads, cached media and tool results."""
+    config = getattr(owner, "config", None)
+    control = getattr(owner, "_control", None) or {}
+    return getattr(config, "ENABLE_IMAGE_INPUT", True) and parse_bool(control.get("process_images"), True)
+
+
+def video_input_enabled(owner: object) -> bool:
+    """Use one video switch for uploads, resolved URLs, cached frames and tool calls."""
+    config = getattr(owner, "config", None)
+    return parse_bool(getattr(config, "ENABLE_VIDEO_INPUT", True), True)
+
+
 def audio_input_enabled(owner: object, model: str | None = None) -> bool:
     """Use the candidate model during a reload and the active model during a turn."""
     control = getattr(owner, "_control", None) or {}
     config = getattr(owner, "config", None)
     if model is None:
         model = getattr(getattr(owner, "ai_provider", None), "model", None)
-    requested = control.get("process_audio", getattr(config, "ENABLE_AUDIO_INPUT", False))
-    return parse_bool(requested) and model not in control.get("audio_input_disabled_models", ())
+    requested = parse_bool(control.get("process_audio"), getattr(config, "ENABLE_AUDIO_INPUT", False))
+    return requested and model not in control.get("audio_input_disabled_models", ())
 
 
 # Canonical DEFAULT_CONTROL - bot and prompt storage import this.
@@ -157,8 +170,9 @@ DEFAULT_CONTROL = {
     "reaction_replies": False,
     "per_user_cooldown_seconds": 1.5,
     "process_images": True,
+    # Only an explicit control overrides the current ENABLE_AUDIO_INPUT setting.
+    "process_audio": None,
     # Match exact provider model IDs. An exception can only turn audio off.
-    "process_audio": True,
     "audio_input_disabled_models": [],
     "max_image_size_mb": 10,
     # When True, the `sleep` tool and `!sleep` command can put the bot

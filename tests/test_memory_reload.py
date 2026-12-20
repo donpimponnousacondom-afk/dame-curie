@@ -145,7 +145,7 @@ def test_prompt_reads_selected_rows_and_follows_parent_edits(
     """Count complete rows returned by SQLite. Include the old exchange outside the name hints."""
     from test_prompt_tiers import _bot, _prompt
 
-    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     manager = RAGMemoryManager(str(tmp_path))
     bot = _bot(manager, {
         "entity_memory_enabled": False, "long_term_memory_enabled": True,
@@ -217,7 +217,7 @@ def test_lookup_setting_stays_consistent_with_the_preloaded_chain(
     """A settings reload during profile retrieval can take effect on the next prompt."""
     from test_prompt_tiers import _bot, _message
 
-    monkeypatch.setattr("rag_memory.EMBEDDINGS_ENABLED", False)
+    monkeypatch.setattr("config.Config.ENABLE_RAG", False)
     manager = RAGMemoryManager(str(tmp_path))
     bot = _bot(manager, {
         "entity_memory_enabled": True, "long_term_memory_enabled": False, "memory_history_messages": 5,

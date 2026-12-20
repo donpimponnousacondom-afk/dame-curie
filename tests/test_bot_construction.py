@@ -50,6 +50,7 @@ def protect(event, args):
 
 sys.addaudithook(protect)
 from bot import DameCurieBot
+from provider_reload import apply_provider_reload
 from error_reporting import redact_sensitive_text
 
 
@@ -80,6 +81,24 @@ async def construct():
     assert not instance.plugin_manager._jobs_started
     assert instance.autonomy_engine._task is None
     assert not (app / 'data').exists()
+    settings = Path(os.environ["DAME_CURIE_ENV_FILE"])
+    assert instance.config.OPENAI_TOP_P == 0.7
+    assert instance.config.IMAGE_GEN_QUALITY == "high"
+    assert instance.config.OPENAI_MAX_TOKENS == 1234
+    assert not instance.ai_provider.enable_audio_input
+    assert instance.ai_provider._headers()["Authorization"] == "Bearer synthetic-forward-key"
+    assert not apply_provider_reload(instance)
+    assert instance.ai_provider._headers()["Authorization"] == "Bearer synthetic-forward-key"
+    assert instance._provider_reload.status == "unchanged"
+    settings.write_text("")
+    assert apply_provider_reload(instance)
+    assert instance.config.OPENAI_TOP_P == 0.4
+    assert instance.config.IMAGE_GEN_QUALITY is None
+    assert "Authorization" not in instance.ai_provider._headers()
+    assert instance.config.OPENAI_MAX_TOKENS is None
+    assert instance.ai_provider.enable_audio_input
+    assert instance.config.DATA_DIR == str(data)
+    assert os.environ["IMAGE_GEN_QUALITY"] == "high"
     instance.memory._db.close()
     await instance.close()
     assert not blocked, blocked
@@ -110,14 +129,18 @@ def test_actual_bot_constructor_keeps_state_outside_read_only_source(
     for directory in ("home", "data", "sites", "prompts", "tmp"):
         (state / directory).mkdir(parents=True)
     (state / "prompts/personality.txt").write_text("Synthetic constructor personality")
+    (state / "bot.env").write_text(
+        "OPENAI_TOP_P=0.7\nOPENAI_MAX_TOKENS=1234\nIMAGE_GEN_QUALITY=high\nENABLE_AUDIO_INPUT=false\n"
+        "OPENAI_API_KEY=${OPENAI_COMPAT_API_KEY}\nOPENAI_COMPAT_API_KEY=synthetic-forward-key\n"
+    )
     env = {
         "PATH": os.defpath,
         "PYTHONPATH": str(app),
         "HOME": str(state / "home"),
         "TMPDIR": str(state / "tmp"),
         "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHON_DOTENV_DISABLED": "1",
-        "DAME_CURIE_ENV_FILE": "/dev/null",
+        "OPENAI_TOP_P": "0.4",
+        "DAME_CURIE_ENV_FILE": str(state / "bot.env"),
         "DAME_CURIE_CONTAINER_MODE": "true",
         "DATA_DIR": str(state / "data"),
         "DAME_CURIE_SITE_DIR": str(state / "sites"),
