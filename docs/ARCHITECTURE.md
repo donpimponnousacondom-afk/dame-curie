@@ -100,6 +100,16 @@ Shared IDs start with `shared:`. Replacements get fresh IDs and keep the origina
 
 A global note is separate from the room recap, the profile and Discord history. The current turn gets the full tool result. Future prompts keep receipts for older memory and history lookups. They preserve errors and omit stale copies of the results. Both automatic facts and `manage_note` edits allow up to 128 tokens per fact.
 
+### Learning from a failure
+
+The model decides whether a verified solution will help again. A failure alone never creates a lesson. A foreground request can show a short reminder when both note tools and global notes are available. The model still gets the original error. A nonzero command exit neither opens nor resets the shell circuit breaker. A successful command resets it. Timeouts and launch failures still count. A nonzero exit keeps its status even if the command output exceeds the display limit. An inference failure reaches the next usable request through the existing channel notice.
+
+The reminder pauses while the circuit breaker blocks either note tool. It covers failed downloads, automatic YouTube catalog errors and tool media that exceed the attachment limits. An intentional upload skip does not trigger it. The reminder follows the latest tool results while the model works on a solution. It occupies space in the existing budget. If the first prompt is full, the reminder gives way to the error and the original request. It does not start a request or enter the stored transcript. A successful lesson write clears it. A new failure can bring it back.
+
+On an administrator's turn, the model can call `manage_note(action="learn")` without a separate request to remember. It can supply a lesson ID from `search_notes` to revise its own method. The tool preserves the previous version and rejects IDs for other kinds of notes. An ordinary `replace` edit also keeps a lesson separate from administrator facts. Global methods can surface in other conversations. The prompt asks the model to wait for proof before saving a method. The lesson gives the original task, failed setup, observed symptom and tested steps. The reminder asks the model to omit private details, file names and guesses.
+
+Recall labels these notes `[your lesson]`. One matching lesson can follow the named speaker results within the existing global limit. It must meet the configured similarity threshold and share at least two topic words with the current request. A downvote removes this priority. Negative feedback still applies. No extra embedding request is needed for ranking.
+
 ### Conversation summaries
 
 The first full pass starts 90 seconds after startup. Its initial window covers the 24 hours before database startup. Later passes use the last full checkpoint to cover a restart. Automatic catch-up stops at 168 hours. The first pass after 04:00 local time also takes all pending groups. The command `!summarize N` checks pending posts from the last N hours, up to 168. A different command prefix applies if configured.

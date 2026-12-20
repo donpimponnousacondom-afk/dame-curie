@@ -62,6 +62,14 @@ class ToolFailure(str):
         return result
 
 
+class ShellOutput(str):
+    """A command succeeded. Its output can start with an error example."""
+
+
+class ShellCommandFailure(ToolFailure):
+    """The command exited with a nonzero status, but the shell itself worked."""
+
+
 class ShellDiagnosticCapture:
     def __init__(self, command: str):
         self.command = command
@@ -5649,13 +5657,11 @@ class ShellTool(Tool):
                 combined += "\n"
             combined += f"[stderr] {err.strip()}"
         incident_id = getattr(execution, "incident_id", None)
-        if exit_code != 0:
-            combined += f"\n[exit code: {exit_code}]"
-            if incident_id is None:
-                incident_id = capture_incident(
-                    "tool.shell", f"Command exited with status {exit_code}",
-                    details=f"Command: {normalized}\n[stdout]\n{out}\n[stderr]\n{err}\n[exit code: {exit_code}]",
-                )
+        if exit_code != 0 and incident_id is None:
+            incident_id = capture_incident(
+                "tool.shell", f"Command exited with status {exit_code}",
+                details=f"Command: {normalized}\n[stdout]\n{out}\n[stderr]\n{err}\n[exit code: {exit_code}]",
+            )
         if exit_code != 0 and sess is not None and slot is not None and getattr(self.bot, "_control", {}).get("error_replies", True):
             with contextlib.suppress(Exception):
                 await self._finish_shell_progress(message, sess, slot, PUBLIC_ERROR_TEXT)
@@ -5663,6 +5669,9 @@ class ShellTool(Tool):
         max_out = self._max_output()
         if max_out and len(combined) > max_out:
             combined = combined[:max_out] + "\n... (truncated)"
+        if exit_code != 0:
+            # The history budget can keep only the beginning of a long result.
+            combined = f"[exit code: {exit_code}]\n{combined}".rstrip()
 
         result = combined if combined else "(command produced no output)"
 
@@ -5677,7 +5686,7 @@ class ShellTool(Tool):
             if sent_files:
                 result += f"\nSent files: {', '.join(sent_files)}"
 
-        return ToolFailure(result, incident_id) if exit_code != 0 else result
+        return ShellCommandFailure(result, incident_id) if exit_code != 0 else ShellOutput(result)
 
     @staticmethod
     def _parse_file_list(files: str) -> list[str]:
@@ -6886,9 +6895,10 @@ class YouTubeTool(Tool):
             return cached
         data = await self._dump_playlist(url, limit)
         if data.get("error") and not data.get("entries"):
-            return (
+            return ToolFailure(
                 f"Error listing YouTube {kind}: {data['error']}\n"
-                "If this is a 429 / bot check, wait and retry; cookies may need a refresh."
+                "If this is a 429 / bot check, wait and retry; cookies may need a refresh.",
+                None,
             )
         text = self._format_catalog(kind, data, limit)
         self._cache_set(cache_key, text)

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import MethodType, SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -13,6 +13,7 @@ import tool_progress
 from bot import DameCurieBot, ToolCircuitBreaker, _tool_results_need_followup
 from context_budget import Transcript
 from jobs import JOB_TURN
+from memory_tools import ManageNoteTool, SearchNotesTool
 from providers import OpenAICompatibleProvider, ProviderResult
 from response_observability import NOTICE_SEND
 from test_foreground_observability import Message, tool_call
@@ -678,8 +679,6 @@ def test_status_follows_live_display_and_tool_mode(
 
 def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
     """Expose the write contract to the admin. Leave routing and generation settings alone."""
-    from memory_tools import ManageNoteTool, SearchNotesTool
-
     work_bot.tools = {
         "search_notes": SearchNotesTool(work_bot),
         "manage_note": ManageNoteTool(work_bot),
@@ -713,9 +712,11 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
         "save",
         "replace",
         "retire",
+        "learn",
     ]
     assert "[returns output]" in spec["description"]
     assert "Use manage_note" in messages[0]["content"]
+    assert 'manage_note(action="learn")' in messages[0]["content"]
     assert "visible shared notes from the fact watcher" in messages[0]["content"]
     assert "full ID to keep its scope" in messages[0]["content"]
     assert "global or shared note" in spec["parameters"]["properties"]["action"]["description"]
@@ -732,10 +733,265 @@ def test_note_catalog_and_payload_at_http(work_bot: SimpleNamespace) -> None:
     ] == ["search_notes"]
 
 
+@pytest.fixture
+def recovery_bot(work_bot: SimpleNamespace) -> SimpleNamespace:
+    """Keep the live note contract with an observable in-memory write target."""
+    bot = work_bot
+    bot._control["max_tool_iterations"] = 4
+    bot.memory.manage_global_note = Mock(return_value=("Saved lesson", "new"))
+    bot.tools["manage_note"] = ManageNoteTool(bot)
+    bot.tools["search_notes"] = SearchNotesTool(bot)
+    return bot
+
+
+@pytest.mark.parametrize("learn", [False, True])
+def test_recovery_is_a_choice_on_existing_requests_at_http(
+    recovery_bot: SimpleNamespace, learn: bool
+) -> None:
+    """Deliver one prompt after a tool failure. Only a model call can write a lesson."""
+    bot, request = recovery_bot, Message()
+    failure = "building preview\n[stderr] process killed\n[exit code: 127]"
+    bot.tools["shell"].execute.side_effect = [bot_tools.ToolFailure(failure, None), "Verified preview, 200 bytes"]
+    calls = [tool_call("shell", command="render"), tool_call("shell", command="render --size 20")]
+    lesson = "For preview export, set a finite image size."
+    if learn:
+        calls.append(tool_call("manage_note", action="learn", content=lesson))
+    responses = []
+    for i, call in enumerate(calls):
+        call["id"] = f"op-{i}"
+        assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+        response = FakeResponse()
+        response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
+        responses.append(response)
+    settings = {"provider": {"only": ["example"], "allow_fallbacks": False}, "reasoning": {"effort": "max"}}
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model", extra_body=settings)
+    provider.available = True
+    session = FakeSequenceSession([*responses, FakeResponse(), FakeResponse()])
+    provider._session = session
+    bot._generate_response = provider.generate_response
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == len(calls) + 1
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert len(session.payloads) == len(calls) + 2
+    for index, payload in enumerate(session.payloads):
+        messages = payload["messages"]
+        assert payload == {"model": "model", "tools": session.payloads[0]["tools"], "messages": messages, **settings}
+        hints = [row for row in messages if str(row.get("content")).startswith("Recovery check")]
+        if index in (1, 2):
+            assert hints == [messages[-1]]
+            assert hints[0]["role"] == "system"
+            assert 'manage_note(action="learn")' in hints[0]["content"]
+            assert "Wait for a tool result that proves the fix" in hints[0]["content"]
+            assert "Never batch a lesson with the attempt" in hints[0]["content"]
+            assert "original task" in hints[0]["content"]
+            assert messages[2]["content"] == f"Tool shell: {failure}"
+        else:
+            assert not hints
+    if learn:
+        bot.memory.manage_global_note.assert_called_once_with(
+            "learn", note_id="", content=lesson, actor="7", message_id="7"
+        )
+        assert "Active global note_id=new" in session.payloads[3]["messages"][-1]["content"]
+    else:
+        bot.memory.manage_global_note.assert_not_called()
+    assert "Recovery check" not in str(bot.memory.add_to_channel_memory.await_args_list)
+
+
+def test_recovery_check_never_displaces_the_original_error(recovery_bot: SimpleNamespace) -> None:
+    """Keep the live input and failure across rounds even with no spare base tokens."""
+    from context_tokens import schema_tokens, token_count
+    from error_reporting import TURN_FAILURE_HEADER
+
+    bot, request = recovery_bot, Message()
+    cause = "The reply parent was unavailable."
+    bot._ensure_reply_chain_resolved.return_value = cause
+    notice = f"{TURN_FAILURE_HEADER}\n- {cause}"
+    del bot.tools["post_update"]  # Keep the measured catalog identical inside and outside the turn.
+    tools = bot._build_openai_tools(message=request)
+    bot._control["prompt_context_tokens"] = schema_tokens(tools) + token_count("hello") + token_count(notice)
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call("shell", command="inspect")]),
+        ProviderResult("Done."),
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    first, follow = bot._generate_response.await_args_list
+    assert first.args[0] == [{"role": "user", "content": "hello"}, {"role": "system", "content": notice}]
+    assert follow.args[0][:2] == first.args[0]
+    assert follow.args[0][-1]["content"].startswith("Recovery check")
+
+
+def test_shell_failure_survives_both_history_limits_at_http(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the exit code in both the newest result and its shortened replay after another tool call."""
+    bot = recovery_bot
+    shell = bot_tools.ShellTool(bot)
+    bot.tools["shell"] = shell
+    output = b"render step 1\n" * 10_000
+    shell._run_shell_command = AsyncMock(side_effect=[(output, b"", 7), (b"ok", b"", 0)])
+    monkeypatch.setattr(bot_tools, "capture_incident", Mock(return_value=None))
+    responses = []
+    for i, command in enumerate(("render", "inspect")):
+        call = tool_call("shell", command=command)
+        call["id"] = f"op-{i}"
+        assistant = {"role": "assistant", "content": "", "tool_calls": [call]}
+        response = FakeResponse()
+        response.json = AsyncMock(return_value={"choices": [{"message": assistant}]})
+        responses.append(response)
+    session = FakeSequenceSession([*responses, FakeResponse()])
+    provider = OpenAICompatibleProvider("https://provider.invalid/v1", "model")
+    provider.available = True
+    provider._session = session
+    bot._generate_response = provider.generate_response
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert len(session.payloads) == 3
+    for payload in session.payloads[1:]:
+        receipt = next(m["content"] for m in payload["messages"] if m.get("tool_call_id") == "op-0")
+        assert "[exit code: 7]" in receipt and "render step 1" in receipt
+        assert "tokens truncated" in receipt
+        assert payload["messages"][-1]["content"].startswith("Recovery check")
+
+
+@pytest.mark.parametrize("exit_code", [1, 0])
+def test_shell_breaker_uses_command_status(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    """A command can print an error example and still succeed. Use its actual exit code."""
+    bot = recovery_bot
+    shell = bot_tools.ShellTool(bot)
+    bot.tools["shell"] = shell
+    shell._run_shell_command = AsyncMock(return_value=(b"Error: invalid input", b"", exit_code))
+    monkeypatch.setattr(bot_tools, "capture_incident", Mock(return_value=None))
+    bot._tool_breaker = ToolCircuitBreaker(failure_threshold=2)
+    bot._tool_breaker.record_failure("shell")
+    result = asyncio.run(DameCurieBot._execute_tool_by_name(
+        bot, Message(), "shell", {"command": "render"}, disabled=set(), compatible={"shell"},
+    ))
+    assert "Error: invalid input" in result
+    assert not bot._tool_breaker.is_open("shell")
+    # Only a successful command clears the previous failure. A timeout still counts.
+    shell._run_shell_command.side_effect = TimeoutError()
+    timed_out = asyncio.run(DameCurieBot._execute_tool_by_name(
+        bot, Message(), "shell", {"command": "inspect"}, disabled=set(), compatible={"shell"},
+    ))
+    assert "Command timed out" in timed_out
+    assert bot._tool_breaker.is_open("shell") is bool(exit_code)
+
+
+def test_nonzero_exits_leave_the_shell_available_for_recovery(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five probes can return no match. The model must still be able to run its fix."""
+    bot = recovery_bot
+    shell = bot_tools.ShellTool(bot)
+    bot.tools["shell"] = shell
+    probes = bot._tool_breaker.threshold
+    shell._run_shell_command = AsyncMock(side_effect=[(b"", b"", 1)] * probes + [(b"fixed", b"", 0)])
+    monkeypatch.setattr(bot_tools, "capture_incident", Mock(return_value=None))
+    bot._control["max_tool_iterations"] = probes + 2
+    commands = [f"test -f file{i}" for i in range(probes)] + ["render"]
+    responses = []
+    for i, command in enumerate(commands):
+        call = tool_call("shell", command=command)
+        call["id"] = f"op-{i}"
+        responses.append(ProviderResult("", tool_calls=[call]))
+    bot._generate_response = AsyncMock(side_effect=[*responses, ProviderResult("Done.")])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert shell._run_shell_command.await_count == len(commands)
+    requests = bot._generate_response.await_args_list
+    assert all(call.args[0][-1]["content"].startswith("Recovery check") for call in requests[1:])
+    assert "Tool shell: fixed" in json.dumps(requests[-1].args[0])
+
+
+@pytest.mark.parametrize("name", ["search_notes", "manage_note"])
+def test_recovery_pauses_when_a_note_tool_fails(recovery_bot: SimpleNamespace, name: str) -> None:
+    """The last failure must still reach the model. Do not request an unavailable tool."""
+    bot = recovery_bot
+    for _ in range(bot._tool_breaker.threshold - 1):
+        bot._tool_breaker.record_failure(name)
+    bot.tools[name].execute = AsyncMock(return_value="Error: note storage unavailable")
+    params = {"query": "export"} if name == "search_notes" else {"action": "learn", "content": "A method."}
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call(name, **params)]),
+        ProviderResult("Could not check the note."),
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._tool_breaker.is_open(name)
+    messages = bot._generate_response.await_args_list[1].args[0]
+    assert "Error: note storage unavailable" in json.dumps(messages)
+    assert "Recovery check" not in json.dumps(messages)
+
+
+def test_recovery_sees_the_tool_attachment_limit(recovery_bot: SimpleNamespace) -> None:
+    """An image tool can succeed before the harness refuses its attachment."""
+    import base64
+
+    bot = recovery_bot
+    bot.config.ENABLE_IMAGE_INPUT = True
+    bot._maybe_emoji_grid = AsyncMock(return_value=None)
+    images = "".join(
+        f"__IMAGE_B64__{base64.b64encode(bytes([i])).decode()}__END_IMAGE_B64__" for i in range(13)
+    )
+    bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=AsyncMock(return_value=images))
+    call = tool_call("see_image", url="https://example.invalid/a.png")
+    bot._generate_response = AsyncMock(side_effect=[ProviderResult("", tool_calls=[call]), ProviderResult("Done.")])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._generate_response.await_count == 2
+    messages = bot._generate_response.await_args_list[1].args[0]
+    assert "Error: media not attached: the turn media limit" in json.dumps(messages)
+    assert messages[-1]["content"].startswith("Recovery check")
+
+
+@pytest.mark.parametrize("mode", ["no search", "no write", "no global", "success"])
+def test_no_recovery_prompt_without_authority_or_failure(
+    recovery_bot: SimpleNamespace, mode: str
+) -> None:
+    """A successful shell can print error text. Its typed outcome decides."""
+    bot = recovery_bot
+    if mode == "no global":
+        bot._control["long_term_memory_enabled"] = False
+    elif mode == "no search":
+        bot._control["disabled_tools"] = ["search_notes"]
+    elif mode == "no write":
+        bot._control["disabled_tools"] = ["manage_note"]
+    text = "Error example [exit code: 9]"
+    bot.tools["shell"].execute.return_value = text if mode == "success" else bot_tools.ToolFailure(text, None)
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call("shell", command="inspect")]),
+        ProviderResult("Done."),
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._generate_response.await_count == 2
+    assert "Recovery check" not in str(bot._generate_response.await_args_list)
+    if mode != "success":
+        assert 'manage_note(action="learn")' not in bot._tool_system_prompt(message=Message())
+
+
+@pytest.mark.parametrize("failure", ["Error - upload refused", RuntimeError("upload refused")])
+def test_recovery_check_cannot_reopen_a_finished_delivery(
+    recovery_bot: SimpleNamespace, failure: str | RuntimeError
+) -> None:
+    """Keep the original delivery failure. A successful captioned retry ends the turn without another request."""
+    bot = recovery_bot
+    bot.tools["send_file"] = SimpleNamespace(
+        get_description=str, execute=AsyncMock(side_effect=[failure, "__FILE_SENT__\n__CAPTION_SENT__"])
+    )
+    bot._generate_response = AsyncMock(side_effect=[
+        ProviderResult("", tool_calls=[tool_call("send_file", path=path, caption="Here.")])
+        for path in ["poster.png", "compressed.png"]
+    ])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._generate_response.await_count == 2
+    messages = bot._generate_response.await_args_list[1].args[0]
+    assert "upload refused" in messages[-2]["content"]
+    assert "before final delivery" in messages[-1]["content"]
+    assert bot.tools["send_file"].execute.await_count == 2
+    bot.memory.manage_global_note.assert_not_called()
+
+
 def test_old_chat_and_live_reads_have_distinct_contracts(work_bot: DameCurieBot) -> None:
     """Verify tool visibility and the exact HTTP request for older conversation retrieval."""
     from discord_history import SearchMessagesTool
-    from memory_tools import SearchNotesTool
     from transcript_search import SearchTranscriptTool
 
     work_bot.tools = {

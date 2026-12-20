@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from bot import DameCurieBot
-from bot_tools import MoreToolsTool
+from bot import DameCurieBot, ToolCircuitBreaker
+from bot_tools import MoreToolsTool, YouTubeTool
 from providers import OpenAICompatibleProvider
 from test_foreground_observability import Message, configure_dispatch, tool_call
 from test_foreground_observability import foreground_bot as foreground_bot
@@ -32,6 +32,7 @@ def cache_bot(foreground_bot: SimpleNamespace) -> SimpleNamespace:
         disabled_tools=["chess_move"],
     )
     bot.user.display_name = bot.bot_name
+    bot._tool_breaker = ToolCircuitBreaker()
     bot._drugged_until = {}
     bot._recent_users = {}
     bot.memory = FakeMemory()
@@ -81,6 +82,116 @@ def test_full_window_keeps_the_http_prefix(cache_bot: SimpleNamespace) -> None:
     assert prefix.count(b"sam: post ") == 40
     assert json.dumps(after).encode().startswith(prefix + b"sam: post 51\\n" + end)
     assert "post 52" in after["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("stage", ["inference", "prompt"])
+def test_a_failure_notice_invites_review_only_while_visible(
+    cache_bot: SimpleNamespace, stage: str
+) -> None:
+    """Keep the original cause and the stable prompt prefix. Never ask for a write on the next clean turn."""
+    from test_prompt_tiers import _Memory
+
+    cache_bot._is_admin = lambda uid: uid == 7
+    cache_bot._control["long_term_memory_enabled"] = True
+    cache_bot.memory = _Memory()
+    session = FakeSequenceSession([FakeResponse(), FakeResponse()])
+    cache_bot.ai_provider._session = session
+    request = Message()
+    request.mentions = []
+    cause = RuntimeError("upstream refused a batch")
+    if stage == "inference":
+        DameCurieBot._record_failure(cache_bot, request, "inference failed", cause, replied=True)
+    else:
+        cache_bot.memory.compaction_status.side_effect = [cause, "No compaction receipts here."]
+    for _ in range(2):
+        asyncio.run(DameCurieBot._handle_message(cache_bot, request))
+    alerted, clean = session.payloads
+    assert alerted["tools"] == clean["tools"]
+    assert alerted["messages"][:2] == clean["messages"][:2]
+    assert "RuntimeError: upstream refused a batch" in json.dumps(alerted["messages"])
+    assert alerted["messages"][-1]["content"].startswith("Recovery check")
+    assert "upstream refused a batch" not in json.dumps(clean["messages"])
+    assert "Recovery check" not in json.dumps(clean["messages"])
+
+
+def test_automatic_catalog_failure_reaches_recovery(
+    cache_bot: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A returned playlist error needs the same recovery guidance as an exception."""
+    from test_prompt_tiers import _Memory
+
+    bot = cache_bot
+    bot._is_admin = lambda uid: uid == 7
+    bot._control["long_term_memory_enabled"] = True
+    bot.memory = _Memory()
+    youtube = YouTubeTool(bot)
+    youtube._dump_playlist = AsyncMock(return_value={"error": "playlist unavailable"})
+    bot.tools["youtube"] = youtube
+    session = FakeSequenceSession([FakeResponse(), FakeResponse()])
+    bot.ai_provider._session = session
+    request = Message()
+    request.mentions = []
+    request.content = "Check https://www.youtube.com/playlist?list=PLabc123"
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    for _ in range(bot._tool_breaker.threshold):
+        bot._tool_breaker.record_failure("search_notes")
+    asyncio.run(DameCurieBot._handle_message(bot, request))
+    assert len(session.payloads) == 2
+    assert youtube._dump_playlist.await_count == 2
+    for index, payload in enumerate(session.payloads):
+        messages = payload["messages"]
+        assert json.dumps(messages).count("Error listing YouTube playlist: playlist unavailable") == 1
+        assert ("Recovery check" in json.dumps(messages)) is (index == 0)
+        assert payload["provider"] == ROUTE
+    assert "Error listing YouTube playlist: playlist unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("source", ["error", "extraction", "skipped"])
+def test_recovery_uses_the_current_attachment_failure(cache_bot: SimpleNamespace, source: str) -> None:
+    """Show the actual download error and keep intentional skips separate."""
+    from test_prompt_tiers import _Memory
+
+    cache_bot._is_admin = lambda uid: uid == 7
+    cache_bot._control["long_term_memory_enabled"] = True
+    cache_bot.memory = _Memory()
+    cache_bot._format_media_summary = DameCurieBot._format_media_summary
+    cause = "Image input is off." if source == "skipped" else "Image download failed"
+    if source == "extraction":
+        cache_bot._extract_media.side_effect = ValueError(cause)
+    else:
+        cache_bot._extract_media.return_value = ([], [{"filename": "test", "mime_type": "image/png", source: cause}])
+    session = FakeSequenceSession([FakeResponse()])
+    cache_bot.ai_provider._session = session
+    request = Message()
+    request.mentions = []
+    asyncio.run(DameCurieBot._handle_message(cache_bot, request))
+    messages = session.payloads[0]["messages"]
+    assert cause in json.dumps(messages)
+    assert ("Recovery check" in json.dumps(messages)) is (source != "skipped")
+
+
+def test_an_edit_discards_the_previous_recovery_check(cache_bot: SimpleNamespace) -> None:
+    """An edit rebuilds the prompt. A failure from the discarded build must stay out of the request."""
+    from test_prompt_tiers import _Memory
+
+    cache_bot._is_admin = lambda uid: uid == 7
+    cache_bot._control["long_term_memory_enabled"] = True
+    cache_bot.memory = _Memory()
+    cache_bot.memory.compaction_status.side_effect = [RuntimeError("discarded query"), "No compaction receipts here."]
+    session = FakeSequenceSession([FakeResponse()])
+    cache_bot.ai_provider._session = session
+    request, edited = Message(), Message()
+    request.mentions = edited.mentions = []
+    edited.content = "Latest text"
+    cache_bot._extract_media.side_effect = ValueError("discarded upload failure")
+    cache_bot._begin_inflight_context = lambda *_: {"message_ids": set(), "latest_message": edited, "latest_media": [], "version": 1}
+    cache_bot._apply_inflight_refresh = DameCurieBot._apply_inflight_refresh.__get__(cache_bot)
+    asyncio.run(DameCurieBot._handle_message(cache_bot, request))
+    assert cache_bot.memory.compaction_status.call_count == 2
+    assert len(session.payloads) == 1
+    messages = json.dumps(session.payloads[0]["messages"])
+    assert "Latest text" in messages and "discarded query" not in messages and "discarded upload failure" not in messages
+    assert "Recovery check" not in messages
 
 
 def test_discovery_appends_native_schemas(cache_bot: SimpleNamespace) -> None:

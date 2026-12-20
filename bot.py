@@ -301,6 +301,8 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     ServerSetupTool,
     SetActivityTool,
     SetNicknameTool,
+    ShellCommandFailure,
+    ShellOutput,
     ShellTool,
     SleepTool,
     TtsTool,
@@ -429,6 +431,7 @@ from site_status import SiteStatusTool  # noqa: E402 - same block as the other t
 from tool_progress import TurnStatus, make_progress as _make_tool_progress  # noqa: E402
 from tool_prompts import (  # noqa: E402
     DISCORD_CAPABILITIES,
+    RECOVERY_CHECK,
     LEAN_TOOL_PROTOCOL as LEAN_TOOL_PROTOCOL,
     TOOL_PROTOCOL as TOOL_PROTOCOL,
     custom_tool_prompt,
@@ -455,6 +458,7 @@ from tool_schemas import (  # noqa: E402
     TOOL_IMAGE,
     TOOL_AUDIO,
     TOOL_RESULT_OMISSION,
+    TOOL_TAIL_MAX_MESSAGES,
     TOOL_TAIL_MAX_TOKENS,
     TOOL_TAIL_NEWEST_GROUP_TOKENS,
     trim_tool_tail,
@@ -1327,6 +1331,16 @@ def image_or_caption_delivered(result: str) -> bool:
         result.startswith(("Tool send_file: __FILE_SENT__", "Tool send_media: __MEDIA_SENT__"))
         and "\n__CAPTION_SENT__" in result
     )
+
+
+def recovery_check(turn: ForegroundTurn, names: Collection[str], bot: DameCurieBot) -> list[dict[str, str]]:
+    """Keep the decision with the model on existing requests that can search and write global notes."""
+    if not turn.review_recovery or not bot._control.get("tools_enabled", True) or not note_limits(bot._control)[0]:
+        return []
+    for name in ("manage_note", "search_notes"):
+        if name not in names or bot._tool_breaker.is_open(name):
+            return []
+    return [{"role": "system", "content": RECOVERY_CHECK}]
 
 
 def _tool_results_need_followup(tool_results: list[str]) -> bool:
@@ -12115,15 +12129,17 @@ class DameCurieBot(commands.Bot):
                 async def _exec_yt(u):
                     try:
                         res = await self.tools["youtube"].execute(message, url=u)
-                        return (u, res)
+                        if not isinstance(res, ToolFailure):
+                            return (u, res)
+                        failure = f"Tool youtube (auto): {res}"
                     except Exception as e:
                         failure = (
                             f"Automatic YouTube lookup of {redact_sensitive_text(u)} failed "
                             f"({describe_failure(e)}). No result was retrieved for this link."
                         )
-                        logger.warning(failure)
-                        pre_failures.append(failure)
-                        return (u, None)
+                    logger.warning(redact_sensitive_text(failure))
+                    pre_failures.append(failure)
+                    return (u, None)
 
                 if yt_urls:
                     yt_tasks = [_exec_yt(u) for u in yt_urls[:3]]
@@ -12187,6 +12203,7 @@ class DameCurieBot(commands.Bot):
                 messages,
             )
             if turn_context.get("seen_version", 0) != seen_version_before:
+                media_error = ""  # The rebuilt prompt has its own attachment summary.
                 # The first pre-tool pass may have inspected the old text or
                 # parent while an edit arrived. Refresh those results too so
                 # an old YouTube answer is not injected into the new
@@ -12439,10 +12456,15 @@ class DameCurieBot(commands.Bot):
                 messages.insert(
                     catalog_index + 1, {"role": "system", "content": snip}
                 )
-            messages = DameCurieBot._apply_prompt_budget(
-                self, messages, provider_tools
+            turn.review_recovery = (
+                turn.review_recovery or bool(turn_failures or media_error) or any(item.get("error") for item in media)
             )
-            initial_prompt = messages
+            check = recovery_check(turn, visible_tool_names, self)
+            initial_prompt = DameCurieBot._apply_prompt_budget(
+                self, messages + check, provider_tools
+            )
+            # Keep the fitted base for later rounds. Each request gets at most one current check.
+            messages = initial_prompt[:-1] if check and initial_prompt[-1]["content"] is RECOVERY_CHECK else initial_prompt
             if turn.status:
                 turn.status.stage = "Waiting for a response."
             await self._acquire_ai_slot(
@@ -12450,7 +12472,7 @@ class DameCurieBot(commands.Bot):
             )
             try:
                 response = await self._generate_response(
-                    messages,
+                    initial_prompt,
                     media=active_media,
                     timeout=ai_timeout,
                     tools=provider_tools,
@@ -12696,9 +12718,15 @@ class DameCurieBot(commands.Bot):
                 # Keep the tail bounded by size as well as count, dropping
                 # whole rounds so an assistant turn is never separated from
                 # the role=tool messages holding its tool_call_ids.
-                conversation_tail = trim_tool_tail(conversation_tail)
+                # The check belongs only to this request. Leave the tool receipts unchanged.
+                check = recovery_check(turn, visible_tool_names, self)
+                conversation_tail = trim_tool_tail(
+                    conversation_tail,
+                    max_messages=TOOL_TAIL_MAX_MESSAGES - len(check),
+                    max_tokens=TOOL_TAIL_MAX_TOKENS - sum(map(message_tokens, check)),
+                )
                 result_messages = DameCurieBot._apply_prompt_budget(
-                    self, messages + conversation_tail, provider_tools
+                    self, messages + conversation_tail + check, provider_tools
                 )
                 await self._acquire_ai_slot(
                     timeout=ai_timeout, priority="user", key=channel_id
@@ -13265,6 +13293,7 @@ class DameCurieBot(commands.Bot):
         params = {k: v for k, v in params.items() if not str(k).startswith("_")}
         result_text = ""
         is_guide = False
+        failed = False
         try:
             plugin_manager = getattr(self, "plugin_manager", None)
             available_plugins = {}
@@ -13338,19 +13367,31 @@ class DameCurieBot(commands.Bot):
                     else:
                         raw = await tool.execute(message, **params)
                 result_text = str(raw) if raw else "executed successfully"
+                failed = isinstance(raw, ToolFailure)
                 logger.info("Tool %s finished: %d chars", name, len(result_text))
                 if isinstance(raw, ImageGuide):
                     is_guide = True
-                elif result_text.startswith(("Error", "Error:")):
-                    self._tool_breaker.record_failure(name)
-                else:
-                    self._tool_breaker.record_success(name)
+                elif not isinstance(raw, ShellCommandFailure):
+                    # An ordinary nonzero exit neither opens nor resets the shell breaker.
+                    if (name == "shell" and failed) or (
+                        not isinstance(raw, ShellOutput) and result_text.startswith("Error")
+                    ):
+                        if name != "shell":
+                            failed = True
+                        self._tool_breaker.record_failure(name)
+                    else:
+                        self._tool_breaker.record_success(name)
         except Exception as e:
             logger.error(
                 f"Tool execution error for {name}: {bounded_notice(describe_failure(e))}\n{traceback.format_exc()}"
             )
             self._tool_breaker.record_failure(name)
             result_text = f"Error - {describe_failure(e)}"
+            failed = True
+        if failed and not JOB_TURN.get():
+            turn = current_foreground_turn()
+            if turn is not None:
+                turn.review_recovery = True
         # Record the reasoning the model gave for THIS tool call, attached to the
         # real action and its result. Swallowed failures (see record_explanation).
         await record_explanation(
@@ -14119,6 +14160,8 @@ class DameCurieBot(commands.Bot):
             })
             tool_result = TOOL_IMAGE.sub("", TOOL_AUDIO.sub("", tool_result)).strip()
             if not_attached:
+                if turn is not None and not JOB_TURN.get():
+                    turn.review_recovery = True
                 # A later replay can shorten the end of the result. Keep the delivery error first.
                 tool_result = "Error: media not attached: " + "; ".join(not_attached) + "\n" + tool_result
             truncated_by_id[call_id] = await asyncio.to_thread(
@@ -14436,6 +14479,7 @@ class DameCurieBot(commands.Bot):
         return tool_system_prompt(
             names, descriptions, native=native, background=JOB_TURN.get(),
             discoverable=discoverable, has_plugins=has_plugins,
+            global_notes=bool(note_limits(self._control)[0]),
         )
 
     _ECHO_OPENER_WORDS = 4
@@ -14841,6 +14885,10 @@ class DameCurieBot(commands.Bot):
             return out
 
         total = measure()
+        # If the first request is full, keep the error and the user's input ahead of optional guidance.
+        if total > budget and not tail_tokens and out and out[-1].get("content") is RECOVERY_CHECK:
+            total -= message_tokens(out.pop())
+            total = measure()
         if total <= budget and tail_tokens <= TOOL_TAIL_MAX_TOKENS:
             return accepted()
         history_index = next(
@@ -14857,7 +14905,7 @@ class DameCurieBot(commands.Bot):
             item = out[index]
             text = item.get("content") or ""
             if item.get("role") == "system" and (
-                isinstance(text, AudioInputStatus) or str(text).startswith(
+                text is RECOVERY_CHECK or isinstance(text, AudioInputStatus) or str(text).startswith(
                     (
                         "## Tool contract",
                         "## Tools",
@@ -15519,8 +15567,8 @@ class DameCurieBot(commands.Bot):
                         and str(r["content"]).strip() not in shown_facts
                     ]
                     if warm_recall:
-                        direct = [row for row in rag_context if row.get("subject_match")]
-                        related = [row for row in rag_context if not row.get("subject_match")]
+                        direct = [row for row in rag_context if row.get("subject_match") or row.get("lesson_match")]
+                        related = [row for row in rag_context if not row.get("subject_match") and not row.get("lesson_match")]
                         rag_context = direct + rank_warm_matches(related, user_message)
                     # Past messages that match this message: from people, from
                     # other bots and her own (root, 2 November 2026). Tool
@@ -15897,9 +15945,11 @@ class DameCurieBot(commands.Bot):
         notice_sequence, notices = self._failure_notices.pending(channel_id)
         if notices is not None:
             messages.append({"role": "system", "content": notices})
-            notice_turn = current_foreground_turn()
-            if notice_turn is not None:
-                notice_turn.failure_notice_sequence = notice_sequence
+        # An edit can replace the whole prompt before the first request.
+        notice_turn = current_foreground_turn()
+        if notice_turn is not None and not JOB_TURN.get():
+            notice_turn.failure_notice_sequence = notice_sequence
+            notice_turn.review_recovery = bool(memory_gaps or notices)
         # The live message is appended as a final user turn below. The
         # historical channel turns above give the model full context of
         # who-said-what, but per the persona rules the bot only RESPONDS

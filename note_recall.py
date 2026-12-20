@@ -14,6 +14,8 @@ from context_budget import COMMON_TERMS, MIN_AUTHOR_CHARS, named_speakers
 from context_tokens import token_count, token_prefix, token_suffix
 
 MAX_SUBJECT_NOTES = 2
+MIN_LESSON_TERMS = 2
+MIN_TOPIC_CHARS = 3
 # These common words make poor evidence for a one-word topic. They only affect retrieval ranking.
 SPEAKER_STOP_WORDS = COMMON_TERMS | frozenset(
     "the and for but from you your they was has she her him his our with did does can could "
@@ -150,6 +152,8 @@ def rank_subject_notes(
             meta = json.loads(row["metadata"] or "{}")
             if not isinstance(meta, dict):
                 raise ValueError("the metadata must be an object")
+            if meta.get("source") == "tool_lesson":
+                continue
             cited = meta.get("source_guild_id") == guild and bool(
                 found.intersection(meta.get("source_author_ids", ()))
             )
@@ -222,11 +226,28 @@ def note_line(note: dict, self_id: str = "") -> str:
         text = f"[your earlier reply only, unconfirmed] {text}"
     elif note.get("source") == "manage_note":
         text = f"[admin note] {text}"
+    elif note.get("source") == "tool_lesson":
+        text = f"[your lesson] {text}"
     if not value:
         return text
     date = note_time(value).date().isoformat()
     label = "source" if source else "saved"
     return f"[{label} {date}] {text}"
+
+
+def matching_lesson(results: list[dict], query: NoteQuery) -> dict | None:
+    """Find one relevant method before a crowded semantic ranking cuts it off."""
+    terms = {word for word in note_words(query.text) if len(word) >= MIN_TOPIC_CHARS} - SPEAKER_STOP_WORDS
+    if len(terms) < MIN_LESSON_TERMS:
+        return None
+    for row in results:
+        if row["source"] != "tool_lesson" or row["downvotes"]:
+            continue
+        if row["scope"] != "global" or row["channel_id"] or row["guild_id"]:
+            continue
+        if len(terms.intersection(note_words(row["content"]))) >= MIN_LESSON_TERMS:
+            return row
+    return None
 
 
 def rank_room_posts(
@@ -248,7 +269,7 @@ def rank_room_posts(
             word for group in aliases.values() for name in group for word in name.split()
         )
     topics = {word for word in words if len(word) >= 4} - COMMON_TERMS
-    named_topics = {word for word in words if len(word) >= 3} - SPEAKER_STOP_WORDS if speakers else set()
+    named_topics = {word for word in words if len(word) >= MIN_TOPIC_CHARS} - SPEAKER_STOP_WORDS if speakers else set()
     terms = topics | named_topics
     if not named_topics and len(topics) < 2:
         return {}

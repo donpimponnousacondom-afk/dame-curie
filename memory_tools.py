@@ -139,9 +139,8 @@ class ManageNoteTool(Tool):
     def get_description(self) -> str:
         """Distinguish these durable changes from a promise to remember."""
         return (
-            "Save a new global fact for an admin. Replace or retire one visible global or shared note by note_id. "
-            "Copy its full ID from search_notes. Edits keep the original scope and archive the previous version. "
-            "Does not edit messages or channel recaps."
+            "Save a global fact for an admin, learn from a verified fix, or replace or retire a visible note. "
+            "Edits keep scope and archive the previous version."
         )
 
     async def execute(
@@ -181,6 +180,10 @@ class ManageNoteTool(Tool):
             if isinstance(exc, sqlite3.Error):
                 capture_incident("tool.ManageNoteTool", detail, exception=exc)
             return f"Error changing a {kind} note: {detail}"
+        if (action == "learn" or result == "Revised lesson") and not JOB_TURN.get():
+            turn = current_foreground_turn()
+            if turn is not None:
+                turn.review_recovery = False
         if result == "Retired":
             return f"Retired {kind} note {current}. It stays in the revision history only."
         return f"{result}. Active {kind} note_id={current}: {' '.join(content.split())}"

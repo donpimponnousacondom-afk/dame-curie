@@ -222,6 +222,107 @@ def test_name_matches_cannot_resurrect_revisions_or_downvoted_vectors(
         archive.find_global_notes("marigold")
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["match", "unrelated", "one term", "threshold", "downvote", "negative", "revision", "excluded", "ordinary", "scoped"],
+)
+def test_one_applicable_lesson_can_survive_a_crowded_archive(
+    archive: rag.RAGMemoryManager, case: str
+) -> None:
+    """Keep feedback, relevance and the configured cap even when generic notes dominate the vector ranking."""
+    from note_recall import NoteQuery
+
+    text = "Please convert a diagram to a poster."
+    if case == "unrelated":
+        text = "Please display the price list."
+    if case == "one term":
+        text = "Which diagram is this?"
+    vector = np.array([0.5, 0, 0, 0, 0, 0, 0, 0.866], dtype=np.float32).tobytes()
+    db = archive._db
+    for i in range(2):
+        db.execute(
+            "UPDATE vectors SET kind=?,metadata=?,content=?,embedding=?,downvotes=? WHERE id=?",
+            (
+                "ltm_revision" if case == "revision" else "ltm",
+                json.dumps({"source": "manage_note" if case == "ordinary" else "tool_lesson"}),
+                f"Diagram export method {i}. Size the poster before printing.",
+                vector, int(case == "downvote"), f"n{i}",
+            ),
+        )
+    if case == "negative":
+        db.execute(
+            "INSERT INTO vectors(id,kind,content,embedding,embedding_backend,timestamp,created_at) "
+            "SELECT 'neg','negative','bad',embedding,embedding_backend,timestamp,created_at FROM vectors WHERE id='n0'"
+        )
+    if case == "scoped":
+        db.execute("UPDATE vectors SET scope='user:99' WHERE id IN ('n0','n1')")
+    hits = asyncio.run(
+        archive.rag_search(
+            "unrelated previous exchange",
+            kinds=["ltm"],
+            top_k=3,
+            min_similarity=0.8 if case == "threshold" else 0.2,
+            exclude_ids={"n0", "n1"} if case == "excluded" else set(),
+            note_query=NoteQuery(text, set(), set()),
+        )
+    )
+    assert len({hit["id"] for hit in hits}) == len(hits) == 3
+    if case == "match":
+        assert hits[0]["lesson_match"] and hits[0]["id"] in {"n0", "n1"}
+        hits = hits[1:]
+    assert all("Python" in hit["content"] for hit in hits)
+
+
+def test_lessons_do_not_take_speaker_priority(archive: rag.RAGMemoryManager) -> None:
+    """A person's name can also name a tool. Keep unrelated methods below the similarity cutoff."""
+    from note_recall import NoteQuery
+
+    archive._db.execute("UPDATE vectors SET author='Blender' WHERE id='50'")
+    archive._db.execute(
+        "UPDATE vectors SET metadata=?, content='Blender preview method ' || id WHERE id IN ('n0','n1')",
+        (json.dumps({"source": "tool_lesson"}),),
+    )
+    archive._db.execute("UPDATE vectors SET content='Blender introduced the club.' WHERE id='n2'")
+    hits = asyncio.run(
+        archive.rag_search(
+            "python", kinds=["ltm"], guild_id="20", top_k=3, min_similarity=0.8,
+            note_query=NoteQuery("Blender?", set(), set()),
+        )
+    )
+    assert hits[0]["id"] == "n2" and hits[0]["subject_match"]
+    assert len(hits) == 3 and all("Python" in hit["content"] for hit in hits[1:])
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_relevant_lesson_survives_the_final_note_limit(
+    archive: rag.RAGMemoryManager, warm: bool
+) -> None:
+    """Keep the live topic in the prompt when the previous exchange still determines vector similarity."""
+    msg = _message()
+    bot = _bot(archive, {
+        "long_term_memory_enabled": True, "entity_memory_enabled": False, "long_term_memory_max_items": 1,
+    })
+    bot.config = SimpleNamespace(RAG_WEB_STORE_ENABLED=False)
+    bot._store_warm_query_vector = DameCurieBot._store_warm_query_vector.__get__(bot)
+    archive._db.execute(
+        "UPDATE vectors SET content=?,metadata=?,embedding=? WHERE id='n0'",
+        (
+            "For poster export, size the canvas before rendering.",
+            json.dumps({"source": "tool_lesson"}),
+            np.array([0.5, 0, 0, 0, 0, 0, 0, 0.866], dtype=np.float32).tobytes(),
+        ),
+    )
+    if warm:
+        previous = np.eye(8, dtype=np.float32)[0]
+        bot._warm_query_vectors = OrderedDict({("123", "456"): (previous, time.monotonic())})
+        archive.cached_embedding = lambda text: None
+    messages = asyncio.run(DameCurieBot._build_messages(bot, msg, "Can you export the poster?"))
+    prompt = "\n".join(m["content"] for m in messages)
+    assert ("ranked for an earlier message" in prompt) == warm
+    assert "[your lesson] For poster export" in prompt
+    assert "1 long-term note" in prompt and "Python discussion" not in prompt
+
+
 def test_missing_vector_cannot_be_a_false_literal_miss(
     archive: rag.RAGMemoryManager,
 ) -> None:

@@ -212,9 +212,9 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "context_status": _obj({}),
     "manage_note": _obj(
         {
-            "action": _str("Save a new global fact. Replace or retire a visible global or shared note by ID.", enum=["save", "replace", "retire"]),
-            "note_id": _str("For replace or retire only. Copy the full note_id from search_notes."),
-            "content": _str(f"For save or replace only. One complete current fact, up to {MAX_FACT_TOKENS} tokens."),
+            "action": _str("Save an admin fact. Learn records your own tested solution globally. Replace or retire a visible global or shared note by ID.", enum=["save", "replace", "retire", "learn"]),
+            "note_id": _str("Full ID from search_notes. Required for replace and retire. For learn, supply only to revise your own matching lesson."),
+            "content": _str(f"Current fact or reusable lesson, up to {MAX_FACT_TOKENS} tokens. Omit for retire."),
         },
         ["action"],
         additional=False,
