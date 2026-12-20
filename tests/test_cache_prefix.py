@@ -216,7 +216,8 @@ def test_discovery_appends_native_schemas(cache_bot: SimpleNamespace) -> None:
         assert payload["model"] == "model"
         assert set(payload) == {"provider", "model", "tools", "messages"}
     initial_names = {t["function"]["name"] for t in initial["tools"]}
-    assert initial_names == CORE_TOOL_NAMES - {"shell", "manage_note"}
+    # This speaker is not an admin and this fixture has global memory off.
+    assert initial_names == CORE_TOOL_NAMES - {"shell", "manage_note", "save_lesson"}
     for previous, expanded, added in (
         (initial, messaging, "typing"),
         (messaging, games, "chess_start"),

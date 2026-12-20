@@ -385,7 +385,7 @@ class Transcript(str):
         """Keep the outcome of a finished call. Omit only a confirmed local echo."""
         name = row.get("tool_name")
         outcome = row.get("tool_result")
-        if name in {"search_notes", "search_messages", "search_transcript", "manage_note", "list_channels", "context_status"}:
+        if name in {"search_notes", "search_messages", "search_transcript", "manage_note", "save_lesson", "list_channels", "context_status"}:
             # A stored lookup can outlive a correction or a change to the source room's permissions.
             # Keep protocol errors visible. The current turn still receives the complete tool result.
             result = str(outcome or "").removeprefix(f"Tool {name}: ")
