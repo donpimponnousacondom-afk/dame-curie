@@ -14,7 +14,7 @@ The bot sends no test request. A gateway can still reject or reinterpret a reque
 | Chat | `OPENAI_BASE_URL`, `OPENAI_MODEL`, `OPENAI_API_KEY`, `OPENAI_COMPAT_API_KEY`, `OPENAI_MAX_TOKENS`, `OPENAI_TEMPERATURE`, `OPENAI_TOP_P`, `OPENAI_TOP_K`, `OPENAI_EXTRA_HEADERS`, `OPENAI_EXTRA_BODY`, `OPENAI_RETRY_ATTEMPTS`, `OPENAI_EMPTY_RESPONSE_RETRIES` |
 | Auxiliary and autonomy models | `AUX_BASE_URL`, `AUX_MODEL`, `AUX_API_KEY`, `AUTONOMY_BASE_URL`, `AUTONOMY_MODEL`, `AUTONOMY_API_KEY` |
 | Chat input and tool calls | `ENABLE_AUDIO_INPUT`, `ENABLE_IMAGE_INPUT`, `ENABLE_VIDEO_INPUT`, `DAME_CURIE_CUSTOM_TOOL_CALLS` |
-| [Images](IMAGE_GENERATION.md) | `ENABLE_IMAGE_GEN`, `IMAGE_GEN_PROTOCOL`, `IMAGE_GEN_BASE_URL`, `IMAGE_GEN_API_KEY`, `IMAGE_GEN_MODELS`, `IMAGE_GEN_MODEL`, `IMAGE_GEN_FEATURES`, `IMAGE_GEN_QUALITY`, `IMAGE_GEN_EXTRA_BODY`, `IMAGE_GEN_TIMEOUT` |
+| [Images](IMAGE_GENERATION.md) | `ENABLE_IMAGE_GEN`, `IMAGE_GEN_PROTOCOL`, `IMAGE_GEN_BASE_URL`, `IMAGE_GEN_API_KEY`, `IMAGE_GEN_MODELS`, `IMAGE_GEN_MODEL`, `IMAGE_GEN_ALLOW_MODEL_SELECTION`, `IMAGE_GEN_FEATURES`, `IMAGE_GEN_SVG_MODEL`, `IMAGE_GEN_QUALITY`, `IMAGE_GEN_EXTRA_BODY`, `IMAGE_GEN_TIMEOUT` |
 | [Vector memory](OPERATIONS.md#embedding-model-and-recall-cut-offs) | `ENABLE_RAG`, `RAG_WEB_STORE_ENABLED`, `DAME_CURIE_EMBED_BASE_URL`, `DAME_CURIE_EMBED_API_KEY`, `DAME_CURIE_EMBED_MODEL`, `DAME_CURIE_EMBED_DIM`, `DAME_CURIE_EMBED_REQUEST_DIMENSIONS` |
 | Memory thresholds | `DAME_CURIE_RAG_FACT_MIN_SIMILARITY`, `DAME_CURIE_RAG_MESSAGE_MIN_SIMILARITY`, `DAME_CURIE_RAG_WEB_MIN_SIMILARITY`, `DAME_CURIE_RAG_NEGATIVE_SIMILARITY` |
 | Embedding limits | `DAME_CURIE_RAG_QUERY_TIMEOUT_SECONDS`, `DAME_CURIE_RAG_QUERY_FAILURE_COOLDOWN_SECONDS`, `DAME_CURIE_EMBED_ENDPOINT_COOLDOWN_SECONDS`, `DAME_CURIE_EMBED_HTTP_TIMEOUT_SECONDS`, `DAME_CURIE_MAX_BACKGROUND_EMBED_TASKS` |
@@ -23,7 +23,9 @@ The bot sends no test request. A gateway can still reject or reinterpret a reque
 
 The auxiliary and autonomy models use the same endpoint, credentials and request options as chat.
 Each profile keeps its existing validation rules. Use the same model map, feature map and quality rules for image generation and editing.
-The model sees the tool schema for the active image profile. Existing per-user and operator tool restrictions still apply.
+The image tool uses the default model unless the operator enables model selection.
+The model choices, instructions, features and SVG author change together at idle.
+Existing per-user and operator tool restrictions still apply.
 
 With `ENABLE_TTS=auto`, the selected engine needs its own key or executable.
 A transcription key alone does not enable speech output.

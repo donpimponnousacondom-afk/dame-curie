@@ -14,8 +14,9 @@ Use exact IDs accepted by the configured gateway, including any provider namespa
 IMAGE_GEN_PROTOCOL=images
 IMAGE_GEN_BASE_URL=https://images.example.invalid/v1
 IMAGE_GEN_API_KEY=
-IMAGE_GEN_MODELS='{"provider/model-a":"Normal image tasks","provider/model-b":"Prefer for detailed generation and edits"}'
+IMAGE_GEN_MODELS='{"provider/model-a":"Fine detail and precise edits","provider/model-b":"Quick drafts and variations"}'
 IMAGE_GEN_MODEL=provider/model-a
+IMAGE_GEN_ALLOW_MODEL_SELECTION=true
 IMAGE_GEN_QUALITY=low
 IMAGE_GEN_TIMEOUT=300
 ```
@@ -23,18 +24,25 @@ IMAGE_GEN_TIMEOUT=300
 The hostname and model IDs above are placeholders, not working defaults.
 
 - `IMAGE_GEN_MODELS` is a JSON **object** mapping exact model IDs to non-empty descriptions. It is not an array. Descriptions are operator selection guidance, not evidence of provider capabilities.
-- `IMAGE_GEN_MODEL` selects the model and must be a key in that map. A tool-call `model` that differs from it is refused before HTTP; an empty model argument uses it. There is no guessed alias, built-in model choice or automatic fallback.
+- `IMAGE_GEN_MODEL` selects the default. It must be a key in that map. An omitted or empty `model` uses that exact ID.
+- `IMAGE_GEN_ALLOW_MODEL_SELECTION` defaults to false. Only the default model is available until the operator enables this switch.
+- With selection enabled, the tool can use any exact ID from the map for one generation or edit. A choice never changes the default.
+- A model outside the available set fails before the tool fetches images. The tool never guesses a model ID or retries with another model.
+- Do not pin `model` in `IMAGE_GEN_EXTRA_BODY` when you enable a choice of several models.
 - `ENABLE_IMAGE_GEN=auto` registers the tool only with a native protocol, nonempty endpoint, valid nonempty model map and listed default model. Explicit `true` cannot force an unusable profile on; explicit `false` keeps a usable one off. Missing, malformed or stale image settings disable only image generation, not unrelated bot startup. `IMAGE_GEN_CONFIG_ERROR` and the image feature status name the setting to fix without printing its value. A direct image-tool call against a disabled profile refuses before HTTP.
 - Blank `IMAGE_GEN_API_KEY` means no bearer token; it is valid for a configured keyless endpoint. Images never inherit chat endpoint/key settings.
 - `IMAGE_GEN_QUALITY` is the operator's value. A tool-call `quality` that differs from it is refused before HTTP. Accepted values are provider-specific. Model descriptions do not automatically change quality.
 - The native Images protocol is the only route. The separate HD profile and old Pollinations/chat-completions image routes are retired.
 
-The tool description names the configured model and its description. The tool schema has no `model` or `quality` argument. Nothing is fetched from a provider catalog.
+The text and native catalogs pair each available model ID with its instructions and enabled features.
+The native schema offers a `model` argument only when more than one choice is available.
+Quality and the SVG author stay under operator control. The bot makes no catalog request.
 
 ## Tool calls
 
 ```text
 image_generator(prompt="…")
+image_generator(prompt="A quick draft of a lighthouse", model="provider/model-b")
 image_generator(prompt="Change only the background", image="https://example.invalid/input.png")
 image_generator(prompt="…", image=["/allowed/image-a.png", "/allowed/image-b.png"])
 ```
@@ -57,13 +65,52 @@ Incoming-attachment controls, image-reference limits and outgoing upload limits 
 
 Submitted prompts, existing image sidecars, request-log correlation and media concurrency handling are retained. Website public URL settings do not redefine the separate image archive URL mapping.
 
+The completion log keeps the requested `model` and `quality`. It adds `reported_model` and `reported_quality` when the endpoint returns those strings.
+The gateway can remove its own prefix in the response. A missing field gives no evidence about the model or quality used.
+
 ## GPT Image 2.6
 
-Root, 5 November 2026: she picks the format, and GIF and SVG have the same publication policy as PNG and JPEG. The features apply when `bot.env` has an entry for the model. The activation steps are in [TODO.md](../TODO.md).
+### Choose Sunburst or Flare
+
+Follow the [OpenAI image prompting guide](https://developers.openai.com/api/docs/guides/image-prompting).
+Honor a requested model first. Otherwise, use Sunburst for fine detail, demanding layouts and precise reference edits.
+Use Flare for quick drafts, simple changes and rapid variations. Both can generate SVG artwork.
+Model choice and rendering quality are separate decisions.
+
+This example uses a gateway with the `openAI/` prefix and a project that requires an SVG author.
+
+```dotenv
+IMAGE_GEN_MODELS='{"openAI/gpt-image-2.6-sunburst":"Use for fine detail, demanding layouts, typography and precise edits.","openAI/gpt-image-2.6-flare":"Use for quick drafts, simple changes and rapid variations when speed matters."}'
+IMAGE_GEN_MODEL=openAI/gpt-image-2.6-sunburst
+IMAGE_GEN_ALLOW_MODEL_SELECTION=true
+IMAGE_GEN_FEATURES='{"openAI/gpt-image-2.6-sunburst":["svg"],"openAI/gpt-image-2.6-flare":["svg"]}'
+IMAGE_GEN_SVG_MODEL=gpt-5.5
+IMAGE_GEN_QUALITY=high
+```
+
+### Choose SVG output
+
+Use `output_format="svg"` for editable vector paths, shapes and colors. Use a raster reference for an edit.
+
+```text
+image_generator(prompt="A simple sailing club icon", image="", model="openAI/gpt-image-2.6-flare", output_format="svg")
+image_generator(prompt="Preserve the layout and redraw the emblem in blue", image="/path/to/emblem.png", model="openAI/gpt-image-2.6-sunburst", output_format="svg")
+```
+
+The image model produces a reference image. A separate model writes the SVG.
+Set `IMAGE_GEN_SVG_MODEL` to the exact author ID if the project requires author selection. Otherwise omit the setting.
+An empty or padded author ID is invalid. The tool sends `svg.model` only for SVG output.
+Do not also set `svg` in `IMAGE_GEN_EXTRA_BODY`. That object applies to every request.
+Leave `n` unset for the API default of one image, or set it to 1.
+The API bills the reference image and the author tokens separately.
+
+### Feature controls
+
+GIF and SVG use the same publication policy as PNG and JPEG.
 
 `IMAGE_GEN_FEATURES` is a JSON object. It maps each exact model ID to a list of features such as `gif`, `svg` and `markup`.
-Each ID must exist in `IMAGE_GEN_MODELS`. Only the entry for `IMAGE_GEN_MODEL` applies.
-Without an entry, the tool schema and the request body do not change.
+Each ID must exist in `IMAGE_GEN_MODELS`. The catalog offers the combined features of the available models.
+Each request checks only the chosen model. A model without an entry has no optional tool features.
 An invalid value disables image generation at startup. An invalid edit to an active profile leaves the previous settings in use.
 
 ```dotenv
@@ -73,7 +120,7 @@ IMAGE_GEN_FEATURES='{"provider/gpt-image-2.6-sunburst":["gif","svg","markup"]}'
 | Feature | Tool arguments | Request |
 |---|---|---|
 | `gif` | `output_format="gif"`, `frame_count`, `frame_duration_ms` | `POST /images/generations` |
-| `svg` | `output_format="svg"` | `POST /images/generations` |
+| `svg` | `output_format="svg"` | `POST /images/generations` or `POST /images/edits` |
 | `markup` | `markup` (path, URL or data URI of a PNG) with an input image | `POST /images/edits`, field `markup: {"image_url": <data URI>}` |
 
 - The model declares the format with the argument. No code reads the prompt to choose a format.
@@ -85,25 +132,13 @@ IMAGE_GEN_FEATURES='{"provider/gpt-image-2.6-sunburst":["gif","svg","markup"]}'
 
 ### What OpenAI documents
 
-Read on 5 November 2026 from the [image generation guide](https://developers.openai.com/api/docs/guides/image-generation), the [Images API reference](https://developers.openai.com/api/reference/resources/images/methods/generate) and the model cards ([Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst), [Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare)).
+Checked on 20 December 2026 against the [generation reference](https://developers.openai.com/api/reference/resources/images/methods/generate) and the [edit reference](https://developers.openai.com/api/reference/resources/images/methods/edit).
 
-- Models: `gpt-image-2.6-sunburst` (detailed work) and `gpt-image-2.6-flare` (fast iteration). The model cards list `v1/images/generations` and `v1/images/edits` as supported, and Chat Completions and Responses as not supported.
-- Price per 1M tokens, from the model cards: text input $5, image input $8, image output $30. For SVG, the price also includes the tokens of an authoring model.
-- SVG: `n` must be 1. There is no streaming, partial images, `output_compression` or `prompt_rewriter`. The edit endpoint does not make an SVG and does not accept one as input. The document is static, with no scripts, external resources or embedded raster images. The API makes a reference image first.
-- The reference also lists an optional `svg` request object (`model`, `reasoning`). It needs access to SVG model selection, and the request omits it otherwise. The tool does not send it.
-- GIF: `frame_count` default 9, `frame_duration_ms` default 200 and minimum 20, rounded to 10 ms. `size` is the size of each frame, `auto` or `WIDTHxHEIGHT` in multiples of 16. Frames, size and `n` must fit the pixel budget of the request. There is no streaming, partial images, custom `output_compression` or `prompt_rewriter`.
-- Markup: a transparent PNG with the same width and height as the first input image, at most 16,777,216 pixels and 50 MB. Do not combine it with `mask` or `prompt_rewriter`.
-
-The OpenAI pages do not agree on these points. Test each one when the model is available.
-
-| Point | Guide | API reference |
-|---|---|---|
-| `frame_count` range | 2 to 64 | 2 to 16 |
-| `frame_duration_ms` maximum | 2000 | caps the encoded delay at 655,350 |
-| GIF on the edit endpoint | not supported | listed in `output_format` |
-| `quality` `xhigh` and `max` on 2.6 | listed | only for 2.5 |
-| What controls the SVG reference image | `quality` | `complexity` |
-
-Not measured: GIF cost, GIF duration against `IMAGE_GEN_TIMEOUT`, and whether the local proxy passes these fields.
-
-When `image` is omitted, message attachments become input images and the request goes to the edit endpoint. A GIF or SVG request must pass `image=""`. The API, not the code, refuses a GIF or SVG edit, because the two OpenAI pages disagree on GIF.
+- The [image generation guide](https://developers.openai.com/api/docs/guides/image-generation) supports static SVG output from text or raster references.
+  Use PNG, JPEG or WebP references. Omit streaming, partial images, `output_compression` and `prompt_rewriter` for SVG.
+- The [Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst) and [Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare) cards list the same token rates.
+  Per million tokens, text input costs $5, image input costs $8 and image output costs $30.
+- GIF requires preview access. The reference lists 2 to 16 frames, with defaults of 9 frames and 200 ms per frame.
+  Use `image=""` to generate a new animation if the message has attachments.
+- Markup uses a transparent PNG with the same dimensions as the first input image.
+  Do not combine markup with `mask` or `prompt_rewriter`.

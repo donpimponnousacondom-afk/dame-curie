@@ -282,8 +282,11 @@ def _image_settings(
     base = env.get("IMAGE_GEN_BASE_URL", "")
     model = env.get("IMAGE_GEN_MODEL", "")
     quality = env.get("IMAGE_GEN_QUALITY")
+    svg_model = env.get("IMAGE_GEN_SVG_MODEL")
+    allow_selection = False
     models, extra, features = {}, {}, {}
     try:
+        allow_selection = _bool_env("IMAGE_GEN_ALLOW_MODEL_SELECTION", False, env=env, strict=True)
         models = json_field(env, "IMAGE_GEN_MODELS")
         extra = json_field(env, "IMAGE_GEN_EXTRA_BODY")
         features = json_field(env, "IMAGE_GEN_FEATURES")
@@ -291,6 +294,12 @@ def _image_settings(
         error = _image_config_error(protocol, base, models, model, features)
         if "model" in extra and extra["model"] != model:
             error = "IMAGE_GEN_EXTRA_BODY conflicts with IMAGE_GEN_MODEL"
+        elif "model" in extra and allow_selection and len(models) > 1:
+            error = "IMAGE_GEN_EXTRA_BODY cannot pin model with IMAGE_GEN_ALLOW_MODEL_SELECTION"
+        if svg_model is not None and (not svg_model or svg_model != svg_model.strip()):
+            error = "IMAGE_GEN_SVG_MODEL must be an exact nonempty ID without surrounding spaces"
+        elif svg_model is not None and "svg" in extra:
+            error = "Set IMAGE_GEN_SVG_MODEL or svg in IMAGE_GEN_EXTRA_BODY, not both"
         if quality is not None and "quality" in extra and extra["quality"] != quality:
             error = "IMAGE_GEN_EXTRA_BODY conflicts with IMAGE_GEN_QUALITY"
     except ValueError as exc:
@@ -302,7 +311,7 @@ def _image_settings(
     )
     if error and startup:
         FEATURE_REASONS["ENABLE_IMAGE_GEN"] = f"disabled: {error}"
-    configured = base or model or models or features or protocol != "images"
+    configured = base or model or models or features or allow_selection or svg_model is not None or protocol != "images"
     disabled = env.get("ENABLE_IMAGE_GEN", "").strip().lower() in _FALSE
     if error and not startup and (enabled or (configured and not disabled)):
         raise ValueError(error)
@@ -310,6 +319,7 @@ def _image_settings(
         "IMAGE_GEN_PROTOCOL": protocol, "IMAGE_GEN_BASE_URL": base,
         "IMAGE_GEN_API_KEY": env.get("IMAGE_GEN_API_KEY", ""),
         "IMAGE_GEN_MODELS": models, "IMAGE_GEN_MODEL": model, "IMAGE_GEN_QUALITY": quality,
+        "IMAGE_GEN_ALLOW_MODEL_SELECTION": allow_selection, "IMAGE_GEN_SVG_MODEL": svg_model,
         "IMAGE_GEN_EXTRA_BODY": extra, "IMAGE_GEN_FEATURES": features,
         "IMAGE_GEN_TIMEOUT": _int_env("IMAGE_GEN_TIMEOUT", 300, 30, 900, env=env, strict=not startup),
         "IMAGE_GEN_CONFIG_ERROR": error, "ENABLE_IMAGE_GEN": enabled and not error,

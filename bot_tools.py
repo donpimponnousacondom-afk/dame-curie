@@ -33,7 +33,7 @@ import uuid
 import discord
 from discord import Activity, File, Message, Status
 from tool_policy import tool_authorized
-from tool_schemas import TOOL_DISCOVERY_GROUPS, image_features
+from tool_schemas import TOOL_DISCOVERY_GROUPS, image_features, image_model_choices
 from turn_budget import current_tool_groups
 from tools import Tool
 from error_reporting import PUBLIC_ERROR_TEXT, capture_incident, describe_failure, redact_sensitive_text, register_secrets
@@ -1159,6 +1159,11 @@ async def _image_generation_request(
                 )
                 return b"", ext, error
         stage = "decode"
+        # A proxy can return a different model or quality. Keep its report separate from the request.
+        if isinstance(data, dict):
+            for field in ("model", "quality"):
+                if isinstance(data.get(field), str):
+                    observation.context[f"reported_{field}"] = data[field]
         image_bytes, ext = _decode_image_response(data)
         if requested_format in {"gif", "svg"} and ext != requested_format:
             outcome = "format_mismatch"
@@ -1239,23 +1244,31 @@ class ImageGeneratorTool(Tool):
     def get_description(self) -> str:
         """Describe image actions and live model choices for text catalogs."""
         cfg = getattr(getattr(self, "bot", None), "config", None)
-        model_map = getattr(cfg, "IMAGE_GEN_MODELS", {}) or {}
-        default_model = getattr(cfg, "IMAGE_GEN_MODEL", "")
-        model_catalog = (
-            f"Configured model is {default_model}: {model_map.get(default_model, '')}"
-            if isinstance(model_map, dict) and model_map else
-            "No image models are configured; set IMAGE_GEN_MODELS and IMAGE_GEN_MODEL."
-        )
+        models = image_model_choices(cfg)
+        if len(models) > 1:
+            catalog = [
+                f"Choose model by task unless the user specifies one. Use the full ID. Default is {cfg.IMAGE_GEN_MODEL}."
+            ]
+        elif models:
+            catalog = ["The operator selects the image model."]
+        else:
+            catalog = ["No image models are configured. Set IMAGE_GEN_MODELS and IMAGE_GEN_MODEL."]
+        for model, guidance in models.items():
+            features = image_features(cfg, model)
+            options = [f"output_format={fmt}" for fmt in sorted(features & {"svg", "gif"})]
+            if "markup" in features:
+                options.append("markup")
+            suffix = f" ({', '.join(options)})" if options else ""
+            catalog.append(f"{model}{suffix}: {guidance}")
         return (
-            "Generate an AI image or edit/use supplied images as references. "
+            "Describe the image or edit in prompt. The operator sets quality. "
+            + "\n".join(catalog) + "\n"
             "For an edit, describe the changes to make; provide an image URL or a local path, "
             "or up to four references. If image is None, attachments are used; image='' generates from scratch. "
-            "Model and quality use the operator-configured image profile; tool arguments cannot override it. "
             "By default, generate/edit and save a local/public image WITHOUT posting it. "
             "Present it using send_file(path=..., caption=...) or an image-preview link. Set auto_send=true "
             "only to post immediately; __IMAGE_SENT__ means already sent, so do not resend its URL or add "
-            "commentary unless another task needs a response.\n"
-            + model_catalog
+            "commentary unless another task needs a response."
         )
 
     async def _load_one(self, ref: str) -> tuple[bytes | None, str]:
@@ -1394,25 +1407,28 @@ class ImageGeneratorTool(Tool):
             return "", (
                 "Error: IMAGE_GEN_MODEL must exactly match an ID in IMAGE_GEN_MODELS"
             )
-        model_error = (
-            "" if requested_model in (None, "", default_model)
-            else "Error: model must match the operator-configured IMAGE_GEN_MODEL"
-        )
-        return (default_model if not model_error else ""), model_error
+        if requested_model in (None, ""):
+            return default_model, ""
+        if not isinstance(requested_model, str) or requested_model not in image_model_choices(cfg):
+            return "", "Error: model must match an available image model ID exactly, including its prefix"
+        return requested_model, ""
 
     def _feature_fields(
         self, selected_model: str, output_format: str | None, frame_count: object,
         frame_duration_ms: object, markup: str | None,
     ) -> tuple[dict, str]:
         """Check feature arguments against IMAGE_GEN_FEATURES of the selected model."""
-        features = image_features(self.bot.config)
+        cfg = self.bot.config
+        features = image_features(cfg, selected_model)
         frames = {
             key: value
             for key, value in (("frame_count", frame_count), ("frame_duration_ms", frame_duration_ms))
             if value is not None
         }
         disabled = ""
-        if output_format is not None and output_format not in features & {"gif", "svg"}:
+        if output_format is not None and (
+            not isinstance(output_format, str) or output_format not in features & {"gif", "svg"}
+        ):
             disabled = f"output_format {output_format}"
         elif frames and "gif" not in features:
             disabled = ", ".join(frames)
@@ -1425,7 +1441,12 @@ class ImageGeneratorTool(Tool):
             )
         if frames and output_format != "gif":
             return {}, f"Error: {', '.join(frames)} needs output_format gif"
-        return ({"output_format": output_format} if output_format else {}) | frames, ""
+        fields = ({"output_format": output_format} if output_format else {}) | frames
+        svg_model = getattr(cfg, "IMAGE_GEN_SVG_MODEL", None)
+        requested = output_format or getattr(cfg, "IMAGE_GEN_EXTRA_BODY", {}).get("output_format")
+        if requested == "svg" and svg_model is not None:
+            fields["svg"] = {"model": svg_model}
+        return fields, ""
 
     async def _markup_field(self, markup: str, images: list[str]) -> tuple[dict, str]:
         """Load the annotation layer of a markup-guided edit."""
@@ -1455,6 +1476,10 @@ class ImageGeneratorTool(Tool):
         """Generate or edit one image through the configured native endpoint."""
         if not prompt:
             return "Error: prompt parameter is required"
+        # Autonomy can pass the target post along with the tool arguments.
+        unknown = kwargs.keys() - {"target_message_id", "message_id", "explanation"}
+        if unknown:
+            return "Error: unknown image_generator arguments: " + ", ".join(sorted(unknown))
         cfg = self.bot.config
         config_error = getattr(cfg, "IMAGE_GEN_CONFIG_ERROR", "")
         if config_error:

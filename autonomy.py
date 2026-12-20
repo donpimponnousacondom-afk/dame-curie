@@ -56,7 +56,7 @@ from typing import Any, ClassVar, cast
 import discord
 
 from context_tokens import memory_tokens, token_count, token_prefix, token_suffix
-from tool_schemas import TOOL_AUDIO, TOOL_IMAGE
+from tool_schemas import DEFAULT_TOOL_DESCRIPTION_TOKENS, TOOL_AUDIO, TOOL_IMAGE
 from error_reporting import capture_incident, describe_failure, redact_sensitive_text
 from control_defaults import (
     DEFAULT_CONTROL,
@@ -2967,7 +2967,9 @@ class AutonomyEngine:
                 desc = " ".join(str(tool.get_description() or "").split())
             except Exception:
                 desc = ""
-            desc = token_prefix(desc, _TOOL_DESCRIPTION_TOKENS, marker="…")
+            # The image description carries the model IDs, instructions and formats for this text-only planner.
+            limit = DEFAULT_TOOL_DESCRIPTION_TOKENS if name == "image_generator" else _TOOL_DESCRIPTION_TOKENS
+            desc = token_prefix(desc, limit, marker="…")
             tool_desc_lines.append(f"- {name}: {desc or '(no description)'}")
         tool_descriptions = (
             "\n".join(tool_desc_lines) if tool_desc_lines else "(no tools available)"
@@ -4191,6 +4193,10 @@ class AutonomyEngine:
         exec_kwargs = {
             k: v for k, v in tool_args.items() if k not in {"target_channel_id", "_response_metrics"}
         }
+        if tool_name == "image_generator":
+            # The synthetic message already identifies the delivery channel.
+            exec_kwargs.pop("source_channel_id", None)
+            exec_kwargs.pop("channel_id", None)
         if "target_message_id" in exec_kwargs and "message_id" not in exec_kwargs:
             exec_kwargs["message_id"] = exec_kwargs["target_message_id"]
         failure_context = result | {
