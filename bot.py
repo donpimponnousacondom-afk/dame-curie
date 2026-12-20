@@ -301,6 +301,7 @@ from bot_tools import (  # noqa: E402 - voice_recv monkey patch must run before 
     ServerSetupTool,
     SetActivityTool,
     SetNicknameTool,
+    ShellOutput,
     ShellTool,
     SleepTool,
     TtsTool,
@@ -12198,6 +12199,7 @@ class DameCurieBot(commands.Bot):
                 messages,
             )
             if turn_context.get("seen_version", 0) != seen_version_before:
+                media_error = ""  # The rebuilt prompt has its own attachment summary.
                 # The first pre-tool pass may have inspected the old text or
                 # parent while an edit arrived. Refresh those results too so
                 # an old YouTube answer is not injected into the new
@@ -12450,7 +12452,9 @@ class DameCurieBot(commands.Bot):
                 messages.insert(
                     catalog_index + 1, {"role": "system", "content": snip}
                 )
-            turn.review_recovery = bool(turn_failures) or turn.review_recovery
+            turn.review_recovery = (
+                turn.review_recovery or bool(turn_failures or media_error) or any(item.get("error") for item in media)
+            )
             check = recovery_check(turn, visible_tool_names, self._control)
             initial_prompt = DameCurieBot._apply_prompt_budget(
                 self, messages + check, provider_tools
@@ -13363,7 +13367,9 @@ class DameCurieBot(commands.Bot):
                 logger.info("Tool %s finished: %d chars", name, len(result_text))
                 if isinstance(raw, ImageGuide):
                     is_guide = True
-                elif result_text.startswith(("Error", "Error:")):
+                elif (name == "shell" and failed) or (
+                    not isinstance(raw, ShellOutput) and result_text.startswith("Error")
+                ):
                     if name != "shell":
                         failed = True
                     self._tool_breaker.record_failure(name)
@@ -14148,6 +14154,8 @@ class DameCurieBot(commands.Bot):
             })
             tool_result = TOOL_IMAGE.sub("", TOOL_AUDIO.sub("", tool_result)).strip()
             if not_attached:
+                if turn is not None and not JOB_TURN.get():
+                    turn.review_recovery = True
                 # A later replay can shorten the end of the result. Keep the delivery error first.
                 tool_result = "Error: media not attached: " + "; ".join(not_attached) + "\n" + tool_result
             truncated_by_id[call_id] = await asyncio.to_thread(

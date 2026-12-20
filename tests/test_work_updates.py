@@ -849,6 +849,45 @@ def test_shell_failure_survives_both_history_limits_at_http(
         assert payload["messages"][-1]["content"].startswith("Recovery check")
 
 
+@pytest.mark.parametrize("exit_code", [1, 0])
+def test_shell_breaker_uses_command_status(
+    recovery_bot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    """A command can print an error example and still succeed. Use its actual exit code."""
+    bot = recovery_bot
+    shell = bot_tools.ShellTool(bot)
+    bot.tools["shell"] = shell
+    shell._run_shell_command = AsyncMock(return_value=(b"Error: invalid input", b"", exit_code))
+    monkeypatch.setattr(bot_tools, "capture_incident", Mock(return_value=None))
+    bot._tool_breaker = ToolCircuitBreaker(failure_threshold=2)
+    bot._tool_breaker.record_failure("shell")
+    result = asyncio.run(DameCurieBot._execute_tool_by_name(
+        bot, Message(), "shell", {"command": "render"}, disabled=set(), compatible={"shell"},
+    ))
+    assert "Error: invalid input" in result
+    assert bot._tool_breaker.is_open("shell") is bool(exit_code)
+
+
+def test_recovery_sees_the_tool_attachment_limit(recovery_bot: SimpleNamespace) -> None:
+    """An image tool can succeed before the harness refuses its attachment."""
+    import base64
+
+    bot = recovery_bot
+    bot.config.ENABLE_IMAGE_INPUT = True
+    bot._maybe_emoji_grid = AsyncMock(return_value=None)
+    images = "".join(
+        f"__IMAGE_B64__{base64.b64encode(bytes([i])).decode()}__END_IMAGE_B64__" for i in range(13)
+    )
+    bot.tools["see_image"] = SimpleNamespace(get_description=str, execute=AsyncMock(return_value=images))
+    call = tool_call("see_image", url="https://example.invalid/a.png")
+    bot._generate_response = AsyncMock(side_effect=[ProviderResult("", tool_calls=[call]), ProviderResult("Done.")])
+    asyncio.run(DameCurieBot._handle_message(bot, Message()))
+    assert bot._generate_response.await_count == 2
+    messages = bot._generate_response.await_args_list[1].args[0]
+    assert "Error: media not attached: the turn media limit" in json.dumps(messages)
+    assert messages[-1]["content"].startswith("Recovery check")
+
+
 @pytest.mark.parametrize("mode", ["no search", "no write", "no global", "success"])
 def test_no_recovery_prompt_without_authority_or_failure(
     recovery_bot: SimpleNamespace, mode: str

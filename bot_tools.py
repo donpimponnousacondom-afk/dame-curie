@@ -62,6 +62,10 @@ class ToolFailure(str):
         return result
 
 
+class ShellOutput(str):
+    """A command succeeded. Its output can start with an error example."""
+
+
 class ShellDiagnosticCapture:
     def __init__(self, command: str):
         self.command = command
@@ -5678,7 +5682,7 @@ class ShellTool(Tool):
             if sent_files:
                 result += f"\nSent files: {', '.join(sent_files)}"
 
-        return ToolFailure(result, incident_id) if exit_code != 0 else result
+        return ToolFailure(result, incident_id) if exit_code != 0 else ShellOutput(result)
 
     @staticmethod
     def _parse_file_list(files: str) -> list[str]:
